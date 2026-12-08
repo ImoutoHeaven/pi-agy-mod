@@ -1,0 +1,9 @@
+{
+  "name": "no-agent-fallback",
+  "enabled": true,
+  "symbol": "google3/third_party/jetski/cli/acp/server/server.(*Server).resolveAgentCustomization",
+  "match_mode": "pattern",
+  "pattern": "4c 8d 0d ?? ?? ?? ?? 41 ba 2b 00 00 00 e8 ?? ?? ?? ?? 31 c0 c9 c3",
+  "patch_offset": 18,
+  "patch": "0f 0b"
+}

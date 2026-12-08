@@ -10,7 +10,7 @@
 ## Local Verification
 
 - `npm run check` (`tsc --noEmit`), `npm run test:doorstop` (C11 unit tests), and `npm test` (`node --test tests/*.test.mjs`) run offline against `tests/fake-agy.mjs` and ephemeral `127.0.0.1` sockets with no account quota usage.
-- `npm run pin-agy` deploys `vendor/agy/` (read-only `agy.exe`, `dbghelp.dll`, and all 14 `agy-mods/*.json`) and runs live `--version` smoke verification.
+- `npm run pin-agy` deploys `vendor/agy/` (read-only `agy.exe`, `dbghelp.dll`, and all 16 `agy-mods/*.json`) and runs live `--version` smoke verification.
 
 ## Intentional Non-Bugs
 

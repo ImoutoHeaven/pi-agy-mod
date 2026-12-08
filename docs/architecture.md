@@ -34,18 +34,20 @@ with a streamlined TypeScript ACP extension (`src/`, `index.ts`).
 
 1. `auto-approve-tools.json`: Sets the pre-approved flag in `server.(*Server).resolveToolPermission` to skip `requestPermissionFromClient` round-trips.
 2. `context-1m.json`: Patches `model_config.ModelDetailsToModelInfo` (`MaxTokens = 1_000_000`) and `server.(*Server).contextWindowSize` (returns `1_000_000`).
-3. `no-autoupdate.json`: Short-circuits `updater.triggerUpdateShared` to return `nil`.
-4. `no-builtin-tools.json`: Short-circuits `core.constructMissing[...core.Tool]` to return `(nil, nil)` and NOPs the `list_resources`/`read_resource` append jump in `tools.GetDiscoveredMcpTools`.
-5. `no-checkpoint.json`: Short-circuits `checkpoint.shouldCheckpoint` and `oneharness/internal/hooks/hooks.checkpointNeeded` to return `(false, nil)`.
-6. `no-dynamic-reminders.json`: Short-circuits `prehooks.newWorkEfficientlyReminderHook`, `prehooks.NewExplorationBudgetHook`, `prehooks.newDirectoryCustomizationsHook`, and `prehooks.newSteerFramingHook` to return `(nil, nil)`.
-7. `no-internal-retry.json`: NOPs the retry jump in `core.(*Machine).completeModelError` so model errors fail immediately into `failGenerate`.
-8. `no-lazy-mcp.json`: Returns `(allEnabledTools, nil)` in `mcp.SplitEnabledToolsByEagerLazy`.
-9. `no-mcp-desc-prefix.json`: Skips the `This is a tool from the %s MCP server.\n%s` prefix branch in `tools.newMcpAppTool`, `mcp.newToolCallerWithInstance`, and `tools.NewMcpToolConverter`.
-10. `no-mcp-prefix.json`: Short-circuits `mcpcore.GetMcpToolNameWithPrefix` to return the raw `toolName` directly.
-11. `no-mcp-timeout.json`: Clears the 180 s default in `mcpcore.(*McpClientSessionInstance).callToolMCP` and raises `mcp.(*McpManager).withTimeout` fallback to 3600 s.
-12. `no-retry-notices.json`: NOPs `appendErrorStep` in `core.(*Machine).completeModelError` and clears retry notice text in `core.resolveModelOutput`.
-13. `no-step-truncation.json`: Short-circuits `chatconverters.(*TrajectoryChatConverter).getMaxTokensForStep` to return `0`.
-14. `no-tool-summary.json`: Short-circuits `tooldecorators.augmentParameterSchema` to return `(rawSchema, false)` without injecting `toolSummary`.
+3. `enable-local-plugins.json`: Short-circuits `customizations.gateKinds` to pass through the caller's `disabled` map unchanged and bypasses the Mendel `enable-agent-plugins-spec` gate in `pluginSpecVersion` and `agentPluginsSpec1Point1Enabled` so local plugins (`pi-bridge`) load without `listExperiments`.
+4. `no-agent-fallback.json`: Aborts the isolated worker (`ud2`) in `server.(*Server).resolveAgentCustomization` after logging if an explicit non-default `--agent` is missing, preventing fail-open fallback to the default agent.
+5. `no-autoupdate.json`: Short-circuits `updater.triggerUpdateShared` to return `nil`.
+6. `no-builtin-tools.json`: Short-circuits `core.constructMissing[...core.Tool]` to return `(nil, nil)` and NOPs the `list_resources`/`read_resource` append jump in `tools.GetDiscoveredMcpTools`.
+7. `no-checkpoint.json`: Short-circuits `checkpoint.shouldCheckpoint` and `oneharness/internal/hooks/hooks.checkpointNeeded` to return `(false, nil)`.
+8. `no-dynamic-reminders.json`: Short-circuits `prehooks.newWorkEfficientlyReminderHook`, `prehooks.NewExplorationBudgetHook`, `prehooks.newDirectoryCustomizationsHook`, and `prehooks.newSteerFramingHook` to return `(nil, nil)`.
+9. `no-internal-retry.json`: NOPs the retry jump in `core.(*Machine).completeModelError` so model errors fail immediately into `failGenerate`.
+10. `no-lazy-mcp.json`: Returns `(allEnabledTools, nil)` in `mcp.SplitEnabledToolsByEagerLazy`.
+11. `no-mcp-desc-prefix.json`: Skips the `This is a tool from the %s MCP server.\n%s` prefix branch in `tools.newMcpAppTool`, `mcp.newToolCallerWithInstance`, and `tools.NewMcpToolConverter`.
+12. `no-mcp-prefix.json`: Short-circuits `mcpcore.GetMcpToolNameWithPrefix` to return the raw `toolName` directly.
+13. `no-mcp-timeout.json`: Clears the 180 s default in `mcpcore.(*McpClientSessionInstance).callToolMCP` and raises `mcp.(*McpManager).withTimeout` fallback to 3600 s.
+14. `no-retry-notices.json`: NOPs `appendErrorStep` in `core.(*Machine).completeModelError` and clears retry notice text in `core.resolveModelOutput`.
+15. `no-step-truncation.json`: Short-circuits `chatconverters.(*TrajectoryChatConverter).getMaxTokensForStep` to return `0`.
+16. `no-tool-summary.json`: Short-circuits `tooldecorators.augmentParameterSchema` to return `(rawSchema, false)` without injecting `toolSummary`.
 
 ## ACP transport, replay, and tool execution
 

@@ -1,0 +1,27 @@
+{
+  "name": "enable-local-plugins",
+  "enabled": true,
+  "patches": [
+    {
+      "symbol": "google3/third_party/jetski/cortex/customizations/customizations.gateKinds",
+      "match_mode": "offset",
+      "offset": 0,
+      "expected": "4c 8d 64 24 ?? 4d 3b 66 10 0f 86 ?? ?? ?? ?? 55 48 89 e5",
+      "patch": "48 89 f8 c3"
+    },
+    {
+      "symbol": "google3/third_party/jetski/cortex/customizations/customizations.(*Manager).pluginSpecVersion",
+      "match_mode": "pattern",
+      "pattern": "80 b8 0a 01 00 00 00 75 ?? 48 8b 90 b0 00 00 00",
+      "patch_offset": 7,
+      "patch": "eb"
+    },
+    {
+      "symbol": "google3/third_party/jetski/cortex/customizations/customizations.(*Manager).agentPluginsSpec1Point1Enabled",
+      "match_mode": "offset",
+      "offset": 0,
+      "expected": "49 3b 66 10 0f 86 ?? ?? ?? ?? 55 48 89 e5",
+      "patch": "b8 01 00 00 00 c3"
+    }
+  ]
+}

@@ -20,10 +20,10 @@ pi -e ./index.ts
 | `index.ts` | Pi provider registration (`antigravity-acp`), `/agy-acp` commands, TUI loaders/warnings, and lifecycle hooks. |
 | `src/runtime.ts`, `src/turn.ts`, `src/stream-text.ts`, `src/history.ts`, `src/permissions.ts` | ACP session orchestration, parallel tool-call parking, stream sanitization, single-shot replay, token-usage normalization, and fail-closed permission checks. |
 | `src/acp-process.ts`, `src/jsonrpc.ts`, `src/mcp-bridge.ts` | ACP stdio transport, NDJSON JSON-RPC peer, loopback MCP HTTP/SSE bridge, and dynamic tool deltas (`pi_call_tool`). |
-| `src/preflight.ts`, `src/host.ts`, `src/session-db.ts` | OOBE `vendor/agy/` discovery, 14-mod doorstop alignment check, subprocess hardening, and read-only SQLite hidden error inspection. |
+| `src/preflight.ts`, `src/host.ts`, `src/session-db.ts` | OOBE `vendor/agy/` discovery, 16-mod doorstop alignment check, subprocess hardening, and read-only SQLite hidden error inspection. |
 | `src/config.ts`, `src/catalog.ts`, `src/quota.ts`, `src/quota-match.ts`, `src/format.ts`, `src/pi-stream.ts`, `src/protocol.ts`, `src/util.ts`, `src/version.ts` | Configuration (`CONTEXT_WINDOW_1M`), model catalog cache, `agy usage` quota reader, formatting, and Pi stream conversion. |
 | `agy-doorstop/` | C11 (MinGW x86_64) `dbghelp.dll` proxy loader, Go 1.20+ `gopclntab` resolver, declarative JSON patcher, and standalone C unit tests. |
-| `agy-mods/` | 14 declarative JSON mod specs loaded at `agy.exe` startup. |
+| `agy-mods/` | 16 declarative JSON mod specs loaded at `agy.exe` startup. |
 | `scripts/pin-agy.mjs` | Pins `agy.exe` (read-only) + deploys `dbghelp.dll` and `agy-mods/*.json` into `vendor/agy/` with smoke verification. |
 | `tests/` | Scripted local `agy` fixture (`fake-agy.mjs`), doorstop alignment tests, and offline unit/integration tests. |
 
@@ -33,7 +33,7 @@ pi -e ./index.ts
 npm run check          # TypeScript type check (tsc --noEmit)
 npm run test:doorstop  # Compile and run C11 doorstop unit tests
 npm test               # Run all Node tests offline
-npm run pin-agy        # Deploy vendor/agy/ and verify all 14 mods on real agy.exe
+npm run pin-agy        # Deploy vendor/agy/ and verify all 16 mods on real agy.exe
 ```
 
 `npm test` runs offline against `tests/fake-agy.mjs` and ephemeral `127.0.0.1`

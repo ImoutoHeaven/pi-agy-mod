@@ -534,6 +534,8 @@ export async function readVersion(
 export const REQUIRED_DOORSTOP_MODS = [
   'auto-approve-tools.json',
   'context-1m.json',
+  'enable-local-plugins.json',
+  'no-agent-fallback.json',
   'no-autoupdate.json',
   'no-builtin-tools.json',
   'no-checkpoint.json',
