@@ -57,15 +57,22 @@ export function textOf(content: readonly ContentBlock[]): string {
     .join('')
 }
 
-/** Bridge instructions (plus optional Pi system prompt) sent via native `session/new` systemPrompt.append. */
-export function bridgeSystemPrompt(system?: string): string {
-  const base = [
-    'You are the primary model of a Pi coding agent session. The harness owns the conversation, the tools, and their permissions.',
-    `Every harness tool is declared directly by its harness name. If a tool named \`X\` is absent from your direct tool declarations, invoke it via \`${CALL_TOOL_NAME}\` with \`{"name":"X","arguments":{...}}\`. Use only these tools; pass arguments exactly as their schemas define.`,
-    'When the opening user message contains a <pi_history> block, treat it as the earlier part of this conversation; continue from the newest input after it without repeating completed actions.',
-  ].join('\n')
+/** Bridge protocol instructions (appended after any Pi system prompt) sent via native `session/new` systemPrompt.append. */
+export function bridgeSystemPrompt(
+  system?: string,
+  options?: { hasHistory?: boolean },
+): string {
+  const protocolLines = [
+    `Every harness tool is declared directly by name. If a tool named \`X\` is absent from your direct tool declarations, invoke it via \`${CALL_TOOL_NAME}\` with \`{"name":"X","arguments":{...}}\`. Use only these tools; pass arguments as their schemas define.`,
+  ]
+  if (options?.hasHistory !== false) {
+    protocolLines.push(
+      'When the opening user message contains a <pi_history> block, treat it as the earlier part of this conversation; continue from the newest input after it without repeating completed actions.',
+    )
+  }
+  const protocol = protocolLines.join('\n')
   const trimmed = system?.trim() ?? ''
-  return trimmed.length > 0 ? `${base}\n\n${trimmed}` : base
+  return trimmed.length > 0 ? `${trimmed}\n\n${protocol}` : protocol
 }
 
 /** Render earlier conversation messages as transcript text. */

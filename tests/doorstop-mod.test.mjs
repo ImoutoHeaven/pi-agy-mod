@@ -73,7 +73,7 @@ function fakeHost(home, overrides = {}) {
   }
 }
 
-test('assertDoorstopAligned enforces dbghelp.dll and all 12 required native mods', () => {
+test('assertDoorstopAligned enforces dbghelp.dll and all 14 required native mods', () => {
   const dir = makeTempDir('pi-agy-align-')
   try {
     const bin = join(dir, 'agy.exe')
@@ -229,11 +229,22 @@ test('OOBE vendor/agy is resolved by default on Windows and passes doorstop alig
   assert.doesNotThrow(() => assertDoorstopAligned(resolved))
 })
 
-test('bridgeSystemPrompt and renderTranscript omit mcp_pi_ prefix and pass system prompt natively', () => {
-  const prompt = bridgeSystemPrompt('Custom Pi instructions.')
-  assert.ok(prompt.includes('Custom Pi instructions.'))
-  assert.ok(!prompt.includes('mcp_pi_'))
-  assert.ok(!prompt.includes('<system_instructions>'))
+test('bridgeSystemPrompt appends protocol after system, omits Pi identity, and gates <pi_history> note', () => {
+  const withHistory = bridgeSystemPrompt('Custom instructions.', { hasHistory: true })
+  assert.ok(withHistory.startsWith('Custom instructions.\n\n'))
+  assert.ok(!withHistory.includes('primary model of a Pi'))
+  assert.ok(!withHistory.includes('mcp_pi_'))
+  assert.ok(!withHistory.includes('<system_instructions>'))
+  assert.ok(withHistory.includes('<pi_history>'))
+
+  const fresh = bridgeSystemPrompt('Custom instructions.', { hasHistory: false })
+  assert.ok(fresh.startsWith('Custom instructions.\n\n'))
+  assert.ok(!fresh.includes('<pi_history>'))
+  assert.ok(fresh.includes(CALL_TOOL_NAME))
+
+  const bare = bridgeSystemPrompt()
+  assert.ok(bare.includes(CALL_TOOL_NAME))
+  assert.ok(bare.includes('<pi_history>'))
 
   const transcript = renderTranscript([
     {

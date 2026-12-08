@@ -540,10 +540,12 @@ export const REQUIRED_DOORSTOP_MODS = [
   'no-dynamic-reminders.json',
   'no-internal-retry.json',
   'no-lazy-mcp.json',
+  'no-mcp-desc-prefix.json',
   'no-mcp-prefix.json',
   'no-mcp-timeout.json',
   'no-retry-notices.json',
   'no-step-truncation.json',
+  'no-tool-summary.json',
 ] as const
 
 function isProcessAlive(pid: number): boolean {

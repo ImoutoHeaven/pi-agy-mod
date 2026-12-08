@@ -28,7 +28,7 @@ In TUI mode, `/agy-acp quota` and `/agy-acp refresh` show cancellable loaders
 
 ## Doorstop alignment
 
-Preflight enforces that `dbghelp.dll` and all 12 required `agy-mods/*.json` files
+Preflight enforces that `dbghelp.dll` and all 14 required `agy-mods/*.json` files
 exist and are enabled alongside the resolved `agy` binary:
 
 `auto-approve-tools.json`, `context-1m.json`, `no-autoupdate.json`,

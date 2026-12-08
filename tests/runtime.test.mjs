@@ -781,3 +781,115 @@ test('stale session returning -32002 during model switch transparently rebuilds 
   assert.equal(chunks.at(-1)?.reason.kind, 'stop')
   assert.notEqual(runtime.conversations.get('S-STALE-MODEL')?.session?.sessionId, staleSid)
 })
+
+test('reformatting persisted own assistant text/reasoning keeps live session prefix without rebuild', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-agy-own-prefix-'))
+  const logFile = join(dir, 'prompts.jsonl')
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+
+  // Turn 1
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-OWN-PREFIX',
+      system: 'Sys.',
+      messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] }],
+    }),
+  )
+  const sid1 = runtime.conversations.get('S-OWN-PREFIX')?.session?.sessionId
+  assert.ok(sid1)
+
+  // Turn 2 records own assistant message a1 into knownIds
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-OWN-PREFIX',
+      system: 'Sys.',
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
+        {
+          id: 'a1-v1',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'antigravity-acp' },
+          content: [
+            { type: 'reasoning', text: 'raw thought' },
+            { type: 'text', text: 'reply 1' },
+          ],
+        },
+        { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2' }] },
+      ],
+    }),
+  )
+  assert.equal(runtime.conversations.get('S-OWN-PREFIX')?.session?.sessionId, sid1)
+
+  // Turn 3: upstream extension reformats a1's text/reasoning (new id/content), same tool-call skeleton
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-OWN-PREFIX',
+      system: 'Sys.',
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
+        {
+          id: 'a1-v2-reformatted',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'antigravity-acp' },
+          content: [{ type: 'text', text: '<think>raw thought</think>\n\nreply 1' }],
+        },
+        { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2' }] },
+        {
+          id: 'a2',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'antigravity-acp' },
+          content: [{ type: 'text', text: 'reply 2' }],
+        },
+        { id: 'u3', role: 'user', content: [{ type: 'text', text: 'turn 3' }] },
+      ],
+    }),
+  )
+  assert.equal(runtime.conversations.get('S-OWN-PREFIX')?.session?.sessionId, sid1)
+
+  const entries = readFileSync(logFile, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+  assert.equal(entries.length, 3)
+  assert.ok(!entries[2].text.includes('<pi_history>'))
+
+  // Changing a tool-call on a persisted own assistant turn still triggers a safe rebuild.
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-OWN-PREFIX',
+      system: 'Sys.',
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
+        {
+          id: 'a1-v3-tool',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'antigravity-acp' },
+          content: [
+            { type: 'tool-call', id: 'c1', name: 'read', arguments: '{}' },
+          ],
+        },
+        { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2' }] },
+        {
+          id: 'a2',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'antigravity-acp' },
+          content: [{ type: 'text', text: 'reply 2' }],
+        },
+        { id: 'u3', role: 'user', content: [{ type: 'text', text: 'turn 3' }] },
+        {
+          id: 'a3',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'antigravity-acp' },
+          content: [{ type: 'text', text: 'reply 3' }],
+        },
+        { id: 'u4', role: 'user', content: [{ type: 'text', text: 'turn 4' }] },
+      ],
+    }),
+  )
+  assert.notEqual(runtime.conversations.get('S-OWN-PREFIX')?.session?.sessionId, sid1)
+})

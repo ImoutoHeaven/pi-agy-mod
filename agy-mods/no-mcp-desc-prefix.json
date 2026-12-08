@@ -1,0 +1,27 @@
+{
+  "name": "no-mcp-desc-prefix",
+  "enabled": true,
+  "patches": [
+    {
+      "symbol": "google3/third_party/jetski/cortex/core/tools/tools.newMcpAppTool",
+      "match_mode": "pattern",
+      "pattern": "48 85 f6 74 1b 80 be ad 00 00 00 00 74 0f 48 85 f6 48 89 d9",
+      "patch_offset": 3,
+      "patch": "eb 09"
+    },
+    {
+      "symbol": "google3/third_party/jetski/cortex/providers/mcp/mcp.newToolCallerWithInstance",
+      "match_mode": "pattern",
+      "pattern": "4d 85 c0 74 14 41 80 b8 ad 00 00 00 00 66 0f 1f 44 00 00 0f 85 a7 00 00 00",
+      "patch_offset": 3,
+      "patch": "e9 b8 00 00 00"
+    },
+    {
+      "symbol": "google3/third_party/jetski/cortex/tools/tools.NewMcpToolConverter",
+      "match_mode": "pattern",
+      "pattern": "4d 85 c0 74 0e 41 80 b8 ad 00 00 00 00 0f 85 9e 00 00 00",
+      "patch_offset": 3,
+      "patch": "e9 a9 00 00 00"
+    }
+  ]
+}

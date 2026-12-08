@@ -11,6 +11,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { join } from 'node:path'
 import { LlmError } from './protocol.ts'
 import type {
+  ContentBlock,
   GenerateOptions,
   LlmErrorCode,
   RequestMessage,
@@ -166,6 +167,7 @@ interface LiveSession {
   model: string | undefined
   effort: Effort | undefined
   metaFloorIdx: number | null
+  readonly hasHistory: boolean
 }
 
 interface TenantBinding {
@@ -200,6 +202,7 @@ interface ResumableSession {
   readonly model: string | undefined
   readonly effort: Effort | undefined
   readonly metaFloorIdx: number | null
+  readonly hasHistory: boolean
 }
 
 /** Owner of the ACP process, the MCP bridge, and every conversation. */
@@ -504,7 +507,9 @@ export class AntigravityRuntime {
         const systemHash = digest(split.system)
         const tools = toBridgeTools(options.tools)
         conv.toolNames = new Set(tools.map((t) => t.name))
-        const historyIds = split.messages.map((m, i) => m.id ?? `idx-${i}`)
+        const historyIds = split.messages.map((m, i) =>
+          this.messagePrefixKey(m, i),
+        )
 
         // Resume a parked turn if Pi is delivering results for all active parked calls.
         const delivery =
@@ -1031,15 +1036,22 @@ export class AntigravityRuntime {
     split: ReturnType<typeof splitSystem>,
     systemHash: string,
   ): Promise<AcpPromptBlock[]> {
+    const { history, input } = splitTrailingInput(split.messages)
     await this.ensureCapacity(key)
     try {
-      await this.establishSession(conv, tools, proc, split.system)
+      await this.establishSession(
+        conv,
+        tools,
+        proc,
+        split.system,
+        undefined,
+        history.length > 0,
+      )
     } finally {
       this.pendingSessionSlots.delete(key)
     }
     conv.systemHash = systemHash
     conv.needsRebuild = false
-    const { history, input } = splitTrailingInput(split.messages)
     return replayPrompt(history, input)
   }
 
@@ -1049,6 +1061,7 @@ export class AntigravityRuntime {
     proc: AcpProcess,
     system?: string,
     resumable?: ResumableSession,
+    hasHistory = resumable?.hasHistory ?? false,
   ): Promise<void> {
     try {
       syncOAuthToken(this.home)
@@ -1097,7 +1110,11 @@ export class AntigravityRuntime {
         },
       ],
       _meta: {
-        antigravity: { systemPrompt: { append: bridgeSystemPrompt(system) } },
+        antigravity: {
+          systemPrompt: {
+            append: bridgeSystemPrompt(system, { hasHistory }),
+          },
+        },
       },
     }
     const listener = {
@@ -1153,6 +1170,7 @@ export class AntigravityRuntime {
       model: modelOption?.currentValue ?? resumable?.model,
       effort: asEffort(levelOption?.currentValue) ?? resumable?.effort,
       metaFloorIdx: resumable?.metaFloorIdx ?? 0,
+      hasHistory,
     }
     conv.needsRebuild = false
     if (resumable !== undefined) {
@@ -1580,16 +1598,37 @@ export class AntigravityRuntime {
     return undefined
   }
 
+  private isOwnAssistant(
+    message: RequestMessage,
+  ): message is Extract<RequestMessage, { role: 'assistant' }> {
+    return (
+      message.role === 'assistant' &&
+      message.source.kind === 'model' &&
+      message.source.provider === this.host.config.provider
+    )
+  }
+
+  private messagePrefixKey(message: RequestMessage, index: number): string {
+    // Already-persisted own assistant turns live in agy's SQLite trajectory and
+    // are never re-sent on incremental turns; key them by tool-call skeleton so
+    // upstream text/reasoning reformatting does not trigger spurious rebuilds.
+    if (this.isOwnAssistant(message)) {
+      const toolCalls = message.content
+        .filter(
+          (b): b is Extract<ContentBlock, { type: 'tool-call' }> =>
+            b.type === 'tool-call',
+        )
+        .map((b) => ({ id: b.id, name: b.name, arguments: b.arguments }))
+      return `own-assistant:${digest(toolCalls)}`
+    }
+    return message.id ?? `idx-${index}`
+  }
+
   private isOwn(
     issuedIds: ReadonlySet<string>,
     message: RequestMessage,
   ): boolean {
-    if (message.role === 'assistant') {
-      return (
-        message.source.kind === 'model' &&
-        message.source.provider === this.host.config.provider
-      )
-    }
+    if (this.isOwnAssistant(message)) return true
     if (message.role === 'tool') return issuedIds.has(message.toolCallId)
     return false
   }
@@ -1615,6 +1654,7 @@ export class AntigravityRuntime {
       model: session.model,
       effort: session.effort,
       metaFloorIdx: session.metaFloorIdx,
+      hasHistory: session.hasHistory,
     }
   }
 

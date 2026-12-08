@@ -40,17 +40,20 @@ with a streamlined TypeScript ACP extension (`src/`, `index.ts`).
 6. `no-dynamic-reminders.json`: Short-circuits `prehooks.newWorkEfficientlyReminderHook`, `prehooks.NewExplorationBudgetHook`, `prehooks.newDirectoryCustomizationsHook`, and `prehooks.newSteerFramingHook` to return `(nil, nil)`.
 7. `no-internal-retry.json`: NOPs the retry jump in `core.(*Machine).completeModelError` so model errors fail immediately into `failGenerate`.
 8. `no-lazy-mcp.json`: Returns `(allEnabledTools, nil)` in `mcp.SplitEnabledToolsByEagerLazy`.
-9. `no-mcp-prefix.json`: Short-circuits `mcpcore.GetMcpToolNameWithPrefix` to return the raw `toolName` directly.
-10. `no-mcp-timeout.json`: Clears the 180 s default in `mcpcore.(*McpClientSessionInstance).callToolMCP` and raises `mcp.(*McpManager).withTimeout` fallback to 3600 s.
-11. `no-retry-notices.json`: NOPs `appendErrorStep` in `core.(*Machine).completeModelError` and clears retry notice text in `core.resolveModelOutput`.
-12. `no-step-truncation.json`: Short-circuits `chatconverters.(*TrajectoryChatConverter).getMaxTokensForStep` to return `0`.
+9. `no-mcp-desc-prefix.json`: Skips the `This is a tool from the %s MCP server.\n%s` prefix branch in `tools.newMcpAppTool`, `mcp.newToolCallerWithInstance`, and `tools.NewMcpToolConverter`.
+10. `no-mcp-prefix.json`: Short-circuits `mcpcore.GetMcpToolNameWithPrefix` to return the raw `toolName` directly.
+11. `no-mcp-timeout.json`: Clears the 180 s default in `mcpcore.(*McpClientSessionInstance).callToolMCP` and raises `mcp.(*McpManager).withTimeout` fallback to 3600 s.
+12. `no-retry-notices.json`: NOPs `appendErrorStep` in `core.(*Machine).completeModelError` and clears retry notice text in `core.resolveModelOutput`.
+13. `no-step-truncation.json`: Short-circuits `chatconverters.(*TrajectoryChatConverter).getMaxTokensForStep` to return `0`.
+14. `no-tool-summary.json`: Short-circuits `tooldecorators.augmentParameterSchema` to return `(rawSchema, false)` without injecting `toolSummary`.
 
 ## ACP transport, replay, and tool execution
 
 - **Launch:** `agy acp --gemini-dir <PI_AGY_HOME> --app-data-dir agy --agent pi-bridge --process-per-session --disable-telemetry --log-file <PI_AGY_HOME>/acp.log`.
 - **Native system prompt & single-shot replay (`src/history.ts`):** `session/new`
-  delivers `bridgeSystemPrompt(system)` (bridge instructions plus Pi's system
-  prompt) through `_meta.antigravity.systemPrompt.append`. Opening prompts
+  delivers `bridgeSystemPrompt(system, { hasHistory })` (Pi's system prompt
+  followed by minimal tool-dispatch and optional `<pi_history>` protocol notes)
+  through `_meta.antigravity.systemPrompt.append`. Opening prompts
   deliver `<pi_history>` and trailing live input in a single `session/prompt`.
 - **Raw MCP tool schemas (`src/mcp-bridge.ts`):** Loopback HTTP/SSE server on
   `127.0.0.1` with per-session constant-time bearer auth and an 8 MiB POST cap.
