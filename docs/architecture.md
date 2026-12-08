@@ -51,8 +51,7 @@ with a streamlined TypeScript ACP extension (`src/`, `index.ts`).
 - **Native system prompt & single-shot replay (`src/history.ts`):** `session/new`
   delivers `bridgeSystemPrompt(system)` (bridge instructions plus Pi's system
   prompt) through `_meta.antigravity.systemPrompt.append`. Opening prompts
-  deliver `<pi_history>` and trailing live input in one `session/prompt`
-  without prelude round-trips or 160 KB truncation.
+  deliver `<pi_history>` and trailing live input in a single `session/prompt`.
 - **Raw MCP tool schemas (`src/mcp-bridge.ts`):** Loopback HTTP/SSE server on
   `127.0.0.1` with per-session constant-time bearer auth and an 8 MiB POST cap.
   Advertises raw Pi tool schemas directly alongside `pi_call_tool` (for dynamic

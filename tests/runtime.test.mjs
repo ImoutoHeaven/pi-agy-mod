@@ -745,3 +745,39 @@ test('reused session returning -32002 before output transparently rebuilds and r
   assert.ok(last.text.includes('<pi_history>'))
   assert.ok(last.text.includes('turn 2 after drop'))
 })
+
+test('stale session returning -32002 during model switch transparently rebuilds once', async (t) => {
+  const { runtime } = makeRuntime(t)
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-STALE-MODEL',
+      system: 'Sys.',
+      messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] }],
+    }),
+  )
+  const conv = runtime.conversations.get('S-STALE-MODEL')
+  const staleSid = conv.session.sessionId
+  await conv.session.process.closeSession(staleSid)
+
+  // Switch model on the stale session so setConfigOption fails with -32002 before prompt.
+  const chunks = await collect(
+    runtime.stream({
+      model: 'claude-4-sonnet',
+      sessionId: 'S-STALE-MODEL',
+      system: 'Sys.',
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
+        {
+          id: 'a1',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'antigravity-acp' },
+          content: [{ type: 'text', text: 'reply 1' }],
+        },
+        { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2 switch model' }] },
+      ],
+    }),
+  )
+  assert.equal(chunks.at(-1)?.reason.kind, 'stop')
+  assert.notEqual(runtime.conversations.get('S-STALE-MODEL')?.session?.sessionId, staleSid)
+})

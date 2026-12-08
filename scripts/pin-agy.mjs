@@ -8,6 +8,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  statSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -57,13 +58,27 @@ function readAgyVersion(binary) {
   return firstLine
 }
 
+function isDoorstopStale(dllPath) {
+  if (!existsSync(dllPath)) return true
+  const dllMtime = statSync(dllPath).mtimeMs
+  for (const dir of [
+    join(repoRoot, 'agy-doorstop', 'src'),
+    join(repoRoot, 'agy-doorstop', 'scripts'),
+  ]) {
+    for (const entry of readdirSync(dir)) {
+      if (statSync(join(dir, entry)).mtimeMs > dllMtime) return true
+    }
+  }
+  return false
+}
+
 function main() {
   const opts = parseArgs(process.argv.slice(2))
   const sourceAgy = findSourceAgy(opts.source)
   readAgyVersion(sourceAgy)
 
   const dllSrc = join(repoRoot, 'agy-doorstop', 'dist', 'dbghelp.dll')
-  if (!existsSync(dllSrc)) {
+  if (isDoorstopStale(dllSrc)) {
     execFileSync(process.execPath, [join(repoRoot, 'agy-doorstop', 'scripts', 'build.mjs')], {
       stdio: 'inherit',
     })

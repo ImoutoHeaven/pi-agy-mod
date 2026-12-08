@@ -68,13 +68,6 @@ export function bridgeSystemPrompt(system?: string): string {
   return trimmed.length > 0 ? `${base}\n\n${trimmed}` : base
 }
 
-/** Render the harness system prompt for delivery at the head of an opening prompt. */
-export function renderSessionInstructions(system: string): string {
-  return system.length > 0
-    ? `<system_instructions>\n${system}\n</system_instructions>\n\n`
-    : ''
-}
-
 /** Render earlier conversation messages as transcript text. */
 export function renderTranscript(messages: readonly RequestMessage[]): string {
   const lines: string[] = []
@@ -141,11 +134,8 @@ function promptBlocks(content: readonly ContentBlock[]): AcpPromptBlock[] {
 export function replayPrompt(
   history: readonly RequestMessage[],
   input: readonly RequestMessage[],
-  options: { system?: string } = {},
 ): AcpPromptBlock[] {
   const blocks: AcpPromptBlock[] = []
-  const preamble = renderSessionInstructions(options.system ?? '')
-  if (preamble.length > 0) blocks.push({ type: 'text', text: preamble })
   if (history.length > 0) {
     const transcript = renderTranscript(history)
     if (transcript.length > 0) {

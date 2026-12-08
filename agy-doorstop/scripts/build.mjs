@@ -8,7 +8,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url))
 const root = resolve(__dirname, '..')
 const srcDir = join(root, 'src')
 const distDir = join(root, 'dist')
-const defPath = join(srcDir, 'dbghelp_fwd.def')
+const defPath = join(distDir, 'dbghelp_fwd.def')
 const outDll = join(distDir, 'dbghelp.dll')
 
 mkdirSync(distDir, { recursive: true })
@@ -37,8 +37,21 @@ if (process.argv.includes('--test')) {
   process.exit(0)
 }
 
+function resolvePython() {
+  const candidates = process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python']
+  for (const cmd of candidates) {
+    try {
+      execFileSync(cmd, ['--version'], { stdio: 'ignore' })
+      return cmd
+    } catch {
+      // Try next candidate.
+    }
+  }
+  throw new Error('Could not find Python 3 (tried python3, python)')
+}
+
 console.log('[build:doorstop] Generating export forwarders...')
-execFileSync('python3', [join(__dirname, 'gen_def.py'), defPath], {
+execFileSync(resolvePython(), [join(__dirname, 'gen_def.py'), defPath], {
   stdio: 'inherit',
 })
 

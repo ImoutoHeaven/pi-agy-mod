@@ -568,7 +568,7 @@ export function readSessionCursors(
   if (resolved.kind === 'invalid') return null
   let db: DatabaseSync | undefined
   try {
-    db = new DatabaseSync(resolved.dbPath, { readOnly: true, timeout: 50 })
+    db = new DatabaseSync(resolved.dbPath, { readOnly: true, timeout: 250 })
     const tables = presentTables(db)
     let nextMetaIdx = 0
     if (tables.has('gen_metadata')) {
@@ -652,7 +652,7 @@ export function readSessionTurnData(
 
   let db: DatabaseSync | undefined
   try {
-    db = new DatabaseSync(resolved.dbPath, { readOnly: true, timeout: 50 })
+    db = new DatabaseSync(resolved.dbPath, { readOnly: true, timeout: 250 })
     const tables = presentTables(db)
 
     let maxContextTokens: number | undefined

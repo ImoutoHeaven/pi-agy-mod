@@ -527,13 +527,24 @@ test('resolveSessionDbPath rejects -journal symlinks/dirs and artifact cleanup h
   seedDb('sym-journal')
   const extJournal = join(outside, 'ext.db-journal')
   writeFileSync(extJournal, '')
-  symlinkSync(extJournal, join(convDir, 'sym-journal.db-journal'))
-  assert.equal(resolveSessionDbPath(home, 'sym-journal').kind, 'invalid')
-  assert.equal(readSessionCursors(home, 'sym-journal'), null)
-  assert.equal(
-    readSessionTurnData(home, 'sym-journal', { metaFloorIdx: 0 }),
-    undefined,
-  )
+  let createdFileSymlink = true
+  try {
+    symlinkSync(extJournal, join(convDir, 'sym-journal.db-journal'))
+  } catch (error) {
+    if (process.platform === 'win32' && error?.code === 'EPERM') {
+      createdFileSymlink = false
+    } else {
+      throw error
+    }
+  }
+  if (createdFileSymlink) {
+    assert.equal(resolveSessionDbPath(home, 'sym-journal').kind, 'invalid')
+    assert.equal(readSessionCursors(home, 'sym-journal'), null)
+    assert.equal(
+      readSessionTurnData(home, 'sym-journal', { metaFloorIdx: 0 }),
+      undefined,
+    )
+  }
 
   seedDb('dir-journal')
   mkdirSync(join(convDir, 'dir-journal.db-journal'))

@@ -5,7 +5,9 @@ import os
 import struct
 import sys
 
-SYSTEM32_DBGHELP = r"C:\Windows\System32\dbghelp.dll"
+SYSTEM_ROOT = os.environ.get("SystemRoot", r"C:\Windows")
+SYSTEM32_DBGHELP = os.path.join(SYSTEM_ROOT, "System32", "dbghelp.dll")
+# shortcut: PE export forwarders cannot expand %SystemRoot%; assumes C:\Windows.
 FORWARD_PREFIX = r"C:\Windows\System32\dbghelp"
 
 
@@ -90,7 +92,7 @@ def parse_exports(path):
 
 def main():
     out_path = sys.argv[1] if len(sys.argv) > 1 else os.path.join(
-        os.path.dirname(os.path.abspath(__file__)), "..", "src", "dbghelp_fwd.def"
+        os.path.dirname(os.path.abspath(__file__)), "..", "dist", "dbghelp_fwd.def"
     )
     src_dll = sys.argv[2] if len(sys.argv) > 2 else SYSTEM32_DBGHELP
     exports = parse_exports(src_dll)

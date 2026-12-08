@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import {
   chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   rmSync,
@@ -18,6 +19,8 @@ import {
   replayPrompt,
 } from '../src/history.ts'
 import { CALL_TOOL_NAME } from '../src/mcp-bridge.ts'
+import { requestMessages } from '../src/pi-stream.ts'
+import { digest } from '../src/util.ts'
 import { structuredToolMeta } from '../src/permissions.ts'
 import {
   assertDoorstopAligned,
@@ -164,12 +167,11 @@ test('runtime advertises raw tool schemas directly without compaction or pi_awai
   }
 })
 
-test('replayPrompt sends >200 KB system + history in a single shot without truncation', () => {
-  const hugeSystem = 'SYS_'.repeat(30_000) // 120 KB
+test('replayPrompt sends >200 KB history in a single shot without truncation', () => {
   const hugeHistory = [
     {
       role: 'user',
-      content: [{ type: 'text', text: `FIRST_${'A'.repeat(120_000)}` }],
+      content: [{ type: 'text', text: `FIRST_${'A'.repeat(240_000)}` }],
     },
     {
       role: 'assistant',
@@ -177,7 +179,7 @@ test('replayPrompt sends >200 KB system + history in a single shot without trunc
     },
   ]
   const input = [{ role: 'user', content: [{ type: 'text', text: 'GO' }] }]
-  const blocks = replayPrompt(hugeHistory, input, { system: hugeSystem })
+  const blocks = replayPrompt(hugeHistory, input)
   const text = blocks.map((b) => b.text).join('')
   assert.ok(Buffer.byteLength(text, 'utf8') > 240_000)
   assert.ok(text.includes('FIRST_AAAA'))
@@ -198,13 +200,30 @@ test('toTokenUsage normalizes cumulative multi-step prompt buckets to single-cal
   )
   assert.ok(usage)
   assert.equal(usage.totalTokens, 120_000)
-  assert.equal(usage.inputTokens + (usage.cacheReadTokens ?? 0), 120_000)
+  assert.equal(usage.inputTokens + (usage.cacheReadTokens ?? 0), 118_750)
   assert.equal(usage.outputTokens, 5_000)
   assert.equal(usage.reasoningTokens, 1_000)
+
+  // Fallback branch: zero-prompt lastSegmentUsage preserves cumulative prompt buckets and scales output by calls.
+  const fallback = toTokenUsage(
+    {
+      inputTokens: 40_000,
+      cachedReadTokens: 120_000,
+      outputTokens: 4_000,
+    },
+    4,
+    { lastSegmentUsage: { inputTokens: 0, cachedReadTokens: 0, outputTokens: 4_000 } },
+  )
+  assert.ok(fallback)
+  assert.equal(fallback.inputTokens + (fallback.cacheReadTokens ?? 0), 40_000)
+  assert.equal(fallback.totalTokens, 41_000)
 })
 
-test('OOBE vendor/agy is resolved by default on Windows and passes doorstop alignment', () => {
-  if (process.platform !== 'win32') return
+test('OOBE vendor/agy is resolved by default on Windows and passes doorstop alignment', (t) => {
+  if (process.platform !== 'win32' || !existsSync(vendoredAgyBinary())) {
+    t.skip('vendor/agy is only present on Windows after npm run pin-agy')
+    return
+  }
   const resolved = resolveAgyBinary('')
   assert.equal(resolved, vendoredAgyBinary())
   assert.doesNotThrow(() => assertDoorstopAligned(resolved))
@@ -237,4 +256,30 @@ test('bridgeSystemPrompt and renderTranscript omit mcp_pi_ prefix and pass syste
 
   const foreign = structuredToolMeta({ name: 'mcp_other_tool' })
   assert.deepEqual(foreign, { serverName: 'non-pi:mcp_other_tool', toolName: 'mcp_other_tool' })
+})
+
+test('digest canonicalizes object keys and requestMessages ignores volatile Pi metadata', () => {
+  assert.equal(
+    digest({ b: 2, a: { y: 1, x: 2 } }),
+    digest({ a: { x: 2, y: 1 }, b: 2 }),
+  )
+  const [m1] = requestMessages([
+    {
+      role: 'assistant',
+      provider: 'antigravity-acp',
+      content: [{ type: 'text', text: 'hello' }],
+      timestamp: 100,
+      usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+    },
+  ])
+  const [m2] = requestMessages([
+    {
+      role: 'assistant',
+      provider: 'antigravity-acp',
+      content: [{ type: 'text', text: 'hello' }],
+      timestamp: 999,
+      usage: { input: 20, output: 8, cacheRead: 1, cacheWrite: 0, totalTokens: 29, cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, total: 2 } },
+    },
+  ])
+  assert.equal(m1.id, m2.id)
 })

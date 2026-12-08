@@ -71,3 +71,27 @@ test('StreamTextFilter reset clears state between segments', () => {
   f.reset()
   assert.equal(f.push(`${p} again`), `${p} again`)
 })
+
+test('StreamTextFilter handles cross-chunk trailing newlines, exact-length resend, and unclosed cap', () => {
+  const f1 = new StreamTextFilter()
+  assert.equal(f1.push('Intro.\nThe following is a <SYSTEM_MESSAGE>hidden</SYSTEM_MESSAGE>'), 'Intro.\n')
+  assert.equal(f1.push('\n\nNext.'), 'Next.')
+  assert.equal(f1.flush(), '')
+
+  const f1b = new StreamTextFilter()
+  assert.equal(f1b.push('A\nThe following is a <SYSTEM_MESSAGE>h</SYSTEM_MESSAGE>\r\n\r'), 'A\n')
+  assert.equal(f1b.push('\nB'), 'B')
+  assert.equal(f1b.flush(), '')
+
+  const f2 = new StreamTextFilter()
+  const exact = 'C'.repeat(40)
+  assert.equal(f2.push(exact), exact)
+  assert.equal(f2.push(exact), '')
+  assert.equal(f2.push(`${exact}!`), '!')
+
+  const f3 = new StreamTextFilter()
+  const big = `The following is a <SYSTEM_MESSAGE>${'x'.repeat(33_000)}`
+  const out = f3.push(big)
+  assert.equal(out, big)
+  assert.equal(f3.push('tail'), 'tail')
+})

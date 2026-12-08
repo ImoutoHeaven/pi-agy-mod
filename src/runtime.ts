@@ -27,7 +27,6 @@ import {
 } from './acp-process.ts'
 import {
   findConfigOption,
-  flattenConfigOptions,
   ModelCatalog,
   nearestEffort,
   offeredEffortsFrom,
@@ -77,6 +76,7 @@ import {
   readVersion,
   resolveAgyBinary,
   syncOAuthToken,
+  unregisterHomePid,
   type CommandRunner,
   type PreflightResult,
 } from './preflight.ts'
@@ -166,7 +166,6 @@ interface LiveSession {
   model: string | undefined
   effort: Effort | undefined
   metaFloorIdx: number | null
-  lastDbStamp?: string
 }
 
 interface TenantBinding {
@@ -211,6 +210,7 @@ export class AntigravityRuntime {
   private readonly home: string
   private process: AcpProcess | undefined
   private starting: Promise<AcpProcess> | undefined
+  private startingProc: AcpProcess | undefined
   private preflight: PreflightResult | undefined
   private preflightFingerprint: string | undefined
   private preflightPromise: Promise<PreflightResult> | undefined
@@ -222,6 +222,7 @@ export class AntigravityRuntime {
   private readonly tenants = new Map<string, TenantBinding>()
   private readonly mutex = new KeyedMutex()
   private readonly capacityMutex = new KeyedMutex()
+  private readonly pendingSessionSlots = new Set<string>()
   private sweeper: ReturnType<typeof setInterval> | undefined
   private readonly monotonicNow: () => number
   private lastSweepAtMs: number
@@ -312,7 +313,12 @@ export class AntigravityRuntime {
       const wasIdle = this.state === 'idle'
       this.tierDiscovery = this.warmup({ force: true })
         .catch(async () => {
-          if (wasIdle && this.process === undefined) {
+          if (
+            wasIdle &&
+            this.process === undefined &&
+            this.activeStreams === 0 &&
+            this.conversations.size === 0
+          ) {
             this.state = 'idle'
             this.lastError = undefined
             await this.bridge.close()
@@ -438,20 +444,27 @@ export class AntigravityRuntime {
     this.shutdown.abort()
     this.stopSweeper()
     const work = (async () => {
-      this.clearResumableSessions()
+      const sidsToClean: string[] = []
       for (const conv of this.conversations.values()) {
         conv.turn?.abandon('Runtime disposed.')
         conv.turn = undefined
         const sid = conv.session?.sessionId
         this.clearSession(conv)
-        if (sid) removeSessionArtifacts(this.home, sid)
+        if (sid) sidsToClean.push(sid)
       }
       this.conversations.clear()
       this.tenants.clear()
+      this.pendingSessionSlots.clear()
       const proc = this.process
+      const startingProc = this.startingProc
       this.process = undefined
-      if (proc) proc.stop()
+      this.startingProc = undefined
+      if (proc) await proc.stopAndWait()
+      if (startingProc && startingProc !== proc) await startingProc.stopAndWait()
       await this.bridge.close()
+      this.clearResumableSessions()
+      for (const sid of sidsToClean) removeSessionArtifacts(this.home, sid)
+      unregisterHomePid(this.home)
       this.state = 'idle'
       this.lifecycle = 'disposed'
     })()
@@ -498,6 +511,9 @@ export class AntigravityRuntime {
           conv.knownIds !== undefined && hasPrefix(historyIds, conv.knownIds)
             ? collectParkedDelivery(split.messages, conv.knownIds.length)
             : { tools: [], trailing: [] }
+        let pendingSegment:
+          | { proc: AcpProcess; session: LiveSession; blocks: AcpPromptBlock[] }
+          | undefined
         const distinctDeliveryIds = new Set(
           delivery.tools.map((m) => m.toolCallId),
         )
@@ -587,7 +603,6 @@ export class AntigravityRuntime {
           if (delta === undefined && conv.session === undefined) {
             const resumable = this.resumableSessions.get(key)
             if (resumable !== undefined) {
-              this.resumableSessions.delete(key)
               const resumeDelta = conv.needsRebuild
                 ? undefined
                 : this.deltaInput(
@@ -597,29 +612,37 @@ export class AntigravityRuntime {
                     historyIds,
                   )
               if (resumeDelta === undefined) {
+                this.resumableSessions.delete(key)
                 removeSessionArtifacts(this.home, resumable.sessionId)
               } else {
                 await this.ensureCapacity(key)
-                const resumed = await this.resumeSession(
-                  conv,
-                  resumable,
-                  tools,
-                  proc,
-                  split.system,
-                )
-                if (resumed) delta = resumeDelta
+                try {
+                  const resumed = await this.resumeSession(
+                    conv,
+                    resumable,
+                    tools,
+                    proc,
+                    split.system,
+                  )
+                  this.resumableSessions.delete(key)
+                  if (resumed) delta = resumeDelta
+                } finally {
+                  this.pendingSessionSlots.delete(key)
+                }
               }
             }
           }
 
           let blocks: AcpPromptBlock[]
           if (delta === undefined) {
-            await this.ensureCapacity(key)
-            await this.establishSession(conv, tools, proc, split.system)
-            conv.systemHash = systemHash
-            conv.needsRebuild = false
-            const { history, input } = splitTrailingInput(split.messages)
-            blocks = replayPrompt(history, input)
+            blocks = await this.openFreshSessionBlocks(
+              conv,
+              key,
+              tools,
+              proc,
+              split,
+              systemHash,
+            )
           } else {
             usedDeltaSession = true
             blocks = inputPrompt(delta)
@@ -630,21 +653,44 @@ export class AntigravityRuntime {
             }
           }
 
-          const session = conv.session!
-          chosenEffort = await this.selectModelAndEffort(
-            proc,
-            session,
-            options.model,
-            asEffort(options.reasoningEffort),
-          )
+          pendingSegment = { proc, session: conv.session!, blocks }
+        }
+
+        const startSegment = async (
+          activeProc: AcpProcess,
+          session: LiveSession,
+          segmentBlocks: AcpPromptBlock[],
+        ): Promise<AcpTurn> => {
+          try {
+            chosenEffort = await this.selectModelAndEffort(
+              activeProc,
+              session,
+              options.model,
+              asEffort(options.reasoningEffort),
+            )
+          } catch (error) {
+            if (
+              error instanceof JsonRpcRemoteError &&
+              error.rpc.code === -32002
+            ) {
+              conv.needsRebuild = true
+            }
+            throw error
+          }
           const turn = new AcpTurn()
           conv.turn = turn
           turnRef = turn
           priorKnownIds = conv.knownIds
           conv.knownIds = historyIds
           updatedKnownIds = true
-
-          this.launchPromptSegment(conv, turn, proc, session, blocks)
+          this.launchPromptSegment(
+            conv,
+            turn,
+            activeProc,
+            session,
+            segmentBlocks,
+          )
+          return turn
         }
 
         const pumpAndYield = async function* (
@@ -652,7 +698,7 @@ export class AntigravityRuntime {
           session: LiveSession,
           turn: AcpTurn,
         ): AsyncGenerator<StreamChunk, boolean> {
-          const proc = session.process
+          const p = session.process
           const pump = pumpStep(
             turn,
             {
@@ -660,17 +706,17 @@ export class AntigravityRuntime {
               maxContinuations: self.host.config.longDecodeContinuations,
               inactivityTimeoutMs: self.host.config.turnInactivityTimeoutMs,
               continuePrompt: () => {
-                self.launchPromptSegment(conv, turn, proc, session, [
+                self.launchPromptSegment(conv, turn, p, session, [
                   { type: 'text', text: CONTINUE_PROMPT },
                 ])
               },
               cancel: () => {
-                if (proc.alive) proc.cancel(session.sessionId)
+                if (p.alive) p.cancel(session.sessionId)
               },
             },
             options.signal,
           )
-          let handedOffToolCalls = false
+          let handedOff = false
           for await (const chunk of pump) {
             if (
               chunk.type === 'text-delta' ||
@@ -685,16 +731,33 @@ export class AntigravityRuntime {
             }
             if (chunk.type === 'finish') {
               outcome = chunk.reason.kind === 'aborted' ? 'aborted' : 'completed'
-              handedOffToolCalls = chunk.reason.kind === 'tool-calls'
+              handedOff = chunk.reason.kind === 'tool-calls'
             }
             yield chunk
           }
-          return handedOffToolCalls
+          return handedOff
         }
 
         let handedOffToolCalls = false
         try {
-          handedOffToolCalls = yield* pumpAndYield(this, conv.session!, turnRef!)
+          if (pendingSegment !== undefined) {
+            const turn = await startSegment(
+              pendingSegment.proc,
+              pendingSegment.session,
+              pendingSegment.blocks,
+            )
+            handedOffToolCalls = yield* pumpAndYield(
+              this,
+              pendingSegment.session,
+              turn,
+            )
+          } else {
+            handedOffToolCalls = yield* pumpAndYield(
+              this,
+              conv.session!,
+              turnRef!,
+            )
+          }
         } catch (err) {
           // Transparent 1-shot rebuild when a reused/resumed session requires rebuild
           // (e.g., -32002 stale session, process exit, or invalid thinking signature)
@@ -706,46 +769,27 @@ export class AntigravityRuntime {
             !emittedAnyOutput &&
             !emittedReasoning &&
             !options.signal?.aborted &&
-            conv.turn?.parked.size === 0
+            (conv.turn === undefined || conv.turn.parked.size === 0)
           if (!canRetryRebuild) throw err
-          const oldSid = conv.session?.sessionId
-          const oldProc = conv.session?.process
           conv.turn = undefined
           turnRef = undefined
           conv.knownIds = undefined
           priorKnownIds = undefined
           priorKnownTools = undefined
           updatedKnownIds = false
-          this.clearSession(conv)
-          if (oldSid !== undefined) {
-            if (oldProc?.alive)
-              await oldProc.closeSession(oldSid).catch(() => {})
-            removeSessionArtifacts(this.home, oldSid)
-          }
-          const proc = await this.ensureProcess()
+          const rebuildProc = await this.ensureProcess()
           await this.bridge.start()
-          await this.ensureCapacity(key)
-          await this.establishSession(conv, tools, proc, split.system)
-          conv.systemHash = systemHash
-          conv.needsRebuild = false
-          const { history, input } = splitTrailingInput(split.messages)
-          const rebuildBlocks = replayPrompt(history, input)
-          const rebuiltSession = conv.session!
-          chosenEffort = await this.selectModelAndEffort(
-            proc,
-            rebuiltSession,
-            options.model,
-            asEffort(options.reasoningEffort),
-          )
-          const retryTurn = new AcpTurn()
-          conv.turn = retryTurn
-          turnRef = retryTurn
-          conv.knownIds = historyIds
-          updatedKnownIds = true
-          this.launchPromptSegment(
+          const rebuildBlocks = await this.openFreshSessionBlocks(
             conv,
-            retryTurn,
-            proc,
+            key,
+            tools,
+            rebuildProc,
+            split,
+            systemHash,
+          )
+          const rebuiltSession = conv.session!
+          const retryTurn = await startSegment(
+            rebuildProc,
             rebuiltSession,
             rebuildBlocks,
           )
@@ -755,8 +799,8 @@ export class AntigravityRuntime {
             retryTurn,
           )
         }
-        if (!handedOffToolCalls && turnRef!.isActive) {
-          turnRef!.abandon('Stream closed before completion.')
+        if (!handedOffToolCalls && turnRef?.isActive) {
+          turnRef.abandon('Stream closed before completion.')
         }
       } finally {
         const conv = this.conversations.get(key)
@@ -863,16 +907,18 @@ export class AntigravityRuntime {
   ): Promise<AcpPromptResult> {
     const cursors = readSessionCursors(this.home, session.sessionId)
     turn.metaFloorIdx =
-      session.metaFloorIdx === null || cursors === null
+      cursors === null
         ? null
-        : Math.max(session.metaFloorIdx, cursors.nextMetaIdx)
+        : session.metaFloorIdx === null
+          ? cursors.nextMetaIdx
+          : Math.max(session.metaFloorIdx, cursors.nextMetaIdx)
     turn.lastStepIdx = cursors === null ? null : cursors.lastStepIdx
     turn.estimatedContextTokens = undefined
 
     const result = await proc.prompt(session.sessionId, blocks)
     const checkStepsError =
       result.stopReason === 'end_turn' || result.stopReason === 'refusal'
-    const hidden = this.harvestSessionTurnData(conv, session, {
+    const hidden = this.harvestSessionTurnData(session, {
       turn,
       lastStepIdx: turn.lastStepIdx,
       checkStepsError,
@@ -885,13 +931,11 @@ export class AntigravityRuntime {
   }
 
   private harvestSessionTurnData(
-    conv: Conversation,
     session: LiveSession,
     options: {
       turn?: AcpTurn
       lastStepIdx?: number | null
       checkStepsError?: boolean
-      ifChangedSince?: string
     },
   ): HiddenTurnError | undefined {
     if (this.lifecycle !== 'active') return undefined
@@ -900,13 +944,8 @@ export class AntigravityRuntime {
       turnMetaFloorIdx: options.turn?.metaFloorIdx ?? null,
       lastStepIdx: options.lastStepIdx,
       checkStepsError: options.checkStepsError,
-      ifChangedSince: options.ifChangedSince,
     })
     if (data === undefined) return undefined
-    if (conv.session?.sessionId === session.sessionId) {
-      session.lastDbStamp = data.stamp
-    }
-    if (data.unchanged) return undefined
     if (options.turn !== undefined && data.estimatedTokensUsed !== undefined) {
       options.turn.estimatedContextTokens = data.estimatedTokensUsed
     }
@@ -984,6 +1023,26 @@ export class AntigravityRuntime {
     }
   }
 
+  private async openFreshSessionBlocks(
+    conv: Conversation,
+    key: string,
+    tools: readonly BridgeTool[],
+    proc: AcpProcess,
+    split: ReturnType<typeof splitSystem>,
+    systemHash: string,
+  ): Promise<AcpPromptBlock[]> {
+    await this.ensureCapacity(key)
+    try {
+      await this.establishSession(conv, tools, proc, split.system)
+    } finally {
+      this.pendingSessionSlots.delete(key)
+    }
+    conv.systemHash = systemHash
+    conv.needsRebuild = false
+    const { history, input } = splitTrailingInput(split.messages)
+    return replayPrompt(history, input)
+  }
+
   private async establishSession(
     conv: Conversation,
     tools: readonly BridgeTool[],
@@ -999,7 +1058,13 @@ export class AntigravityRuntime {
       )
     }
     if (resumable === undefined) this.dropResumableSession(conv.key)
+    const oldSid = conv.session?.sessionId
+    const oldProc = conv.session?.process
     this.clearSession(conv)
+    if (oldSid !== undefined) {
+      if (oldProc?.alive) await oldProc.closeSession(oldSid).catch(() => {})
+      removeSessionArtifacts(this.home, oldSid)
+    }
     // On session/resume, keep the original frozen tool list so tools/list never
     // mutates the cached prefix; dormant tool changes travel via consumeToolDelta().
     const advertisedTools =
@@ -1130,9 +1195,11 @@ export class AntigravityRuntime {
     if (conflict) return pickPermission(request.options, 'reject_once')
 
     const effectiveKind = reported?.kind ?? request.toolCall?.kind
+    const mcpVerified =
+      tenant?.mcpSeen === true || this.bridge.hasHandshake(session.tenantKey)
     const isUnprefixedMcp =
       serverName === undefined &&
-      tenant?.mcpSeen === true &&
+      mcpVerified &&
       (effectiveKind === undefined || effectiveKind === 'other')
     if (
       (serverName === MCP_SERVER_NAME || isUnprefixedMcp) &&
@@ -1153,7 +1220,7 @@ export class AntigravityRuntime {
       toolName === undefined &&
       effectiveKind === 'other' &&
       isEmptyInput(request.toolCall?.rawInput) &&
-      tenant?.mcpSeen === true
+      mcpVerified
     ) {
       return pickPermission(request.options, 'allow_once')
     }
@@ -1273,6 +1340,9 @@ export class AntigravityRuntime {
     this.lastError = undefined
     const work = (async () => {
       const pre = await this.runPreflight()
+      if (this.lifecycle !== 'active') {
+        throw new LlmError('Antigravity ACP runtime is disposed.', 'PROVIDER_ERROR')
+      }
       const argv = [
         pre.binary,
         'acp',
@@ -1295,6 +1365,7 @@ export class AntigravityRuntime {
         clientVersion: VERSION,
         log: (msg) => this.host.log.warn(msg),
       })
+      this.startingProc = proc
       proc.onExit((error) => {
         if (this.process === proc) {
           this.process = undefined
@@ -1302,7 +1373,7 @@ export class AntigravityRuntime {
         }
         for (const conv of this.conversations.values()) {
           if (conv.session?.process === proc) {
-            const hadActiveTurn = conv.turn?.isActive === true
+            const hadActiveTurn = conv.inUse || conv.turn?.isActive === true
             conv.turn?.fail(new LlmError(error.message, 'PROVIDER_ERROR'))
             const resumable = !hadActiveTurn
               ? this.snapshotResumable(conv)
@@ -1327,6 +1398,10 @@ export class AntigravityRuntime {
         proc.stop()
         throw err
       })
+      if (this.lifecycle !== 'active') {
+        proc.stop()
+        throw new LlmError('Antigravity ACP runtime is disposed.', 'PROVIDER_ERROR')
+      }
       if (init?.agentInfo?.version) {
         assertSupportedAgyVersion(init.agentInfo.version, pre.binary)
       }
@@ -1337,6 +1412,7 @@ export class AntigravityRuntime {
       ) {
         this.host.onModelsChanged()
       }
+      this.startingProc = undefined
       this.process = proc
       this.state = 'ready'
       this.startSweeper()
@@ -1346,11 +1422,16 @@ export class AntigravityRuntime {
     try {
       return await work
     } catch (err) {
-      this.state = 'error'
-      this.lastError = err instanceof Error ? err.message : String(err)
+      if (this.lifecycle === 'active') {
+        this.state = 'error'
+        this.lastError = err instanceof Error ? err.message : String(err)
+      }
       throw err
     } finally {
-      if (this.starting === work) this.starting = undefined
+      if (this.starting === work) {
+        this.starting = undefined
+        this.startingProc = undefined
+      }
     }
   }
 
@@ -1360,7 +1441,14 @@ export class AntigravityRuntime {
       const live = [...this.conversations.values()].filter(
         (c) => c.key !== incomingKey && c.session !== undefined,
       )
-      if (live.length < this.host.config.maxLiveSessions) return
+      const pendingOther = [...this.pendingSessionSlots].filter(
+        (k) =>
+          k !== incomingKey && this.conversations.get(k)?.session === undefined,
+      ).length
+      if (live.length + pendingOther < this.host.config.maxLiveSessions) {
+        this.pendingSessionSlots.add(incomingKey)
+        return
+      }
       const idle = live
         .filter((c) => !c.inUse && (!c.turn || !c.turn.isActive))
         .sort((a, b) => a.lastUsedMs - b.lastUsedMs)
@@ -1376,6 +1464,7 @@ export class AntigravityRuntime {
             continue
           }
           await this.parkOrCloseIdleSession(victim)
+          this.pendingSessionSlots.add(incomingKey)
           return
         } finally {
           victimRelease()
@@ -1783,6 +1872,3 @@ export function mapError(err: unknown): LlmError {
   if (INVALID_ARGUMENT_RE.test(msg)) return new LlmError(msg, 'INVALID_REQUEST')
   return new LlmError(msg, 'PROVIDER_ERROR')
 }
-
-// Re-export flattenConfigOptions for callers that previously imported it via runtime.
-export { flattenConfigOptions }

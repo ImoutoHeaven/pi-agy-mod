@@ -19,7 +19,7 @@ import { tmpdir } from 'node:os'
 import { delimiter, dirname, join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { test } from 'node:test'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { AcpProcess } from '../src/acp-process.ts'
 import {
   buildAgyEnv,
@@ -64,6 +64,16 @@ test('isDefaultPiAgyHome matches normalized default path and rejects custom home
   )
 })
 
+function tryFileSymlink(target, path) {
+  try {
+    symlinkSync(target, path)
+    return true
+  } catch (error) {
+    if (process.platform === 'win32' && error?.code === 'EPERM') return false
+    throw error
+  }
+}
+
 test('atomicWriteFile writes atomically and rejects symlink and directory targets', (t) => {
   const root = makeTempRoot(t, 'pi-atomic-')
   const target = join(root, 'data.txt')
@@ -77,7 +87,10 @@ test('atomicWriteFile writes atomically and rejects symlink and directory target
   const outside = join(root, 'outside.txt')
   writeFileSync(outside, 'original')
   const linkPath = join(root, 'link.txt')
-  symlinkSync(outside, linkPath)
+  if (!tryFileSymlink(outside, linkPath)) {
+    t.skip('file symlinks require elevated privileges on Windows')
+    return
+  }
   assert.throws(() => atomicWriteFile(linkPath, 'hijacked'), /symlink|non-regular/i)
   assert.equal(readFileSync(outside, 'utf8'), 'original')
 
@@ -133,7 +146,10 @@ test('syncOAuthToken enforces custom PI_AGY_HOME isolation, skips symlinked/same
   // 2. Symlinked source token is skipped; falls back to next regular file.
   const secretFile = join(root, 'outside-secret')
   writeFileSync(secretFile, 'do-not-copy')
-  symlinkSync(secretFile, join(envCliDir, 'antigravity-oauth-token'))
+  if (!tryFileSymlink(secretFile, join(envCliDir, 'antigravity-oauth-token'))) {
+    t.skip('file symlinks require elevated privileges on Windows')
+    return
+  }
   writeFileSync(join(envAgyDir, 'antigravity-oauth-token'), 'regular-agy-token')
   syncOAuthToken(defaultPiHome, userHome, {
     ANTIGRAVITY_CLI_HOME: envCliDir,
@@ -214,7 +230,10 @@ test('prepareHome rejects symlinked settings.json, writes atomically, and warns 
   // 1. Symlinked OAuth token warns via onWarn and does not abort prepareHome.
   const decoyToken = join(root, 'decoy-token')
   writeFileSync(decoyToken, 'keep')
-  symlinkSync(decoyToken, join(defaultPiHome, 'agy', 'antigravity-oauth-token'))
+  if (!tryFileSymlink(decoyToken, join(defaultPiHome, 'agy', 'antigravity-oauth-token'))) {
+    t.skip('file symlinks require elevated privileges on Windows')
+    return
+  }
   const warnings = []
   const workspace = prepareHome(defaultPiHome, userHome, {}, (msg) =>
     warnings.push(msg),
@@ -267,6 +286,30 @@ test('prepareHome rejects symlinked settings.json, writes atomically, and warns 
   assert.equal(existsSync(join(externalConfig, 'plugins')), false)
 })
 
+test('prepareHome skips cleanArtifacts when another live sibling PID is registered', (t) => {
+  const root = makeTempRoot(t, 'pi-prepare-home-pid-')
+  const home = join(root, 'home')
+  const userHome = join(root, 'no-user-auth')
+  const dbPath = join(home, 'agy', 'conversations', 'sibling.db')
+  mkdirSync(dirname(dbPath), { recursive: true })
+  writeFileSync(dbPath, 'live-sibling-db')
+  const pidsDir = join(home, 'pids')
+  mkdirSync(pidsDir, { recursive: true })
+  // Spawn a real short-lived sibling process so its PID is genuinely alive during prepareHome.
+  const sibling = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 10000)'], {
+    stdio: 'ignore',
+  })
+  t.after(() => {
+    try {
+      sibling.kill()
+    } catch {}
+  })
+  writeFileSync(join(pidsDir, String(sibling.pid)), `${sibling.pid}\n`)
+
+  prepareHome(home, userHome, {})
+  assert.equal(existsSync(dbPath), true)
+})
+
 test('prepareHome preserves session artifacts when cleanArtifacts is false and cleans them by default', (t) => {
   const root = makeTempRoot(t, 'pi-prepare-home-preserve-')
   const home = join(root, 'home')
@@ -293,7 +336,10 @@ test('runtime warns instead of failing openSession when OAuth token sync fails',
   mkdirSync(join(defaultPiHome, 'agy'), { recursive: true })
   const decoyToken = join(root, 'decoy-token')
   writeFileSync(decoyToken, 'untouched')
-  symlinkSync(decoyToken, join(defaultPiHome, 'agy', 'antigravity-oauth-token'))
+  if (!tryFileSymlink(decoyToken, join(defaultPiHome, 'agy', 'antigravity-oauth-token'))) {
+    t.skip('file symlinks require elevated privileges on Windows')
+    return
+  }
 
   const prevHome = process.env.HOME
   const prevUserProfile = process.env.USERPROFILE
@@ -813,7 +859,7 @@ test('index.ts writes warnings to stderr only when PI_AGY_DEBUG=1', async (t) =>
   writeFileSync(
     driver,
     `import { PassThrough } from 'node:stream'
-import extension from ${JSON.stringify(join(repoRoot, 'index.ts'))}
+import extension from ${JSON.stringify(pathToFileURL(join(repoRoot, 'index.ts')).href)}
 
 let provider
 extension(

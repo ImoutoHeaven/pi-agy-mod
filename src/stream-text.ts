@@ -12,6 +12,7 @@
  */
 
 const FLIP_MIN_CHARS = 32
+const MAX_SUPPRESSED_CHARS = 32_768
 const START_MARKER = 'The following is a <SYSTEM_MESSAGE>'
 const END_MARKER = '</SYSTEM_MESSAGE>'
 
@@ -34,6 +35,9 @@ export class StreamTextFilter {
   private suppressing = false
   private suppressedAcc = ''
   private emittedAny = false
+  private stripAllNewlines = false
+  private stripMaxNewlines = 0
+  private pendingCr = false
 
   /** Feed one incoming text delta and return the sanitized text ready to emit. */
   push(delta: string): string {
@@ -45,6 +49,9 @@ export class StreamTextFilter {
 
   /** Flush any buffered trailing text (including an unclosed marker prefix) at segment/tool boundaries. */
   flush(): string {
+    this.stripAllNewlines = false
+    this.stripMaxNewlines = 0
+    this.pendingCr = false
     if (this.suppressing) {
       const unclosed = this.suppressedAcc + this.buffer
       this.buffer = ''
@@ -67,13 +74,16 @@ export class StreamTextFilter {
     this.suppressing = false
     this.suppressedAcc = ''
     this.emittedAny = false
+    this.stripAllNewlines = false
+    this.stripMaxNewlines = 0
+    this.pendingCr = false
   }
 
   private dedupeDelta(delta: string): string {
     if (
       !this.cumulative &&
       this.rawAcc.length >= FLIP_MIN_CHARS &&
-      delta.length > this.rawAcc.length &&
+      delta.length >= this.rawAcc.length &&
       delta.startsWith(this.rawAcc)
     ) {
       this.cumulative = true
@@ -99,6 +109,51 @@ export class StreamTextFilter {
     let out = ''
 
     while (this.buffer.length > 0) {
+      if (this.stripAllNewlines) {
+        let i = 0
+        while (
+          i < this.buffer.length &&
+          (this.buffer[i] === '\r' || this.buffer[i] === '\n')
+        ) {
+          i++
+        }
+        if (i > 0) this.buffer = this.buffer.slice(i)
+        if (this.buffer.length === 0) break
+        this.stripAllNewlines = false
+      } else if (this.stripMaxNewlines > 0 || this.pendingCr) {
+        let i = 0
+        if (this.pendingCr) {
+          this.pendingCr = false
+          if (this.buffer[0] === '\n') i++
+        }
+        while (i < this.buffer.length && this.stripMaxNewlines > 0) {
+          if (this.buffer[i] === '\n') {
+            i++
+            this.stripMaxNewlines--
+          } else if (this.buffer[i] === '\r') {
+            if (i + 1 < this.buffer.length) {
+              if (this.buffer[i + 1] === '\n') {
+                i += 2
+                this.stripMaxNewlines--
+              } else {
+                this.stripMaxNewlines = 0
+                break
+              }
+            } else {
+              i++
+              this.stripMaxNewlines--
+              this.pendingCr = true
+              break
+            }
+          } else {
+            this.stripMaxNewlines = 0
+            break
+          }
+        }
+        if (i > 0) this.buffer = this.buffer.slice(i)
+        if (this.buffer.length === 0) break
+      }
+
       if (!this.suppressing) {
         const startIdx = this.buffer.indexOf(START_MARKER)
         if (startIdx !== -1) {
@@ -133,27 +188,11 @@ export class StreamTextFilter {
 
       const endIdx = this.buffer.indexOf(END_MARKER)
       if (endIdx !== -1) {
-        let afterEnd = endIdx + END_MARKER.length
-        if (!this.emittedAny) {
-          while (
-            afterEnd < this.buffer.length &&
-            (this.buffer[afterEnd] === '\r' || this.buffer[afterEnd] === '\n')
-          ) {
-            afterEnd++
-          }
-        } else if (this.buffer.startsWith('\r\n\r\n', afterEnd)) {
-          afterEnd += 4
-        } else if (
-          this.buffer.startsWith('\n\n', afterEnd) ||
-          this.buffer.startsWith('\r\n', afterEnd)
-        ) {
-          afterEnd += 2
-        } else if (this.buffer.startsWith('\n', afterEnd)) {
-          afterEnd += 1
-        }
-        this.buffer = this.buffer.slice(afterEnd)
+        this.buffer = this.buffer.slice(endIdx + END_MARKER.length)
         this.suppressing = false
         this.suppressedAcc = ''
+        if (!this.emittedAny) this.stripAllNewlines = true
+        else this.stripMaxNewlines = 2
         continue
       }
 
@@ -164,6 +203,13 @@ export class StreamTextFilter {
       } else {
         this.suppressedAcc += this.buffer
         this.buffer = ''
+      }
+      if (this.suppressedAcc.length + this.buffer.length > MAX_SUPPRESSED_CHARS) {
+        out += this.suppressedAcc + this.buffer
+        this.emittedAny = true
+        this.suppressedAcc = ''
+        this.buffer = ''
+        this.suppressing = false
       }
       break
     }

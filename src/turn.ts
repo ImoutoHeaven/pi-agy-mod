@@ -128,6 +128,7 @@ export class AcpTurn {
     }
     this.lastActivityAtMs = performance.now()
     this.flushText()
+    this.textFilter.reset()
     const id = `call_${randomBytes(12).toString('hex')}`
     const call: ParkedCall = {
       id,
@@ -357,25 +358,26 @@ export function toTokenUsage(
   const segPromptSum = segBuckets[0] + segBuckets[1] + segBuckets[2]
   const promptSource = segPromptSum > 0 ? seg : usage
   const rawPrompt = segPromptSum > 0 ? segBuckets : promptBuckets(usage)
+  const rawPromptSum = rawPrompt[0] + rawPrompt[1] + rawPrompt[2]
 
   const liveUsed = positiveInt(options?.contextTokens)
   const liveEstimated = positiveInt(options?.estimatedContextTokens)
   const segOutput = nonNegativeInt(seg.outputTokens)
+  const scale = Math.max(1, calls)
+  const stepOutput = Math.round(segOutput / scale)
   let promptCap: number
   let totalTokens: number
   if (liveUsed !== undefined) {
     // usage_update.used already includes output tokens for the latest step.
     totalTokens = liveUsed
-    promptCap =
-      calls <= 1 && liveUsed > segOutput ? liveUsed - segOutput : liveUsed
+    promptCap = liveUsed > stepOutput ? liveUsed - stepOutput : liveUsed
   } else if (liveEstimated !== undefined) {
     // gen_metadata.estimated_tokens_used is a pre-request prompt estimate only.
     promptCap = liveEstimated
-    totalTokens = liveEstimated + Math.round(segOutput / Math.max(1, calls))
+    totalTokens = liveEstimated + stepOutput
   } else {
-    const scale = Math.max(1, calls)
-    promptCap = Math.max(0, Math.round(segPromptSum / scale))
-    totalTokens = promptCap + segOutput
+    promptCap = Math.max(0, Math.round(rawPromptSum / scale))
+    totalTokens = promptCap + stepOutput
   }
 
   const [input, cacheRead, cacheWrite] = capPromptBuckets(rawPrompt, promptCap)
@@ -520,9 +522,9 @@ async function* stepChunks(
     }
     if (event.type === 'park') {
       const batch: ParkedCall[] = [event.call]
-      const deadline = Date.now() + host.parkSettleMs
-      while (Date.now() < deadline && !signal?.aborted) {
-        const remaining = deadline - Date.now()
+      const deadline = performance.now() + host.parkSettleMs
+      while (performance.now() < deadline && !signal?.aborted) {
+        const remaining = deadline - performance.now()
         if (remaining <= 0) break
         const hasMore = await turn.events.wait(signal, remaining)
         if (!hasMore) break

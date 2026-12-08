@@ -11,7 +11,7 @@ and 1M context windows while running an unmodified, read-only pinned `agy.exe`.
 - Windows x86_64 (for `agy-doorstop` native patches; TypeScript runtime is cross-platform).
 - Node.js >= 22.19.0 and Pi (`@earendil-works/pi-coding-agent`) >= 1.5.0 (verified on `1.8.0`).
 - MinGW-w64 (`x86_64-w64-mingw32-gcc`) and Python 3 (only required to rebuild `dbghelp.dll`).
-- Official `agy` CLI (`1.5.25`), signed in once with `agy` (or `agy acp --login`).
+- Official `agy` CLI (`>= 1.5.23`, mods verified on `1.5.25`–`1.5.26`), signed in once with `agy` (or `agy acp --login`).
 
 ## Quickstart (OOBE)
 
@@ -45,8 +45,9 @@ When `PI_AGY_COMMAND` is unset on Windows, the extension resolves
 | `no-retry-notices.json` | Silences internal retry/output-cap notices from assistant text output. |
 | `no-step-truncation.json` | Disables per-step (`USER_INPUT` 192 KB) string truncation. |
 
-Disable any mod by setting `"enabled": false` in its JSON file, or set
-`AGY_DOORSTOP_DISABLE=1` to bypass the loader entirely.
+Preflight verifies that `dbghelp.dll` and all 12 mods are enabled alongside the
+resolved `agy` binary. Set `AGY_DOORSTOP_DISABLE=1` to bypass patching when
+running `agy.exe` standalone or with `requireDoorstop: false`.
 
 ## Commands
 

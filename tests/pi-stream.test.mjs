@@ -546,18 +546,18 @@ test('streamPi aligns prompt usage with live context occupancy, prevents false o
       pricedModel,
     )
     assert.equal(step2.message.stopReason, 'stop')
-    assert.equal(step2.message.usage.input, 509)
+    assert.equal(step2.message.usage.input, 494)
     assert.equal(step2.message.usage.output, 50)
-    assert.equal(step2.message.usage.cacheRead, 339)
+    assert.equal(step2.message.usage.cacheRead, 329)
     assert.equal(step2.message.usage.totalTokens, 848)
     assert.equal(calculateContextTokens(step2.message.usage), 848)
     assert.equal(runtime.status().lastTurn.usage.inputTokens, 600)
     assert.equal(runtime.status().lastTurn.usage.cachedReadTokens, 400)
-    assert.ok(Math.abs(step2.message.usage.cost.input - 0.001018) < 1e-12)
+    assert.ok(Math.abs(step2.message.usage.cost.input - 0.000988) < 1e-12)
     assert.ok(Math.abs(step2.message.usage.cost.output - 0.0002) < 1e-12)
-    assert.ok(Math.abs(step2.message.usage.cost.cacheRead - 0.0001695) < 1e-12)
+    assert.ok(Math.abs(step2.message.usage.cost.cacheRead - 0.0001645) < 1e-12)
     assert.equal(step2.message.usage.cost.cacheWrite, 0)
-    assert.ok(Math.abs(step2.message.usage.cost.total - 0.0013875) < 1e-12)
+    assert.ok(Math.abs(step2.message.usage.cost.total - 0.0013525) < 1e-12)
 
     // Issue #47: tool-heavy turn with cumulative input+cacheRead > 512,000 but live occupancy 76,210
     // must NOT trip Pi's silent isContextOverflow(message, 512_000).
@@ -582,8 +582,8 @@ test('streamPi aligns prompt usage with live context occupancy, prevents false o
       heavyOpts,
     )
     assert.equal(heavyStep2.message.stopReason, 'stop')
-    assert.equal(heavyStep2.message.usage.input, 12_606)
-    assert.equal(heavyStep2.message.usage.cacheRead, 63_604)
+    assert.equal(heavyStep2.message.usage.input, 12_259)
+    assert.equal(heavyStep2.message.usage.cacheRead, 61_851)
     assert.equal(heavyStep2.message.usage.totalTokens, 76_210)
     assert.equal(calculateContextTokens(heavyStep2.message.usage), 76_210)
     assert.equal(isContextOverflow(heavyStep2.message, 512_000), false)

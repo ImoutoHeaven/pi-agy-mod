@@ -43,6 +43,16 @@ import { formatQuota, formatStatus } from '../src/format.ts'
 import { runCommand, spawnAcp } from '../src/host.ts'
 import { parseUsage, QuotaReader, readLoggedEmail } from '../src/quota.ts'
 
+function tryFileSymlink(target, path) {
+  try {
+    symlinkSync(target, path)
+    return true
+  } catch (error) {
+    if (process.platform === 'win32' && error?.code === 'EPERM') return false
+    throw error
+  }
+}
+
 function restoreEnv(key, value) {
   delete process.env[key]
   Object.assign(
@@ -440,12 +450,8 @@ test('quota reads without ACP startup, coalesces requests and preserves command 
 test('quota command survives failed optional model discovery', async (t) => {
   isolateHome(t)
   const root = mkdtempSync(join(tmpdir(), 'pi-quota-command-'))
-  const command = join(root, 'agy')
-  writeFileSync(
-    command,
-    '#!/bin/sh\ncase "$*" in "usage --output-format json") echo \'{"command":{"data":{"groups":[]}}}\';; *) exit 42;; esac\n',
-    { mode: 0o755 },
-  )
+  const command = join(root, process.platform === 'win32' ? 'agy.exe' : 'agy')
+  writeFileSync(command, 'stub', { mode: 0o755 })
   const old = process.env.PI_AGY_COMMAND
   process.env.PI_AGY_COMMAND = command
   t.after(() => {
@@ -455,15 +461,29 @@ test('quota command survives failed optional model discovery', async (t) => {
   })
   const handlers = new Map()
   let cmd, notice
-  extension({
-    registerProvider() {},
-    on(name, fn) {
-      handlers.set(name, fn)
+  extension(
+    {
+      registerProvider() {},
+      on(name, fn) {
+        handlers.set(name, fn)
+      },
+      registerCommand(_name, definition) {
+        cmd = definition
+      },
     },
-    registerCommand(_name, definition) {
-      cmd = definition
+    {
+      runCommand: async (argv) => {
+        if (argv.slice(1).join(' ') === 'usage --output-format json') {
+          return {
+            code: 0,
+            stdout: '{"command":{"data":{"groups":[]}}}\n',
+            stderr: '',
+          }
+        }
+        return { code: 42, stdout: '', stderr: 'discovery failed' }
+      },
     },
-  })
+  )
   try {
     await cmd.handler('quota', {
       ui: {
@@ -1495,12 +1515,13 @@ test('readSessionContextMetadata reads WAL SQLite metadata safely and rejects sy
   outsideDb.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(1, blob512k)
   outsideDb.close()
 
-  symlinkSync(outsideDbPath, join(convDir, 'sym-file.db'))
-  assert.equal(
-    readSessionTurnData(home, 'sym-file', { metaFloorIdx: 0 }),
-    undefined,
-  )
-  assert.equal(readSessionCursors(home, 'sym-file'), null)
+  if (tryFileSymlink(outsideDbPath, join(convDir, 'sym-file.db'))) {
+    assert.equal(
+      readSessionTurnData(home, 'sym-file', { metaFloorIdx: 0 }),
+      undefined,
+    )
+    assert.equal(readSessionCursors(home, 'sym-file'), null)
+  }
 
   rmSync(convDir, { recursive: true, force: true })
   symlinkSync(outside, convDir, 'junction')
@@ -1629,7 +1650,10 @@ test('readLoggedEmail scans directory cli.log and newest 10 rotated logs with co
   const secretLog = join(outsideDir, 'escaped.log')
   writeFileSync(secretLog, 'applyAuthResult: email=escaped@example.com\n')
   utimesSync(secretLog, 1_700_009_000, 1_700_009_000)
-  symlinkSync(secretLog, join(logDir, 'cli-99.log'))
+  if (!tryFileSymlink(secretLog, join(logDir, 'cli-99.log'))) {
+    t.skip('file symlinks require elevated privileges on Windows')
+    return
+  }
   assert.equal(readLoggedEmail([agyDir]), undefined)
 
   // Match inside one of the newest 10 rotated logs is found; newer rotated log beats older cli.log.
@@ -2002,7 +2026,10 @@ test('extractContextWindowMetadata decodes estimated_tokens_used and SQLite reje
   createDb('sym-wal')
   const extWal = join(outside, 'ext.db-wal')
   writeFileSync(extWal, '')
-  symlinkSync(extWal, join(convDir, 'sym-wal.db-wal'))
+  if (!tryFileSymlink(extWal, join(convDir, 'sym-wal.db-wal'))) {
+    t.skip('file symlinks require elevated privileges on Windows')
+    return
+  }
   assert.equal(
     readSessionTurnData(home, 'sym-wal', { metaFloorIdx: 0 }),
     undefined,

@@ -18,7 +18,7 @@ pi -e ./index.ts
 | Path | Responsibility |
 | --- | --- |
 | `index.ts` | Pi provider registration (`antigravity-acp`), `/agy-acp` commands, TUI loaders/warnings, and lifecycle hooks. |
-| `src/runtime.ts`, `src/turn.ts`, `src/history.ts`, `src/permissions.ts` | ACP session orchestration, parallel tool-call parking, single-shot replay, token-usage normalization, and fail-closed permission checks. |
+| `src/runtime.ts`, `src/turn.ts`, `src/stream-text.ts`, `src/history.ts`, `src/permissions.ts` | ACP session orchestration, parallel tool-call parking, stream sanitization, single-shot replay, token-usage normalization, and fail-closed permission checks. |
 | `src/acp-process.ts`, `src/jsonrpc.ts`, `src/mcp-bridge.ts` | ACP stdio transport, NDJSON JSON-RPC peer, loopback MCP HTTP/SSE bridge, and dynamic tool deltas (`pi_call_tool`). |
 | `src/preflight.ts`, `src/host.ts`, `src/session-db.ts` | OOBE `vendor/agy/` discovery, 12-mod doorstop alignment check, subprocess hardening, and read-only SQLite hidden error inspection. |
 | `src/config.ts`, `src/catalog.ts`, `src/quota.ts`, `src/quota-match.ts`, `src/format.ts`, `src/pi-stream.ts`, `src/protocol.ts`, `src/util.ts`, `src/version.ts` | Configuration (`CONTEXT_WINDOW_1M`), model catalog cache, `agy usage` quota reader, formatting, and Pi stream conversion. |

@@ -27,21 +27,16 @@ import { digest, isRecord } from './util.ts'
 export function requestMessages(messages: Message[]): RequestMessage[] {
   let leadingSystem = true
   return messages.flatMap<RequestMessage>((message) => {
-    const id = digest(message)
     if (message.role === 'system') {
       const text = leadingSystem
         ? getSystemMessageText(message)
         : renderSystemMessageUpdate(message)
       if (!leadingSystem && text.trim().length === 0) return []
+      const content: ContentBlock[] = [{ type: 'text', text }]
       return {
-        id,
+        id: digest({ role: 'system', content }),
         role: 'system',
-        content: [
-          {
-            type: 'text',
-            text,
-          },
-        ],
+        content,
       }
     }
     leadingSystem = false
@@ -63,22 +58,33 @@ export function requestMessages(messages: Message[]): RequestMessage[] {
                 return block
             }
           })
-    if (message.role === 'toolResult')
+    if (message.role === 'toolResult') {
       return {
-        id,
+        id: digest({
+          role: 'tool',
+          toolCallId: message.toolCallId,
+          isError: message.isError,
+          content,
+        }),
         role: 'tool',
         toolCallId: message.toolCallId,
         isError: message.isError,
         content,
       }
-    if (message.role === 'assistant')
+    }
+    if (message.role === 'assistant') {
       return {
-        id,
+        id: digest({ role: 'assistant', content }),
         role: 'assistant',
         source: { kind: 'model', provider: message.provider },
         content,
       }
-    return { id, role: 'user', content }
+    }
+    return {
+      id: digest({ role: 'user', content }),
+      role: 'user',
+      content,
+    }
   })
 }
 

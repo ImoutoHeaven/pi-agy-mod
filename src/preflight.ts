@@ -20,6 +20,7 @@ import {
   readdirSync,
   readFileSync,
   realpathSync,
+  rmSync,
   statSync,
   type BigIntStats,
 } from 'node:fs'
@@ -30,6 +31,7 @@ import { readJson } from './config.ts'
 import { removeArtifacts } from './session-db.ts'
 import {
   atomicWriteFile,
+  isRecord,
   lstatBigIntOrMissing,
   lstatOrMissing,
 } from './util.ts'
@@ -467,9 +469,10 @@ export function prepareHome(
     ].join('\n'),
   )
   const appData = ensureRealDirectory(home, ['agy'])
-  if (options.cleanArtifacts !== false) {
-    // Pi owns conversation history; cold startup cleans stale ACP artifacts from prior processes.
-    // shortcut: cleanup requires an exclusive home; add locking before supporting shared homes.
+  const pidsDir = ensureRealDirectory(home, ['pids'])
+  registerHomePid(home)
+  if (options.cleanArtifacts !== false && !hasOtherLiveHomePids(pidsDir)) {
+    // Pi owns conversation history; cold startup cleans stale ACP artifacts when no sibling process is active.
     removeArtifacts(appData, [
       'conversations',
       'brain',
@@ -543,6 +546,65 @@ export const REQUIRED_DOORSTOP_MODS = [
   'no-step-truncation.json',
 ] as const
 
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === 'EPERM'
+  }
+}
+
+/** Register the current process under `<home>/pids/<pid>` so sibling processes do not wipe live artifacts. */
+export function registerHomePid(home: string): void {
+  try {
+    const pidsDir = ensureRealDirectory(home, ['pids'])
+    writeIfChanged(join(pidsDir, String(process.pid)), `${process.pid}\n`)
+  } catch {
+    // Best-effort process registration.
+  }
+}
+
+/** Remove the current process's PID marker from `<home>/pids/<pid>`. */
+export function unregisterHomePid(home: string): void {
+  try {
+    rmSync(join(home, 'pids', String(process.pid)), { force: true })
+  } catch {
+    // Best-effort cleanup.
+  }
+}
+
+function hasOtherLiveHomePids(pidsDir: string): boolean {
+  try {
+    for (const entry of readdirSync(pidsDir)) {
+      if (!/^\d+$/.test(entry)) continue
+      const pid = Number(entry)
+      if (pid === process.pid) continue
+      if (isProcessAlive(pid)) return true
+      try {
+        rmSync(join(pidsDir, entry), { force: true })
+      } catch {
+        // Ignore stale PID cleanup failure.
+      }
+    }
+  } catch {
+    // If pidsDir cannot be listed, assume no sibling process is active.
+  }
+  return false
+}
+
+function isModEnabled(dir: string, modFilename: string): boolean {
+  const modPath = join(dir, 'agy-mods', modFilename)
+  if (!existsSync(modPath)) return false
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(modPath, 'utf8'))
+    return isRecord(parsed) && parsed.enabled !== false
+  } catch {
+    return false
+  }
+}
+
 /**
  * Check whether `dbghelp.dll` and an enabled declarative mod JSON file exist
  * alongside `binaryPath`.
@@ -554,19 +616,7 @@ export function detectDoorstopMod(
   if (!binaryPath) return false
   const dir = dirname(binaryPath)
   if (!existsSync(join(dir, 'dbghelp.dll'))) return false
-  const modPath = join(dir, 'agy-mods', modFilename)
-  if (!existsSync(modPath)) return false
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(modPath, 'utf8'))
-    return (
-      typeof parsed === 'object' &&
-      parsed !== null &&
-      !Array.isArray(parsed) &&
-      (parsed as Record<string, unknown>).enabled !== false
-    )
-  } catch {
-    return false
-  }
+  return isModEnabled(dir, modFilename)
 }
 
 /**
@@ -580,9 +630,7 @@ export function assertDoorstopAligned(binaryPath: string): void {
       `antigravity-acp: missing dbghelp.dll alongside ${binaryPath}; run \`npm run pin-agy\` to deploy doorstop and mods`,
     )
   }
-  const missing = REQUIRED_DOORSTOP_MODS.filter(
-    (mod) => !detectDoorstopMod(binaryPath, mod),
-  )
+  const missing = REQUIRED_DOORSTOP_MODS.filter((mod) => !isModEnabled(dir, mod))
   if (missing.length > 0) {
     throw new Error(
       `antigravity-acp: missing or disabled required doorstop mods alongside ${binaryPath}: ${missing.join(', ')}; run \`npm run pin-agy\``,

@@ -253,6 +253,25 @@ export class AcpProcess {
     this.terminateChild()
   }
 
+  /** Terminate the process and await child exit (bounded) so OS handles and locks release cleanly. */
+  async stopAndWait(timeoutMs = 5_000): Promise<void> {
+    this.stop()
+    const child = this.child
+    if (!child || this.childExited) return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      await Promise.race([
+        child.exited.catch(() => {}),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, timeoutMs)
+          timer.unref?.()
+        }),
+      ])
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }
+
   private terminateChild(): void {
     if (this.childTerminated || this.childExited) return
     this.childTerminated = true

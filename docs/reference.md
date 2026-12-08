@@ -53,6 +53,6 @@ If any file is missing or disabled, startup fails with instructions to run
 
 ## Compatibility limits
 
-- Requires Node.js >= 22.19.0, Pi >= 1.5.0 (verified on `1.8.0`), and `agy` >= 1.5.23 (mods verified on `1.5.25` Windows x86_64).
+- Requires Node.js >= 22.19.0, Pi >= 1.5.0 (verified on `1.8.0`), and `agy` >= 1.5.23 (mods verified on `1.5.25`–`1.5.26` Windows x86_64).
 - Sampling parameters, output limits, and forced `toolChoice` are not mapped to ACP.
 - `agy usage` reads the global `agy` account (it does not accept `--gemini-dir`).

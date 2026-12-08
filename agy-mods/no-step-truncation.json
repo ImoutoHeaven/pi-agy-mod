@@ -4,6 +4,6 @@
   "symbol": "google3/third_party/jetski/cortex/chatconverters/chatconverters.(*TrajectoryChatConverter).getMaxTokensForStep",
   "match_mode": "offset",
   "offset": 0,
-  "expected": "49 3b 66 10 76 74 55 48 89 e5",
+  "expected": "49 3b 66 10 76 ?? 55 48 89 e5",
   "patch": "31 c0 c3"
 }

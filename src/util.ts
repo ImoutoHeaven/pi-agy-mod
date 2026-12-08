@@ -178,14 +178,27 @@ export class KeyedMutex {
   }
 }
 
+function canonicalize(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalize)
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const v = (value as Record<string, unknown>)[key]
+      if (v !== undefined) out[key] = canonicalize(v)
+    }
+    return out
+  }
+  return value
+}
+
 /**
- * Stable short digest of a JSON-serializable value.
+ * Stable short digest of a JSON-serializable value with canonical key ordering.
  * @param value - hashed value.
  * @returns hex digest prefix.
  */
 export function digest(value: unknown): string {
   return createHash('sha256')
-    .update(JSON.stringify(value))
+    .update(JSON.stringify(canonicalize(value)))
     .digest('hex')
     .slice(0, 24)
 }
