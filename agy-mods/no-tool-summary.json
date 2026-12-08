@@ -1,9 +1,20 @@
 {
   "name": "no-tool-summary",
   "enabled": true,
-  "symbol": "google3/third_party/oneharness/internal/core/tooldecorators/tooldecorators.augmentParameterSchema",
-  "match_mode": "offset",
-  "offset": 0,
-  "expected": "49 3b 66 10 0f 86 ?? ?? ?? ?? 55 48 89 e5",
-  "patch": "31 ff c3"
+  "patches": [
+    {
+      "symbol": "google3/third_party/oneharness/internal/core/tooldecorators/tooldecorators.augmentParameterSchema",
+      "match_mode": "offset",
+      "offset": 0,
+      "expected": "49 3b 66 10 0f 86 ?? ?? ?? ?? 55 48 89 e5",
+      "patch": "31 ff c3"
+    },
+    {
+      "symbol": "google3/third_party/oneharness/internal/core/tooldecorators/tooldecorators.AddIntentFieldsToSchema",
+      "match_mode": "offset",
+      "offset": 0,
+      "expected": "49 3b 66 10 76 ?? 55 48 89 e5",
+      "patch": "31 ff 31 f6 c3"
+    }
+  ]
 }

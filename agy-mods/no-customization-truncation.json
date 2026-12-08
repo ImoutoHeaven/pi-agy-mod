@@ -1,0 +1,9 @@
+{
+  "name": "no-customization-truncation",
+  "enabled": true,
+  "symbol": "google3/third_party/jetski/cortex/customizations/customizations.truncateLeavesFromBreakdownWithExempt",
+  "match_mode": "offset",
+  "offset": 0,
+  "expected": "4c 8d 64 24 ?? 4d 3b 66 10 0f 86 ?? ?? ?? ?? 55 48 89 e5",
+  "patch": "31 c0 c3"
+}

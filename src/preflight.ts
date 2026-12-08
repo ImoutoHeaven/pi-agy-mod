@@ -539,6 +539,7 @@ export const REQUIRED_DOORSTOP_MODS = [
   'no-autoupdate.json',
   'no-builtin-tools.json',
   'no-checkpoint.json',
+  'no-customization-truncation.json',
   'no-dynamic-reminders.json',
   'no-internal-retry.json',
   'no-lazy-mcp.json',
