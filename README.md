@@ -1,70 +1,60 @@
-# pi-agy-acp
+# pi-agy-mod
 
-[![CI](https://github.com/fdkevin0/pi-agy-acp/actions/workflows/ci.yml/badge.svg)](https://github.com/fdkevin0/pi-agy-acp/actions/workflows/ci.yml)
-[![npm](https://img.shields.io/npm/v/pi-agy-acp)](https://www.npmjs.com/package/pi-agy-acp)
+Google Antigravity ACP provider extension for Pi Coding Agent, paired with a
+declarative `agy-doorstop` (`dbghelp.dll`) runtime patcher on Windows x86_64.
 
-Use Google Antigravity in Pi through the official, locally installed `agy` CLI.
-This extension registers the `antigravity-acp` provider and lets Pi execute the
-model's tool calls. It supports streaming text and reasoning, images, and
-parallel tool calls.
+Pi owns context compaction, full MCP tool schemas, long-running tool execution,
+and 1M context windows while running an unmodified, read-only pinned `agy.exe`.
 
 ## Prerequisites
 
-- Node.js >= 22.19.0.
-- Pi (`@earendil-works/pi-coding-agent`) 1.5.x.
-- The official `agy` CLI >= 1.5.23, signed in with your Google account.
-  Run `agy` (or `agy acp --login` in headless/SSH terminals) to complete sign-in
-  before using the extension.
+- Windows x86_64 (for `agy-doorstop` native patches; TypeScript runtime is cross-platform).
+- Node.js >= 22.19.0 and Pi (`@earendil-works/pi-coding-agent`) 1.5.x.
+- MinGW-w64 (`x86_64-w64-mingw32-gcc`) and Python 3 (only required to rebuild `dbghelp.dll`).
+- Official `agy` CLI (`1.5.25`), signed in once with `agy` (or `agy acp --login`).
 
-## Install
-
-Install from GitHub (recommended) or npm:
+## Quickstart (OOBE)
 
 ```sh
-pi install git:github.com/fdkevin0/pi-agy-acp
-# Or:
-pi install npm:pi-agy-acp
+npm install
+npm run pin-agy
+pi -e ./index.ts
 ```
 
-Add `-l` to install only for the current project (`.pi/settings.json`). To try,
-update, or remove the extension:
+`npm run pin-agy` copies your installed `agy.exe` into `vendor/agy/agy.exe`
+(read-only), deploys `vendor/agy/dbghelp.dll` and all 7 `agy-mods/*.json` files,
+and verifies every patch with `AGY_DOORSTOP_LOG=1 vendor/agy/agy.exe --version`.
 
-```sh
-pi -e git:github.com/fdkevin0/pi-agy-acp
-pi update --extensions
-pi remove git:github.com/fdkevin0/pi-agy-acp
-```
+When `PI_AGY_COMMAND` is unset on Windows, the extension resolves
+`vendor/agy/agy.exe` automatically.
 
-For npm, remove `npm:pi-agy-acp` instead. Add `-l` when removing a project-local
-installation. See [development setup](docs/development.md) for local testing.
+## Included Native Mods (`agy-mods/`)
 
-## Usage
+| Mod | Effect |
+| --- | --- |
+| `context-1m.json` | Sets all models to a 1,000,000-token context window in `agy`. |
+| `no-autoupdate.json` | Disables background self-updates in `updater.triggerUpdateShared`. |
+| `no-checkpoint.json` | Disables internal checkpointing/compaction in `checkpoint.shouldCheckpoint`. |
+| `no-lazy-mcp.json` | Exposes all enabled MCP tools eagerly without 1.5 KB lazy truncation. |
+| `no-mcp-timeout.json` | Removes the 180 s MCP tool call deadline and raises manager fallback to 3600 s. |
+| `no-retry-notices.json` | Silences internal retry/output-cap notices from assistant text output. |
+| `no-step-truncation.json` | Disables per-step (`USER_INPUT` 192 KB) string truncation. |
 
-Start `pi`, then use `/model` to select a model under `antigravity-acp` (or run
-`/agy-acp refresh` to force a live catalog refresh). Available models and
-reasoning levels are discovered dynamically from your Antigravity account and
-cached locally in `catalog.json`.
+Disable any mod by setting `"enabled": false` in its JSON file, or set
+`AGY_DOORSTOP_DISABLE=1` to bypass the loader entirely.
+
+## Commands
 
 | Command | Purpose |
 | --- | --- |
-| `/agy-acp` or `/agy-acp status` | Show runtime state, account details, models, sessions, and the last turn. |
-| `/agy-acp quota [used\|remaining]` | Show account details, grouped quota bars, and reset countdowns (remembers the last selected mode). |
-| `/agy-acp refresh` | Force a live model catalog refresh from `agy` without starting a conversation. |
-| `/agy-acp reset` | Dispose the ACP runtime and clear sessions, quota cache, and warning history; the next request rebuilds from Pi's history. |
+| `/agy-acp` or `/agy-acp status` | Show runtime state, account details, models, sessions, and last turn. |
+| `/agy-acp quota [used\|remaining]` | Show account details, grouped quota bars, and reset countdowns. |
+| `/agy-acp refresh` | Force a live model catalog refresh from `agy`. |
+| `/agy-acp reset` | Dispose the ACP runtime, clear sessions, quota cache, and warning history. |
 
-After an Antigravity turn settles, the status bar shows quota usage (for example,
-`AGY 20%`, or `AGY 80%` in `remaining` mode) and warns when quota is low; see
-[quota status](docs/reference.md#quota-status-and-warnings).
+## Documentation
 
-Default prices are zero, not a promise of free calls. Pi pricing overrides are
-used when configured.
-
-## More information
-
-- [Reference](docs/reference.md): commands, quota UI, configuration, stored data, model discovery, and limits.
-- [Development](docs/development.md): local setup, source layout, verification, and CI.
-- [Architecture](docs/architecture.md): runtime, transport, security boundaries, and SQLite telemetry internals.
-- [Changelog](CHANGELOG.md): release history and upcoming changes.
+- [Reference](docs/reference.md): commands, quota UI, environment variables, and limits.
+- [Development](docs/development.md): source layout, building `agy-doorstop`, and verification.
+- [Architecture](docs/architecture.md): doorstop loader design, ACP/MCP transport, permissions, and SQLite telemetry.
 - [Attribution](NOTICE) and [MIT license](LICENSE).
-
-For contributions, see [CONTRIBUTING.md](https://github.com/fdkevin0/pi-agy-acp/blob/main/CONTRIBUTING.md). Report vulnerabilities through the [security policy](https://github.com/fdkevin0/pi-agy-acp/blob/main/SECURITY.md).

@@ -4,3 +4,7 @@ package-lock.json
 *.tgz
 *.log
 .DS_Store
+agy-doorstop/dist/
+agy-doorstop/src/dbghelp_fwd.def
+docs/specs/
+vendor/

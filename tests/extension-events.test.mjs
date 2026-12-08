@@ -137,6 +137,7 @@ function mountExtension(t, options = {}) {
       },
     },
     {
+      requireDoorstop: false,
       runCommand: options.runCommand,
       spawnAcp: options.spawnAcp,
       quotaNow: options.quotaNow,
@@ -252,55 +253,7 @@ test('lifecycle uses light resets, cache warming stops only for this provider, a
     ),
     undefined,
   )
-
-  assert.deepEqual(
-    h.handlers.get('session_before_compact')(
-      { reason: 'threshold' },
-      { ...h.ctx, model: { provider, id: 'gemini-4-argon', contextWindow: 0 } },
-    ),
-    { cancel: true },
-  )
-  assert.deepEqual(
-    h.handlers.get('session_before_compact')(
-      { reason: 'threshold' },
-      { ...h.ctx, model: { provider, id: 'gemini-4-argon' } },
-    ),
-    { cancel: true },
-  )
-  assert.equal(
-    h.handlers.get('session_before_compact')(
-      { reason: 'threshold' },
-      {
-        ...h.ctx,
-        model: { provider, id: 'gemini-4-argon', contextWindow: 512_000 },
-      },
-    ),
-    undefined,
-  )
-  assert.equal(
-    h.handlers.get('session_before_compact')(
-      { reason: 'overflow' },
-      { ...h.ctx, model: { provider, id: 'gemini-4-argon', contextWindow: 0 } },
-    ),
-    undefined,
-  )
-  assert.equal(
-    h.handlers.get('session_before_compact')(
-      { reason: 'manual' },
-      { ...h.ctx, model: { provider, id: 'gemini-4-argon', contextWindow: 0 } },
-    ),
-    undefined,
-  )
-  assert.equal(
-    h.handlers.get('session_before_compact')(
-      { reason: 'threshold' },
-      {
-        ...h.ctx,
-        model: { provider: 'anthropic', id: 'claude-sonnet-4', contextWindow: 0 },
-      },
-    ),
-    undefined,
-  )
+  assert.equal(h.handlers.get('session_before_compact'), undefined)
 
   await h.handlers.get('session_start')({ reason: 'startup' }, h.ctx)
   assert.equal(light.mock.callCount(), 0)
@@ -1189,19 +1142,19 @@ test('/agy-acp status scopes context window summary to active antigravity-acp mo
   })
 
   await h.command.handler('status', h.ctx)
-  assert.match(h.notices.at(-1).text, /Context:\s+dynamic \(unprobed\)/)
+  assert.match(h.notices.at(-1).text, /Context:\s+977K tokens/)
 
   await h.command.handler('status', {
     ...h.ctx,
     model: { provider, id: 'gemini-4-argon', name: 'Gemini 4 Argon' },
   })
-  assert.match(h.notices.at(-1).text, /Context:\s+500K tokens/)
+  assert.match(h.notices.at(-1).text, /Context:\s+977K tokens/)
 
   await h.command.handler('status', {
     ...h.ctx,
     model: { provider: 'anthropic', id: 'gemini-4-argon', name: 'Foreign' },
   })
-  assert.match(h.notices.at(-1).text, /Context:\s+dynamic \(unprobed\)/)
+  assert.match(h.notices.at(-1).text, /Context:\s+977K tokens/)
 })
 
 test('extension thinkingLevelMap exposes xhigh and max only when offered and invalidates stale binaryFingerprint contextWindows', async (t) => {
@@ -1288,10 +1241,10 @@ test('extension thinkingLevelMap exposes xhigh and max only when offered and inv
   })
   assert.equal(
     h.registrations[0].models.find((m) => m.id === 'gemini-4-argon').contextWindow,
-    0,
+    1_000_000,
   )
   await h.command.handler('status', h.ctx)
-  assert.match(h.notices.at(-1).text, /Context:\s+dynamic \(unprobed\)/)
+  assert.match(h.notices.at(-1).text, /Context:\s+977K tokens/)
 
   const refreshed = await h.registrations[0].refreshModels({ allowNetwork: true })
   assert.deepEqual(

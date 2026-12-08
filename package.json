@@ -1,16 +1,16 @@
 {
-  "name": "pi-agy-acp",
-  "version": "0.2.9",
+  "name": "pi-agy-mod",
+  "version": "0.3.0",
   "type": "module",
   "license": "MIT",
-  "description": "Google Antigravity ACP provider extension for Pi Coding Agent",
+  "description": "Google Antigravity ACP provider extension for Pi Coding Agent with native agy-doorstop runtime patches",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/fdkevin0/pi-agy-acp.git"
+    "url": "git+https://github.com/ImoutoHeaven/pi-agy-mod.git"
   },
-  "homepage": "https://github.com/fdkevin0/pi-agy-acp#readme",
+  "homepage": "https://github.com/ImoutoHeaven/pi-agy-mod#readme",
   "bugs": {
-    "url": "https://github.com/fdkevin0/pi-agy-acp/issues"
+    "url": "https://github.com/ImoutoHeaven/pi-agy-mod/issues"
   },
   "pi": {
     "extensions": [
@@ -20,6 +20,10 @@
   "files": [
     "index.ts",
     "src",
+    "agy-doorstop/src",
+    "agy-doorstop/scripts",
+    "agy-mods",
+    "scripts",
     "README.md",
     "CHANGELOG.md",
     "docs",
@@ -35,7 +39,10 @@
   },
   "scripts": {
     "test": "node --test tests/*.test.mjs",
-    "check": "tsc --noEmit"
+    "check": "tsc --noEmit",
+    "build:doorstop": "node agy-doorstop/scripts/build.mjs",
+    "test:doorstop": "node agy-doorstop/scripts/build.mjs --test",
+    "pin-agy": "node scripts/pin-agy.mjs"
   },
   "devDependencies": {
     "typescript": "7.0.2",

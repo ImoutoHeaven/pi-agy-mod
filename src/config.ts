@@ -2,6 +2,9 @@ import { mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { atomicWriteFile, isRecord } from './util.ts'
 
+/** Unified 1M context window enforced natively by `agy-mods/context-1m.json`. */
+export const CONTEXT_WINDOW_1M = 1_000_000
+
 /** Reasoning effort ids accepted by the Antigravity ACP `thought_level` option. */
 export const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const
 /** One Antigravity reasoning effort. */
@@ -20,7 +23,7 @@ export interface Config {
   provider: string
   /** Display name of the provider group. */
   displayName: string
-  /** Absolute path of the `agy` executable; empty resolves `~/.local/bin/agy`, then `agy` on PATH. */
+  /** Absolute path of the `agy` executable; empty resolves pinned/PATH `agy`. */
   command: string
   /** Isolated Antigravity home for ACP sessions; empty uses `~/.pi/agent/cache/antigravity-acp`. */
   home: string
@@ -34,12 +37,12 @@ export interface Config {
   parkSettleMs: number
   /** SSE keepalive interval for parked tool calls. */
   keepAliveMs: number
-  /** Delay in ms before a parked tool call returns a still-running relay notice to refresh cache TTL before agy's 180s MCP deadline. */
-  relayAfterMs: number
   /** Automatic continuations after an output-length stop (long decode). */
   longDecodeContinuations: number
   /** Minimum interval between quota refreshes through `agy usage`. */
   quotaTtlMs: number
+  /** Enforce that `dbghelp.dll` and all required `agy-mods/*.json` exist alongside the `agy` binary. */
+  requireDoorstop: boolean
 }
 
 export const DEFAULT_CONFIG: Config = {
@@ -52,9 +55,9 @@ export const DEFAULT_CONFIG: Config = {
   idleSessionTtlMs: 1800000,
   parkSettleMs: 250,
   keepAliveMs: 15000,
-  relayAfterMs: 85000,
   longDecodeContinuations: 3,
   quotaTtlMs: 120000,
+  requireDoorstop: true,
 }
 
 export function asEffort(value: string | undefined): Effort | undefined {

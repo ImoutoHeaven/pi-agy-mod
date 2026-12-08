@@ -1,0 +1,20 @@
+{
+  "name": "no-retry-notices",
+  "enabled": true,
+  "patches": [
+    {
+      "symbol": "google3/third_party/oneharness/internal/core/core.(*Machine).completeModelError",
+      "match_mode": "pattern",
+      "pattern": "45 31 c9 4c 8b 94 24 ?? ?? ?? ?? 4c 8b 5c 24 ?? 48 8b 84 24 ?? ?? ?? ?? 48 8b 9c 24 ?? ?? ?? ?? 90 e8 ?? ?? ?? ??",
+      "patch_offset": 33,
+      "patch": "90 90 90 90 90"
+    },
+    {
+      "symbol": "google3/third_party/oneharness/internal/core/core.resolveModelOutput",
+      "match_mode": "pattern",
+      "pattern": "48 89 d9 31 ff 31 f6 48 89 c3 b8 01 00 00 00 c9 c3",
+      "patch_offset": 0,
+      "patch": "31 db 31 c9 31 ff 31 f6 90"
+    }
+  ]
+}

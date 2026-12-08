@@ -29,6 +29,7 @@ export default function (
   pi: ExtensionAPI,
   host: Partial<Pick<RuntimeHost, 'runCommand' | 'spawnAcp' | 'quotaNow'>> & {
     createRuntime?: (runtimeHost: RuntimeHost) => AntigravityRuntime
+    requireDoorstop?: boolean
   } = {},
 ) {
   const envQuotaDisplay = asQuotaDisplay(process.env.PI_AGY_QUOTA_DISPLAY)
@@ -37,6 +38,9 @@ export default function (
     ...DEFAULT_CONFIG,
     command: process.env.PI_AGY_COMMAND || '',
     home: process.env.PI_AGY_HOME || '',
+    ...(host.requireDoorstop !== undefined
+      ? { requireDoorstop: host.requireDoorstop }
+      : {}),
   }
   type RuntimeState =
     | { kind: 'active'; runtime: AntigravityRuntime }
@@ -243,13 +247,6 @@ export default function (
   })
   pi.on('cache_warming_decision', (_event, ctx) =>
     ctx.model?.provider === config.provider ? { action: 'stop' } : undefined,
-  )
-  pi.on('session_before_compact', (event, ctx) =>
-    ctx.model?.provider === config.provider &&
-    event.reason === 'threshold' &&
-    (ctx.model.contextWindow ?? 0) <= 0
-      ? { cancel: true }
-      : undefined,
   )
   pi.on('model_select', (event, ctx) => {
     clearStatusDisplay(ctx)

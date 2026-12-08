@@ -12,6 +12,7 @@ import {
   accessSync,
   closeSync,
   constants as fsConstants,
+  existsSync,
   fstatSync,
   lstatSync,
   mkdirSync,
@@ -23,7 +24,8 @@ import {
   type BigIntStats,
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { delimiter, isAbsolute, join, resolve } from 'node:path'
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { readJson } from './config.ts'
 import { removeArtifacts } from './session-db.ts'
 import {
@@ -122,6 +124,17 @@ function winPathExtensions(env: NodeJS.ProcessEnv): string[] {
   return exts
 }
 
+/** Bundled OOBE vendor path (`<repo>/vendor/agy/agy.exe`). */
+export function vendoredAgyBinary(): string {
+  return resolve(
+    dirname(fileURLToPath(import.meta.url)),
+    '..',
+    'vendor',
+    'agy',
+    'agy.exe',
+  )
+}
+
 /**
  * Locate the `agy` executable.
  * @param configured - configured absolute path, or empty.
@@ -148,6 +161,9 @@ export function resolveAgyBinary(
   const home = options.home ?? homedir()
   const candidates: string[] = []
   if (platform === 'win32') {
+    if (options.env === undefined && options.home === undefined) {
+      candidates.push(vendoredAgyBinary())
+    }
     const localAppData =
       getEnvCaseInsensitive(env, 'LOCALAPPDATA') ||
       join(home, 'AppData', 'Local')
@@ -508,6 +524,64 @@ export async function readVersion(
   } catch (_versionFailure) {
     // The version is diagnostic only.
     return 'unknown'
+  }
+}
+
+/** Declarative mods required alongside the pinned `agy` binary. */
+export const REQUIRED_DOORSTOP_MODS = [
+  'context-1m.json',
+  'no-autoupdate.json',
+  'no-checkpoint.json',
+  'no-lazy-mcp.json',
+  'no-mcp-timeout.json',
+  'no-retry-notices.json',
+  'no-step-truncation.json',
+] as const
+
+/**
+ * Check whether `dbghelp.dll` and an enabled declarative mod JSON file exist
+ * alongside `binaryPath`.
+ */
+export function detectDoorstopMod(
+  binaryPath: string,
+  modFilename: string,
+): boolean {
+  if (!binaryPath) return false
+  const dir = dirname(binaryPath)
+  if (!existsSync(join(dir, 'dbghelp.dll'))) return false
+  const modPath = join(dir, 'agy-mods', modFilename)
+  if (!existsSync(modPath)) return false
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(modPath, 'utf8'))
+    return (
+      typeof parsed === 'object' &&
+      parsed !== null &&
+      !Array.isArray(parsed) &&
+      (parsed as Record<string, unknown>).enabled !== false
+    )
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Verify that `binaryPath` is paired with `dbghelp.dll` and all required
+ * `agy-mods/*.json` files so native patches and the TS runtime stay aligned.
+ */
+export function assertDoorstopAligned(binaryPath: string): void {
+  const dir = dirname(binaryPath)
+  if (!existsSync(join(dir, 'dbghelp.dll'))) {
+    throw new Error(
+      `antigravity-acp: missing dbghelp.dll alongside ${binaryPath}; run \`npm run pin-agy\` to deploy doorstop and mods`,
+    )
+  }
+  const missing = REQUIRED_DOORSTOP_MODS.filter(
+    (mod) => !detectDoorstopMod(binaryPath, mod),
+  )
+  if (missing.length > 0) {
+    throw new Error(
+      `antigravity-acp: missing or disabled required doorstop mods alongside ${binaryPath}: ${missing.join(', ')}; run \`npm run pin-agy\``,
+    )
   }
 }
 

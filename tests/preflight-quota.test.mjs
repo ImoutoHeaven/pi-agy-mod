@@ -219,7 +219,7 @@ test('login logs scan tail 64 KiB first, fall back to head 64 KiB, and ignore bu
 test('quota discovers account once in parallel and status only reads local data', async (t) => {
   const home = isolateHome(t)
   const runtime = new AntigravityRuntime({
-    config: { ...DEFAULT_CONFIG, home: '' },
+    config: { ...DEFAULT_CONFIG, home: '', requireDoorstop: false },
     spawnAcp() {
       throw new Error('Unexpected ACP startup')
     },
@@ -286,7 +286,7 @@ test('failed account discovery leaves quota usable, cleans startup, and attempts
   const home = isolateHome(t)
   let attempts = 0
   const runtime = new AntigravityRuntime({
-    config: { ...DEFAULT_CONFIG, home },
+    config: { ...DEFAULT_CONFIG, home, requireDoorstop: false },
     spawnAcp() {
       attempts++
       throw new Error('ACP unavailable')
@@ -395,7 +395,7 @@ test('quota reads without ACP startup, coalesces requests and preserves command 
       stderr: '',
     }
   const runtime = new AntigravityRuntime({
-    config: { ...DEFAULT_CONFIG, command, home: root },
+    config: { ...DEFAULT_CONFIG, command, home: root, requireDoorstop: false },
     spawnAcp() {
       throw new Error('quota must not start ACP')
     },
@@ -1036,7 +1036,7 @@ test('status panel distinguishes lazy startup, live resources, model efforts and
     ready.text,
     /250K tokens · default effort: high \(low, medium, high\)/,
   )
-  assert.match(ready.text, /completed · 1\.2s · 2 retries/)
+  assert.match(ready.text, /completed · 1\.2s/)
   assert.equal(
     formatStatus({
       ...statusSnapshot,
@@ -1508,33 +1508,6 @@ test('readSessionContextMetadata reads WAL SQLite metadata safely and rejects sy
   assert.equal(readSessionCursors(home, 'ext'), null)
 })
 
-test('ModelCatalog persists contextWindows in catalog.json and ignores invalid values', (t) => {
-  const root = isolateHome(t)
-  const path = join(root, 'catalog.json')
-  const catalog = new ModelCatalog(path)
-  assert.equal(catalog.contextWindowFor('gemini-4-argon'), undefined)
-  assert.equal(catalog.observeContextWindow('', 512_000), false)
-  assert.equal(catalog.observeContextWindow('gemini-4-argon', 0), false)
-  assert.equal(catalog.observeContextWindow('gemini-4-argon', -1), false)
-  assert.equal(catalog.observeContextWindow('gemini-4-argon', 1.5), false)
-  assert.equal(catalog.observeContextWindow('gemini-4-argon', Number.NaN), false)
-  assert.equal(catalog.observeContextWindow('gemini-4-argon', undefined), false)
-
-  assert.equal(catalog.observeContextWindow('gemini-4-argon', 512_000), true)
-  assert.equal(catalog.observeContextWindow('gemini-4-argon', 512_000), false)
-  assert.equal(catalog.observeContextWindow('gpt-oss-120b-medium', 131_072), true)
-  assert.equal(catalog.contextWindowFor('gemini-4-argon'), 512_000)
-  assert.equal(catalog.contextWindowFor('gpt-oss-120b-medium'), 131_072)
-
-  const reloaded = new ModelCatalog(path)
-  assert.equal(reloaded.contextWindowFor('gemini-4-argon'), 512_000)
-  assert.equal(reloaded.contextWindowFor('gpt-oss-120b-medium'), 131_072)
-  assert.deepEqual(JSON.parse(readFileSync(path, 'utf8')).contextWindows, {
-    'gemini-4-argon': 512_000,
-    'gpt-oss-120b-medium': 131_072,
-  })
-})
-
 test('ModelCatalog flattens grouped configOptions and handles xhigh, max, and -effort suffixes', (t) => {
   const root = isolateHome(t)
   const catalog = new ModelCatalog(join(root, 'catalog.json'))
@@ -1903,7 +1876,6 @@ test('binaryFingerprint and ModelCatalog invalidate cached contextWindows and ob
   catalog.observe([
     { id: 'model', options: [{ value: 'gemini-4-argon', name: 'Gemini 4 Argon' }] },
   ])
-  assert.equal(catalog.observeContextWindow('gemini-4-argon', 512_000), true)
   assert.equal(catalog.isObserved(), true)
 
   // Atomic save leaves no temporary files behind and persists binaryFingerprint.
@@ -1913,19 +1885,17 @@ test('binaryFingerprint and ModelCatalog invalidate cached contextWindows and ob
   )
   assert.equal(JSON.parse(readFileSync(cachePath, 'utf8')).binaryFingerprint, fp1)
 
-  // Reload with same fingerprint preserves contextWindows and marks cache fresh.
+  // Reload with same fingerprint marks cache fresh.
   const same = new ModelCatalog(cachePath, fp1)
-  assert.equal(same.contextWindowFor('gemini-4-argon'), 512_000)
   assert.equal(same.hasFreshCache(), true)
   assert.equal(same.isCurrent(), true)
   assert.equal(same.isObserved(), false)
 
-  // Rewrite binary -> fingerprint changes -> reload invalidates contextWindows and cache freshness.
+  // Rewrite binary -> fingerprint changes -> reload invalidates cache freshness.
   writeFileSync(binPath, 'v2-longer-binary')
   const fp2 = binaryFingerprint(binPath)
   assert.notEqual(fp2, fp1)
   const updated = new ModelCatalog(cachePath, fp2)
-  assert.equal(updated.contextWindowFor('gemini-4-argon'), undefined)
   assert.equal(updated.isObserved(), false)
   assert.equal(updated.hasFreshCache(), false)
   assert.equal(updated.isCurrent(), false)
@@ -1935,14 +1905,12 @@ test('binaryFingerprint and ModelCatalog invalidate cached contextWindows and ob
   assert.equal(JSON.parse(readFileSync(cachePath, 'utf8')).binaryFingerprint, fp1)
   assert.equal(updated.hasFreshCache(), false)
 
-  // Live catalog syncBinaryFingerprint clears contextWindows and observed without forging fp2.
-  assert.equal(catalog.syncBinaryFingerprint(fp2), true)
-  assert.equal(catalog.contextWindowFor('gemini-4-argon'), undefined)
+  // Live catalog syncBinaryFingerprint clears observed without forging fp2.
+  assert.equal(catalog.syncBinaryFingerprint(fp2), false)
   assert.equal(catalog.isObserved(), false)
   assert.equal(catalog.hasFreshCache(), false)
   assert.equal(catalog.isCurrent(), false)
   assert.equal(JSON.parse(readFileSync(cachePath, 'utf8')).binaryFingerprint, fp1)
-  assert.deepEqual(JSON.parse(readFileSync(cachePath, 'utf8')).contextWindows, {})
 
   // Re-observing live models on fp2 advances persisted provenance and restores freshness.
   catalog.observe([
@@ -1983,7 +1951,6 @@ test('binaryFingerprint and ModelCatalog invalidate cached contextWindows and ob
   )
   const delayed = new ModelCatalog(delayedPath)
   assert.equal(delayed.syncBinaryFingerprint(fp2), false)
-  assert.equal(delayed.contextWindowFor('gemini-4-argon'), 512_000)
   assert.equal(delayed.hasFreshCache(), true)
 })
 

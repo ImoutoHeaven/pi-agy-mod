@@ -52,7 +52,7 @@ async function result(runtime, ctx, opts = options, selectedModel = model) {
 test('Pi to ACP tool loop, next turn, rewritten history, usage and images', async () => {
   const home = mkdtempSync(join(tmpdir(), 'pi-acp-'))
   const runtime = new AntigravityRuntime({
-    config: { ...DEFAULT_CONFIG, command: fakeAgy, home },
+    config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false },
     spawnAcp: spawnFakeAcp,
     runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
     log: { info() {}, warn() {} },
@@ -444,7 +444,7 @@ test('an initial aborted finish does not report a synthetic successful response'
 test('a direct provider callback failure closes the runtime iterator and abandons its turn', async () => {
   const home = mkdtempSync(join(tmpdir(), 'pi-callback-'))
   const runtime = new AntigravityRuntime({
-    config: { ...DEFAULT_CONFIG, command: fakeAgy, home },
+    config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false },
     spawnAcp: spawnFakeAcp,
     runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
     log: { info() {}, warn() {} },
@@ -513,7 +513,7 @@ test('onPayload preserves routing metadata, inherits omitted tools, keeps empty 
 test('streamPi aligns prompt usage with live context occupancy, prevents false overflow, and preserves genuine overflow and raw lastTurn accounting', async () => {
   const home = mkdtempSync(join(tmpdir(), 'pi-usage-cost-'))
   const runtime = new AntigravityRuntime({
-    config: { ...DEFAULT_CONFIG, command: fakeAgy, home },
+    config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false },
     spawnAcp: spawnFakeAcp,
     runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
     log: { info() {}, warn() {} },
@@ -630,7 +630,7 @@ test('streamPi forwards xhigh and max reasoning levels and runtime clamps them t
 
   const home = mkdtempSync(join(tmpdir(), 'pi-effort-clamp-'))
   const runtime = new AntigravityRuntime({
-    config: { ...DEFAULT_CONFIG, command: fakeAgy, home },
+    config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false },
     spawnAcp: spawnFakeAcp,
     runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
     log: { info() {}, warn() {} },

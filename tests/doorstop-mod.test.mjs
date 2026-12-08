@@ -1,0 +1,206 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { spawn } from 'node:child_process'
+import {
+  chmodSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { CONTEXT_WINDOW_1M, DEFAULT_CONFIG } from '../src/config.ts'
+import { replayPrompt } from '../src/history.ts'
+import { CALL_TOOL_NAME } from '../src/mcp-bridge.ts'
+import {
+  assertDoorstopAligned,
+  detectDoorstopMod,
+  REQUIRED_DOORSTOP_MODS,
+  resolveAgyBinary,
+  vendoredAgyBinary,
+} from '../src/preflight.ts'
+import { AntigravityRuntime } from '../src/runtime.ts'
+import { toTokenUsage } from '../src/turn.ts'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const fakeAgy = join(here, 'fake-agy.mjs')
+
+function makeTempDir(prefix) {
+  return mkdtempSync(join(tmpdir(), prefix))
+}
+
+function fakeHost(home, overrides = {}) {
+  return {
+    config: {
+      ...DEFAULT_CONFIG,
+      command: overrides.command ?? fakeAgy,
+      home,
+      requireDoorstop: overrides.requireDoorstop ?? false,
+    },
+    spawnAcp: (argv, cwd) => {
+      const child = spawn(process.execPath, [argv[0], ...argv.slice(1)], {
+        cwd,
+        env: { ...process.env },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      })
+      let stderr = ''
+      child.stderr.on('data', (d) => {
+        stderr += d
+      })
+      return {
+        stdin: child.stdin,
+        stdout: child.stdout,
+        exited: new Promise((resolve) =>
+          child.on('exit', (code, signal) => resolve({ code, signal })),
+        ),
+        terminate: () => child.kill(),
+        stderrTail: () => stderr,
+      }
+    },
+    runCommand: async () => ({ code: 0, stdout: '1.5.25\n', stderr: '' }),
+    log: { info: () => {}, warn: () => {} },
+    onModelsChanged: () => {},
+  }
+}
+
+test('assertDoorstopAligned enforces dbghelp.dll and all 7 required native mods', () => {
+  const dir = makeTempDir('pi-agy-align-')
+  try {
+    const bin = join(dir, 'agy.exe')
+    const modsDir = join(dir, 'agy-mods')
+    mkdirSync(modsDir, { recursive: true })
+    writeFileSync(bin, '')
+    chmodSync(bin, 0o755)
+
+    // Missing dbghelp.dll
+    assert.throws(() => assertDoorstopAligned(bin), /missing dbghelp\.dll/)
+
+    // Add dbghelp.dll, still missing all 7 mods
+    writeFileSync(join(dir, 'dbghelp.dll'), '')
+    assert.throws(
+      () => assertDoorstopAligned(bin),
+      /missing or disabled required doorstop mods/,
+    )
+
+    // Deploy all 7 mods -> passes
+    for (const mod of REQUIRED_DOORSTOP_MODS) {
+      writeFileSync(
+        join(modsDir, mod),
+        JSON.stringify({ name: mod.replace('.json', ''), enabled: true }),
+      )
+      assert.equal(detectDoorstopMod(bin, mod), true)
+    }
+    assert.doesNotThrow(() => assertDoorstopAligned(bin))
+
+    // Disabling any one mod -> fails fast
+    writeFileSync(
+      join(modsDir, 'no-mcp-timeout.json'),
+      JSON.stringify({ name: 'no-mcp-timeout', enabled: false }),
+    )
+    assert.throws(() => assertDoorstopAligned(bin), /no-mcp-timeout\.json/)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('runtime enforces doorstop alignment when requireDoorstop is true', async () => {
+  const home = makeTempDir('pi-agy-req-')
+  const runtime = new AntigravityRuntime(
+    fakeHost(home, { requireDoorstop: true }),
+  )
+  try {
+    await assert.rejects(() => runtime.warmup(), /missing dbghelp\.dll/)
+  } finally {
+    await runtime.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  }
+})
+
+test('runtime advertises raw tool schemas directly without compaction or pi_await_result', async () => {
+  const home = makeTempDir('pi-agy-raw-')
+  const runtime = new AntigravityRuntime(fakeHost(home))
+  const longDesc = 'D'.repeat(4000)
+  const bigTool = {
+    name: 'huge_tool',
+    description: longDesc,
+    parameters: {
+      type: 'object',
+      properties: {
+        payload: { type: 'string', description: 'P'.repeat(800) },
+      },
+      required: ['payload'],
+    },
+  }
+  try {
+    for await (const _chunk of runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'RAW-ALIGNED',
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'hello' }] },
+      ],
+      tools: [bigTool],
+    })) {
+      // drain
+    }
+    const conv = runtime.conversations.get('RAW-ALIGNED')
+    assert.ok(conv?.session)
+    const listed = runtime.listTools(conv.session.tenantKey)
+    assert.equal(listed.length, 2)
+    assert.equal(listed[0].name, 'huge_tool')
+    assert.equal(listed[0].description, longDesc)
+    assert.equal(listed[1].name, CALL_TOOL_NAME)
+    assert.equal(runtime.contextWindowFor('any-model'), CONTEXT_WINDOW_1M)
+    assert.equal(runtime.status().contextWindow, CONTEXT_WINDOW_1M)
+  } finally {
+    await runtime.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  }
+})
+
+test('replayPrompt sends >200 KB system + history in a single shot without truncation', () => {
+  const hugeSystem = 'SYS_'.repeat(30_000) // 120 KB
+  const hugeHistory = [
+    {
+      role: 'user',
+      content: [{ type: 'text', text: `FIRST_${'A'.repeat(120_000)}` }],
+    },
+    {
+      role: 'assistant',
+      content: [{ type: 'text', text: 'LAST_MARKER' }],
+    },
+  ]
+  const input = [{ role: 'user', content: [{ type: 'text', text: 'GO' }] }]
+  const blocks = replayPrompt(hugeHistory, input, { system: hugeSystem })
+  const text = blocks.map((b) => b.text).join('')
+  assert.ok(Buffer.byteLength(text, 'utf8') > 240_000)
+  assert.ok(text.includes('FIRST_AAAA'))
+  assert.ok(text.includes('LAST_MARKER'))
+  assert.ok(text.endsWith('GO'))
+})
+
+test('toTokenUsage normalizes cumulative multi-step prompt buckets to single-call occupancy', () => {
+  const usage = toTokenUsage(
+    {
+      inputTokens: 100_000,
+      cachedReadTokens: 300_000,
+      outputTokens: 5_000,
+      thoughtTokens: 1_000,
+    },
+    4,
+    { contextTokens: 120_000 },
+  )
+  assert.ok(usage)
+  assert.equal(usage.totalTokens, 120_000)
+  assert.equal(usage.inputTokens + (usage.cacheReadTokens ?? 0), 120_000)
+  assert.equal(usage.outputTokens, 5_000)
+  assert.equal(usage.reasoningTokens, 1_000)
+})
+
+test('OOBE vendor/agy is resolved by default on Windows and passes doorstop alignment', () => {
+  if (process.platform !== 'win32') return
+  const resolved = resolveAgyBinary('')
+  assert.equal(resolved, vendoredAgyBinary())
+  assert.doesNotThrow(() => assertDoorstopAligned(resolved))
+})

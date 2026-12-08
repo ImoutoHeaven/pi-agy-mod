@@ -176,10 +176,8 @@ export function formatStatus(status: RuntimeStatus): FormattedNotice {
       turn.durationMs < 1000
         ? `${Math.round(turn.durationMs)}ms`
         : `${(turn.durationMs / 1000).toFixed(1)}s`
-    const retries =
-      turn.retryNotices > 0 ? ` · ${turn.retryNotices} retries` : ''
     lines.push(
-      `  Last turn: ${turn.model} · effort: ${turn.effort} · ${turn.outcome} · ${duration}${retries}`,
+      `  Last turn: ${turn.model} · effort: ${turn.effort} · ${turn.outcome} · ${duration}`,
     )
   }
   if (status.error) lines.push(`✖ Error: ${status.error}`)

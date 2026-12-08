@@ -1,0 +1,20 @@
+{
+  "name": "context-1m",
+  "enabled": true,
+  "patches": [
+    {
+      "symbol": "google3/third_party/jetski/models/model_config/model_config.ModelDetailsToModelInfo",
+      "match_mode": "pattern",
+      "pattern": "8b 4c 24 ?? 89 48 14 8b 4c 24 ?? 89 48 70",
+      "patch_offset": 0,
+      "patch": "c7 40 14 40 42 0f 00"
+    },
+    {
+      "symbol": "google3/third_party/jetski/cli/acp/server/server.(*Server).contextWindowSize",
+      "match_mode": "offset",
+      "offset": 0,
+      "expected": "4c 8d a4 24 ?? ?? ?? ?? 4d 3b 66 10",
+      "patch": "b8 40 42 0f 00 c3"
+    }
+  ]
+}

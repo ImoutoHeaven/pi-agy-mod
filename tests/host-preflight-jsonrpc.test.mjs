@@ -325,7 +325,12 @@ test('runtime warns instead of failing openSession when OAuth token sync fails',
 
   const warnings = []
   const runtime = new AntigravityRuntime({
-    config: { ...DEFAULT_CONFIG, command: fakeAgy, home: defaultPiHome },
+    config: {
+      ...DEFAULT_CONFIG,
+      command: fakeAgy,
+      home: defaultPiHome,
+      requireDoorstop: false,
+    },
     spawnAcp: (argv, cwd) => spawnAcp([process.execPath, ...argv], cwd),
     runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
     log: {
@@ -818,6 +823,7 @@ extension(
     on() {},
   },
   {
+    requireDoorstop: false,
     runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
     spawnAcp: () => {
       const stdin = new PassThrough()

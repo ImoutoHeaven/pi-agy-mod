@@ -1,0 +1,20 @@
+{
+  "name": "no-mcp-timeout",
+  "enabled": true,
+  "patches": [
+    {
+      "symbol": "google3/third_party/jetski/cortex/utils/mcp/mcpcore/mcpcore.(*McpClientSessionInstance).callToolMCP",
+      "match_mode": "pattern",
+      "pattern": "48 b9 00 08 d6 e8 29 00 00 00 48 89 4c 24 ?? 48 85 c9 7f",
+      "patch_offset": 0,
+      "patch": "48 b9 00 00 00 00 00 00 00 00"
+    },
+    {
+      "symbol": "google3/third_party/jetski/cortex/utils/mcp/mcp.(*McpManager).withTimeout",
+      "match_mode": "pattern",
+      "pattern": "48 ba 00 b8 64 d9 45 00 00 00 48 89 d8 48 89 cb 48 89 d1",
+      "patch_offset": 0,
+      "patch": "48 ba 00 a0 b8 30 46 03 00 00"
+    }
+  ]
+}

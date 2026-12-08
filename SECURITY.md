@@ -5,7 +5,7 @@ whether an issue still reproduces.
 
 ## Reporting a vulnerability
 
-Use [GitHub private vulnerability reporting](https://github.com/fdkevin0/pi-agy-acp/security/advisories/new).
+Use [GitHub private vulnerability reporting](https://github.com/ImoutoHeaven/pi-agy-mod/security/advisories/new).
 Do not disclose vulnerabilities in public issues or pull requests.
 
 Include affected versions, reproduction steps, expected and actual behavior,

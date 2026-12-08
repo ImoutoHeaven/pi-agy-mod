@@ -109,10 +109,6 @@ export function nearestEffort(
   return best ?? wanted
 }
 
-function isValidContextWindow(value: unknown): value is number {
-  return typeof value === 'number' && Number.isInteger(value) && value > 0
-}
-
 function equalTier(
   a: { id?: string; name: string } | undefined,
   b: { id?: string; name: string } | undefined,
@@ -148,8 +144,6 @@ export class ModelCatalog {
   private efforts: Effort[] = []
   /** Efforts per model family; an empty array marks a fixed-effort or non-selectable model. */
   private byModel = new Map<string, Effort[]>()
-  /** Server-reported `max_context_tokens` keyed by model id. */
-  private readonly contextWindows = new Map<string, number>()
   /** Server-reported `agentCapabilities.promptCapabilities.image` from `initialize`. */
   private supportsImageInput: boolean | undefined
   /** Latest `availableModels` snapshot, kept for later option updates. */
@@ -169,7 +163,7 @@ export class ModelCatalog {
   constructor(cachePath: string, binaryFingerprint?: string) {
     this.cachePath = cachePath
     this.currentFingerprint = binaryFingerprint
-    this.models = this.load(binaryFingerprint) ?? []
+    this.models = this.load() ?? []
   }
 
   /** Whether a live ACP session has reported the catalog in this process. */
@@ -212,52 +206,13 @@ export class ModelCatalog {
 
   /**
    * Reconcile cached state against the current `agy` binary fingerprint.
-   * Invalidates cached `contextWindows` and `observed` when the binary changed
-   * so the next warmup or session re-probes fresh models and context limits.
-   * @returns whether cached context windows were invalidated.
    */
   syncBinaryFingerprint(fingerprint: string | undefined): boolean {
     if (!fingerprint || this.currentFingerprint === fingerprint) return false
     this.currentFingerprint = fingerprint
     if (this.observedFingerprint === fingerprint) return false
-    const hadContextWindows = this.contextWindows.size > 0
-    this.contextWindows.clear()
     this.observed = false
-    // Persist cleared contextWindows while keeping observedFingerprint intact until live ACP re-observes.
-    if (hadContextWindows) this.save()
-    return hadContextWindows
-  }
-
-  /**
-   * Cached server-issued context window (`max_context_tokens`) for one model.
-   * @param modelId - family id.
-   * @returns positive token limit, or `undefined` when never observed.
-   */
-  contextWindowFor(modelId: string): number | undefined {
-    return this.contextWindows.get(modelId)
-  }
-
-  /**
-   * Persist one observed context window if it is valid and changed.
-   * @param modelId - family id.
-   * @param contextWindow - observed `max_context_tokens`.
-   * @returns whether the stored window changed.
-   */
-  observeContextWindow(
-    modelId: string,
-    contextWindow: number | undefined,
-  ): boolean {
-    if (
-      typeof modelId !== 'string' ||
-      modelId.length === 0 ||
-      !isValidContextWindow(contextWindow)
-    ) {
-      return false
-    }
-    if (this.contextWindows.get(modelId) === contextWindow) return false
-    this.contextWindows.set(modelId, contextWindow)
-    this.save()
-    return true
+    return false
   }
 
   /** Current families. */
@@ -428,7 +383,6 @@ export class ModelCatalog {
             models: this.models,
             efforts: this.efforts,
             byModel: Object.fromEntries(this.byModel),
-            contextWindows: Object.fromEntries(this.contextWindows),
             tier: this.tierInfo,
             ...(this.supportsImageInput !== undefined
               ? { supportsImage: this.supportsImageInput }
@@ -446,7 +400,7 @@ export class ModelCatalog {
     }
   }
 
-  private load(expectedFingerprint?: string): CatalogModel[] | undefined {
+  private load(): CatalogModel[] | undefined {
     if (!existsSync(this.cachePath)) return undefined
     try {
       const parsed: unknown = JSON.parse(readFileSync(this.cachePath, 'utf8'))
@@ -456,9 +410,6 @@ export class ModelCatalog {
         parsed.binaryFingerprint.length > 0
           ? parsed.binaryFingerprint
           : undefined
-      const fingerprintMatches =
-        expectedFingerprint === undefined ||
-        storedFingerprint === expectedFingerprint
       this.observedFingerprint = storedFingerprint
       this.tierInfo = normalizeTier(
         isRecord(parsed.tier) ? (parsed.tier as AcpTierInfo) : undefined,
@@ -482,12 +433,6 @@ export class ModelCatalog {
               (EFFORTS as readonly string[]).includes(v),
           )
           this.byModel.set(id, efforts)
-        }
-      }
-      if (fingerprintMatches && isRecord(parsed.contextWindows)) {
-        for (const [id, value] of Object.entries(parsed.contextWindows)) {
-          if (id.length > 0 && isValidContextWindow(value))
-            this.contextWindows.set(id, value)
         }
       }
       const models = Array.isArray(parsed.models)

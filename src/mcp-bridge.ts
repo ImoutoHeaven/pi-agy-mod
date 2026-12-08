@@ -27,8 +27,6 @@ export const MCP_SERVER_NAME = 'pi'
 export const AGENT_TOOL_PREFIX = `mcp_${MCP_SERVER_NAME}_`
 /** Fallback MCP tool name for invoking any Pi tool omitted from direct declarations. */
 export const CALL_TOOL_NAME = 'pi_call_tool'
-/** Tool the agent calls to keep waiting on a relayed Pi tool result. */
-export const AWAIT_TOOL_NAME = 'pi_await_result'
 
 /** One tool schema advertised over MCP. */
 export interface BridgeTool {
@@ -37,24 +35,7 @@ export interface BridgeTool {
   inputSchema: Record<string, unknown>
 }
 
-/** MCP descriptor of {@link AWAIT_TOOL_NAME}. */
-export const AWAIT_TOOL: BridgeTool = {
-  name: AWAIT_TOOL_NAME,
-  description:
-    'Wait for the result of a harness tool call that reported it is still running. Call this only when a tool result tells you to, passing the call_id it gave.',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      call_id: {
-        type: 'string',
-        description: 'The call id from the still-running notice.',
-      },
-    },
-    required: ['call_id'],
-  },
-}
-
-/** MCP descriptor of {@link CALL_TOOL_NAME} (~340B, stays below agy's lazy cutoff). */
+/** MCP descriptor of {@link CALL_TOOL_NAME}. */
 export const CALL_TOOL: BridgeTool = {
   name: CALL_TOOL_NAME,
   description:
@@ -598,69 +579,6 @@ export function consumeToolDelta(
   return lines.length > 0
     ? `<harness_tool_update>\n${lines.join('\n')}\n</harness_tool_update>`
     : ''
-}
-
-/** Byte ceiling keeping advertised MCP tool schemas below agy's ~1,500B lazy cutoff. */
-export const MAX_EAGER_BRIDGE_TOOL_BYTES = 1_350
-
-function shortenText(text: string, maxChars: number): string {
-  const clean = text.replace(/\s+/gu, ' ').trim()
-  if (clean.length <= maxChars) return clean
-  const sentenceEnd = clean.indexOf('. ')
-  if (sentenceEnd >= 32 && sentenceEnd + 1 <= maxChars)
-    return clean.slice(0, sentenceEnd + 1)
-  return `${clean.slice(0, Math.max(1, maxChars - 1)).trimEnd()}…`
-}
-
-function compactSchemaNode(value: unknown, maxDescChars: number): unknown {
-  if (Array.isArray(value))
-    return value.map((item) => compactSchemaNode(item, maxDescChars))
-  if (!isRecord(value)) return value
-  const out: Record<string, unknown> = {}
-  for (const [key, entry] of Object.entries(value)) {
-    if (key === 'description' && typeof entry === 'string') {
-      if (maxDescChars > 0) out[key] = shortenText(entry, maxDescChars)
-      continue
-    }
-    out[key] = compactSchemaNode(entry, maxDescChars)
-  }
-  return out
-}
-
-/**
- * Keep each MCP-advertised tool schema under `agy`'s eager size threshold while
- * preserving every parameter name, type, required list, and enum constraint.
- * Full prose instructions for compacted tools travel in the session's opening prompt.
- * @param tool - raw bridge tool descriptor.
- * @returns compacted descriptor when oversized, otherwise the original descriptor.
- */
-export function compactBridgeTool(tool: BridgeTool): BridgeTool {
-  if (
-    Buffer.byteLength(JSON.stringify(tool), 'utf8') <=
-    MAX_EAGER_BRIDGE_TOOL_BYTES
-  )
-    return tool
-  const pass1: BridgeTool = {
-    name: tool.name,
-    description: shortenText(tool.description, 220),
-    inputSchema: compactSchemaNode(tool.inputSchema, 90) as Record<
-      string,
-      unknown
-    >,
-  }
-  if (
-    Buffer.byteLength(JSON.stringify(pass1), 'utf8') <=
-    MAX_EAGER_BRIDGE_TOOL_BYTES
-  )
-    return pass1
-  return {
-    name: tool.name,
-    description: shortenText(tool.description, 140),
-    inputSchema: compactSchemaNode(tool.inputSchema, 0) as Record<
-      string,
-      unknown
-    >,
-  }
 }
 
 export function toBridgeTools(
