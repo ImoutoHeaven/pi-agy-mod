@@ -45,7 +45,9 @@ const fakeAgy = join(here, 'fake-agy.mjs')
 
 function makeTempRoot(t, prefix) {
   const root = mkdtempSync(join(tmpdir(), prefix))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  t.after(() =>
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
+  )
   return root
 }
 
@@ -387,23 +389,26 @@ test('runtime warns instead of failing openSession when OAuth token sync fails',
     },
     onModelsChanged() {},
   })
-  t.after(() => runtime.dispose())
 
-  const chunks = await Array.fromAsync(
-    runtime.stream({
-      model: 'gemini-4-argon',
-      sessionId: 'oauth-warn-session',
-      messages: [
-        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'hello' }] },
-      ],
-    }),
-  )
-  assert.equal(chunks.at(-1)?.type, 'finish')
-  assert.equal(chunks.at(-1)?.reason.kind, 'stop')
-  assert.ok(
-    warnings.filter((w) => /OAuth token sync/i.test(w)).length >= 2,
-    'expected warnings from both prepareHome and openSession',
-  )
+  try {
+    const chunks = await Array.fromAsync(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'oauth-warn-session',
+        messages: [
+          { id: 'u1', role: 'user', content: [{ type: 'text', text: 'hello' }] },
+        ],
+      }),
+    )
+    assert.equal(chunks.at(-1)?.type, 'finish')
+    assert.equal(chunks.at(-1)?.reason.kind, 'stop')
+    assert.ok(
+      warnings.filter((w) => /OAuth token sync/i.test(w)).length >= 2,
+      'expected warnings from both prepareHome and openSession',
+    )
+  } finally {
+    await runtime.dispose()
+  }
 })
 
 test('resolveAgyBinary supports case-insensitive PATH and Windows PATHEXT (.cmd/.bat/.exe)', (t) => {
@@ -701,18 +706,19 @@ process.stdout.write('parent-done')
 process.exit(0)
 `,
   )
-  t.after(() => {
+  try {
+    const orphanRes = await runCommand([process.execPath, orphanParent], 10_000)
+    assert.equal(orphanRes.code, 0)
+    assert.equal(orphanRes.stdout, 'parent-done')
+    assert.equal(orphanRes.abortedBy, undefined)
+  } finally {
     try {
       const pid = Number(readFileSync(gcPidFile, 'utf8').trim())
       process.kill(pid, 'SIGKILL')
     } catch {
       // Already exited or not started.
     }
-  })
-  const orphanRes = await runCommand([process.execPath, orphanParent], 10_000)
-  assert.equal(orphanRes.code, 0)
-  assert.equal(orphanRes.stdout, 'parent-done')
-  assert.equal(orphanRes.abortedBy, undefined)
+  }
 
   // 4. Detached grandchild inheriting stdout/stderr does not hang runCommand on abort either.
   const abortGcPidFile = join(root, 'abort-gc.pid')
@@ -733,20 +739,21 @@ process.stderr.write('ABORT_NOW\\n')
 setInterval(() => {}, 60000)
 `,
   )
-  t.after(() => {
+  try {
+    const abortOrphanRes = await runCommand(
+      [process.execPath, abortParent],
+      10_000,
+      { abortOnStderr: /ABORT_NOW/ },
+    )
+    assert.equal(abortOrphanRes.abortedBy, 'stderr')
+  } finally {
     try {
       const pid = Number(readFileSync(abortGcPidFile, 'utf8').trim())
       process.kill(pid, 'SIGKILL')
     } catch {
       // Already exited or not started.
     }
-  })
-  const abortOrphanRes = await runCommand(
-    [process.execPath, abortParent],
-    10_000,
-    { abortOnStderr: /ABORT_NOW/ },
-  )
-  assert.equal(abortOrphanRes.abortedBy, 'stderr')
+  }
 })
 
 test('spawnAcp redacts stderrTail and decodes split multi-byte UTF-8', async (t) => {
