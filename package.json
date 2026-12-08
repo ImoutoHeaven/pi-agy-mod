@@ -1,6 +1,6 @@
 {
   "name": "pi-agy-mod",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "type": "module",
   "license": "MIT",
   "description": "Google Antigravity ACP provider extension for Pi Coding Agent with native agy-doorstop runtime patches",
