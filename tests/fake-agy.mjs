@@ -1,0 +1,1045 @@
+#!/usr/bin/env node
+// Scripted stand-in for `agy acp` used by the tests. It speaks ACP v1 over
+// stdio, connects to the session's HTTP MCP server like the official agent,
+// and follows directives embedded in prompt text:
+//   CALL <tool> <json>      report the tool call, ask permission, call one MCP tool
+//   PCALL <tool> <json> ;; <tool> <json>   call several tools concurrently
+//   WAIT_CANCEL             block until session/cancel arrives
+//   MAXTOK                  end the first segment with max_tokens
+//   USAGEUPD <n>            emit a session/update usage_update notification
+//   MAXCTX <n>              record max_context_tokens = <n> in gen_metadata
+//   NOMAXCTX                skip writing gen_metadata for this prompt
+//   PROMPT_ERR              fail session/prompt after recording gen_metadata
+//   STEP <type> <payload>   record a row in steps(idx, step_type, step_payload)
+//   STOP <reason>           return the given stopReason from session/prompt
+//   DENYCALL <tool> <json>  native tool whose rawInput merely embeds "mcp_pi_<tool>"
+//   SPOOFCALL <tool> <json> title fakes "mcp_pi_<tool>" but no structured metadata
+//   STALECALL <tool> <json> permission claims structured metadata never reported
+//   CONFLICTCALL <a> <json> ;; <b>  reported tool a but permission claims b
+//   CROSSCALL <session> <tool> <json>  permission request names another session
+//   PROBECALL               MCP loading probe (no tool name, empty input)
+//   PROBECALL_ALWAYSONLY    same probe, but the options only offer allow_always
+//   STATUSUPDCALL <tool> <json>  report identity, then a status-only tool_call_update
+//   CONFLICTUPDCALL <a> <json> ;; <b>  tool_call_update contradicts the reported identity
+//   REPLAYCALL <tool> <json>  permission for the previous turn's already reported id
+//   CALL_ALWAYSONLY <tool> <json>  reported call whose options only offer allow_always
+// Setting FAKE_AGY_NO_HANDSHAKE skips the MCP initialize handshake at session/new.
+// Every received prompt is appended to $FAKE_AGY_LOG as one JSON line.
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { DatabaseSync } from 'node:sqlite'
+
+const log = process.env.FAKE_AGY_LOG
+const initLog = process.env.FAKE_AGY_INIT
+const mcpLog = process.env.FAKE_AGY_MCP
+const flatNames = process.env.FAKE_AGY_FLAT_NAMES === '1'
+const homeIndex = process.argv.indexOf('--gemini-dir')
+const home = homeIndex >= 0 ? process.argv[homeIndex + 1] : undefined
+const sessions = new Map()
+let nextSession = 1
+const rl = createInterface({ input: process.stdin })
+const send = (m) => process.stdout.write(`${JSON.stringify(m)}\n`)
+const MODELS = [
+  { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+  { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+  { value: 'gemini-4-argon', name: 'Gemini 4 Argon' },
+  { value: 'gemini-4-hydrogen', name: 'Gemini 4 Hydrogen' },
+  { value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+  { value: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)' },
+  { value: 'gemini-pro-orchestrator-argon', name: 'Orchestrator (Argon)' },
+  { value: 'gemini-3.8-flash', name: 'Gemini 3.8 Flash' },
+  { value: 'claude-opus-5-5', name: 'Claude Opus 5.5' },
+  { value: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5' },
+  { value: 'gpt-oss-120b-medium', name: 'GPT-OSS 120B (Medium)' },
+]
+// One entry per effort variant, matching live `agy 1.5.23` ACP session/new.
+const availableModels = () => [
+  ...['gemini-4-neon', 'gemini-4-hydrogen'].flatMap((id) =>
+    ['low', 'medium', 'high', 'xhigh'].map((level) => ({
+      modelId: `${id}-${level}`,
+      name: `${id} (${level})`,
+    })),
+  ),
+  ...[
+    'gemini-4-carbon',
+    'gemini-4-argon',
+    'gemini-3.8-flash',
+    'claude-opus-5-5',
+    'claude-sonnet-5-5',
+  ].flatMap((id) =>
+    ['low', 'medium', 'high'].map((level) => ({
+      modelId: `${id}-${level}`,
+      name: `${id} (${level})`,
+    })),
+  ),
+  { modelId: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' },
+  { modelId: 'gemini-pro-orchestrator', name: 'Orchestrator (Carbon)' },
+  { modelId: 'gemini-pro-orchestrator-argon', name: 'Orchestrator (Argon)' },
+  { modelId: 'gpt-oss-120b-medium', name: 'GPT-OSS 120B (Medium)' },
+]
+const configOptions = (s) => [
+  {
+    id: 'model',
+    name: 'Model',
+    category: 'model',
+    type: 'select',
+    currentValue: s.model,
+    options: MODELS,
+  },
+  {
+    id: 'thought_level',
+    name: 'Thinking Level',
+    category: 'thought_level',
+    type: 'select',
+    currentValue: s.level,
+    options: [
+      { value: 'low', name: 'Low' },
+      { value: 'medium', name: 'Medium' },
+      { value: 'high', name: 'High' },
+      { value: 'xhigh', name: 'Extra High' },
+    ],
+  },
+]
+const update = (sessionId, u) =>
+  send({
+    jsonrpc: '2.0',
+    method: 'session/update',
+    params: { sessionId, update: u },
+  })
+
+async function mcp(server, body) {
+  const headers = {
+    'content-type': 'application/json',
+    accept: 'application/json, text/event-stream',
+  }
+  for (const h of server.headers) headers[h.name.toLowerCase()] = h.value
+  const res = await fetch(server.url, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(body),
+  })
+  const text = await res.text()
+  if ((res.headers.get('content-type') || '').includes('text/event-stream')) {
+    const events = text
+      .split('\n\n')
+      .map((e) => e.split('\n').find((l) => l.startsWith('data: ')))
+      .filter(Boolean)
+      .map((l) => JSON.parse(l.slice(6)))
+    return events.find((e) => e.id === body.id)
+  }
+  return text ? JSON.parse(text) : undefined
+}
+
+let rpcId = 100
+let toolCallSeq = 0
+
+/** Send `session/request_permission` and wait for the harness outcome. */
+function askPermission(s, toolCall, sessionIdOverride, optionsMode) {
+  return new Promise((resolve) => {
+    const id = ++rpcId
+    const onClose = () => {
+      rl.off('line', handler)
+      resolve(undefined)
+    }
+    const handler = (line) => {
+      let msg
+      try {
+        msg = JSON.parse(line)
+      } catch {
+        return
+      }
+      if (msg.id === id && msg.method === undefined) {
+        rl.off('line', handler)
+        rl.off('close', onClose)
+        resolve(msg.result?.outcome)
+      }
+    }
+    rl.on('line', handler)
+    rl.once('close', onClose)
+    const options =
+      optionsMode === 'always-only'
+        ? [
+            {
+              optionId: 'allow-always',
+              name: 'Always allow',
+              kind: 'allow_always',
+            },
+          ]
+        : [
+            { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+            {
+              optionId: 'allow-always',
+              name: 'Always allow',
+              kind: 'allow_always',
+            },
+            { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+          ]
+    send({
+      jsonrpc: '2.0',
+      id,
+      method: 'session/request_permission',
+      params: { sessionId: sessionIdOverride ?? s.id, toolCall, options },
+    })
+  })
+}
+
+/**
+ * One agent tool call: report the `tool_call` update, ask for permission, then
+ * hit the MCP bridge the way the official agent does. `opts` drives the hostile
+ * variants used by the permission gate tests.
+ */
+async function runToolCall(s, name, args, opts = {}) {
+  const toolCallId = opts.reuseId ?? `tc${++toolCallSeq}`
+  s.lastToolCallId = toolCallId
+  const toolCall = {
+    toolCallId,
+    title: opts.title ?? (flatNames ? `Run mcp_pi_${name}` : `mcp_pi_${name}`),
+    kind: opts.kind ?? 'other',
+    rawInput: opts.rawInput ?? args,
+  }
+  const reportFlatName =
+    opts.reportName !== undefined
+      ? opts.reportName
+      : flatNames && opts.structured !== null
+        ? `mcp_pi_${name}`
+        : undefined
+  const claimFlatName = opts.barePermissionAsk
+    ? undefined
+    : opts.claimName !== undefined
+      ? opts.claimName
+      : reportFlatName
+  const reportStructured =
+    opts.structured !== undefined
+      ? opts.structured
+      : flatNames
+        ? null
+        : { server: 'pi', tool: name }
+  if (!opts.noReport) {
+    update(s.id, {
+      sessionUpdate: 'tool_call',
+      toolCallId,
+      ...(reportFlatName !== undefined ? { name: reportFlatName } : {}),
+      title: toolCall.title,
+      kind: toolCall.kind,
+      rawInput: toolCall.rawInput,
+      ...(reportStructured
+        ? {
+            mcpServerName: reportStructured.server,
+            mcpToolName: reportStructured.tool,
+          }
+        : {}),
+      ...(opts.reportMeta ? { _meta: opts.reportMeta } : {}),
+    })
+  }
+  // Incremental updates sent after the identity report, before the permission ask.
+  if (opts.statusOnlyUpdate)
+    update(s.id, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId,
+      status: 'pending',
+    })
+  if (opts.conflictUpdateWith !== undefined) {
+    update(s.id, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId,
+      status: 'pending',
+      mcpServerName: 'pi',
+      mcpToolName: opts.conflictUpdateWith,
+    })
+  }
+  if (opts.conflictUpdateName !== undefined) {
+    update(s.id, {
+      sessionUpdate: 'tool_call_update',
+      toolCallId,
+      status: 'pending',
+      name: opts.conflictUpdateName,
+    })
+  }
+  if (!opts.noPermission) {
+    const outcome = await askPermission(
+      s,
+      {
+        ...toolCall,
+        ...(claimFlatName !== undefined ? { name: claimFlatName } : {}),
+        ...(opts.claim
+          ? { mcpServerName: opts.claim.server, mcpToolName: opts.claim.tool }
+          : {}),
+        ...(opts.claimMeta ? { _meta: opts.claimMeta } : {}),
+      },
+      opts.sessionIdOverride,
+      opts.alwaysOnly ? 'always-only' : undefined,
+    )
+    const selected =
+      outcome?.outcome === 'selected' ? String(outcome.optionId) : 'cancelled'
+    if (!selected.startsWith('allow')) {
+      update(s.id, {
+        sessionUpdate: 'tool_call_update',
+        toolCallId,
+        status: 'refused',
+      })
+      return `PERMISSION_${selected.startsWith('reject') ? 'REJECTED' : 'CANCELLED'}`
+    }
+  }
+  const res = await mcp(s.mcp, {
+    jsonrpc: '2.0',
+    id: ++rpcId,
+    method: 'tools/call',
+    params: {
+      name,
+      arguments: args,
+      _meta: {
+        progressToken: `p${rpcId}`,
+        'antigravity.google/conversation_id': s.id,
+      },
+    },
+  })
+  let text = res.result.content.map((c) => c.text ?? `[${c.type}]`).join('')
+  // Follow still-running notices the way the instructed agent does.
+  if (!opts.noAwaitRelay) {
+    for (let hop = 0; hop < 20; hop++) {
+      const match =
+        /still running[\s\S]*pi_await_result with \{"call_id":"([^"]+)"\}/.exec(
+          text,
+        )
+      if (match === null) break
+      s.relays = (s.relays ?? 0) + 1
+      text = await runToolCall(s, 'pi_await_result', { call_id: match[1] })
+    }
+  }
+  if (opts.followCompletedNote) {
+    const completed =
+      /<harness_relay_update>[\s\S]*pi_await_result with \{"call_id":"([^"]+)"\}/.exec(
+        text,
+      )
+    if (completed !== null) {
+      const awaited = await runToolCall(s, 'pi_await_result', {
+        call_id: completed[1],
+      })
+      text = `${text} | AWAITED=${awaited}`
+    }
+  }
+  return text
+}
+
+function encodeVarint(n) {
+  const out = []
+  let v = BigInt(n)
+  while (v >= 0x80n) {
+    out.push(Number((v & 0x7fn) | 0x80n))
+    v >>= 7n
+  }
+  out.push(Number(v))
+  return Uint8Array.from(out)
+}
+
+function encodeBytesField(fieldNum, payload) {
+  return Buffer.concat([
+    encodeVarint((fieldNum << 3) | 2),
+    encodeVarint(payload.length),
+    payload,
+  ])
+}
+
+function encodeGenMetadataContextWindow(maxTokens, estimatedUsed) {
+  const parts = []
+  if (estimatedUsed !== undefined) {
+    parts.push(encodeVarint((1 << 3) | 0), encodeVarint(estimatedUsed))
+  }
+  if (maxTokens !== undefined) {
+    parts.push(encodeVarint((4 << 3) | 0), encodeVarint(maxTokens))
+  }
+  const ctxWindow = Buffer.concat(parts)
+  const chatStart = encodeBytesField(10, ctxWindow)
+  const chatModel = encodeBytesField(9, chatStart)
+  return encodeBytesField(1, chatModel)
+}
+
+function estimatedTokensForFakePrompt(text) {
+  const match = /\bESTCTX\s+(\d+)/.exec(text)
+  return match !== null ? Number(match[1]) : undefined
+}
+
+function contextWindowForFakeModel(modelId, text) {
+  if (text.includes('NOMAXCTX')) return undefined
+  const match = /\bMAXCTX\s+(\d+)/.exec(text)
+  if (match !== null) return Number(match[1])
+  if (modelId.startsWith('gpt-oss')) return 131_072
+  if (
+    modelId === 'gemini-4-neon' ||
+    modelId === 'gemini-4-argon' ||
+    modelId === 'gemini-4-carbon' ||
+    modelId === 'gemini-4-hydrogen' ||
+    modelId.startsWith('gemini-pro-orchestrator')
+  ) {
+    return 512_000
+  }
+  return 256_000
+}
+
+function recordGenMetadata(s, text) {
+  if (!s.db) return
+  const tokens = contextWindowForFakeModel(s.model, text)
+  const estimated = estimatedTokensForFakePrompt(text)
+  if (tokens === undefined && estimated === undefined) return
+  const blob = encodeGenMetadataContextWindow(tokens, estimated)
+  s.db
+    .prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)')
+    .run(s.metaSeq++, blob, blob.length)
+}
+
+async function runPrompt(s, text) {
+  recordGenMetadata(s, text)
+  update(s.id, {
+    sessionUpdate: 'agent_thought_chunk',
+    content: { type: 'text', text: `thinking(${s.level})` },
+  })
+  if (text.includes('NOTICE'))
+    update(s.id, {
+      sessionUpdate: 'agent_message_chunk',
+      content: {
+        type: 'text',
+        text: '\n⚠ API error (attempt 1): request failed: EOF\n',
+      },
+    })
+  if (text.includes('OUTLIMIT')) {
+    update(s.id, {
+      sessionUpdate: 'agent_message_chunk',
+      content: {
+        type: 'text',
+        text: '\n⚠ A response attempt was discarded because its combined reasoning and output exceeded the output token limit.\n',
+      },
+    })
+    update(s.id, {
+      sessionUpdate: 'agent_message_chunk',
+      content: {
+        type: 'text',
+        text: 'Please keep your reasoning and response shorter.\nRetries remaining: 3\n',
+      },
+    })
+  }
+  const lines = text.split('\n')
+  let output = []
+  let stopReason
+  let customUsage
+  let inHistory = false
+  for (const line of lines) {
+    if (line === '<pi_history>') {
+      inHistory = true
+      continue
+    }
+    if (line === '</pi_history>') {
+      inHistory = false
+      continue
+    }
+    if (line.startsWith('CALL ')) {
+      const [, name, ...rest] = line.split(' ')
+      const result = await runToolCall(s, name, JSON.parse(rest.join(' ')))
+      output.push(`RESULT(${name})=${result}`)
+    } else if (line.startsWith('NO_AWAIT_CALL ')) {
+      const [, name, ...rest] = line.split(' ')
+      const result = await runToolCall(s, name, JSON.parse(rest.join(' ')), {
+        noAwaitRelay: true,
+      })
+      output.push(`RESULT(${name})=${result}`)
+    } else if (line.startsWith('FOLLOW_CALL ')) {
+      const [, name, ...rest] = line.split(' ')
+      const result = await runToolCall(s, name, JSON.parse(rest.join(' ')), {
+        followCompletedNote: true,
+      })
+      output.push(`RESULT(${name})=${result}`)
+    } else if (line.startsWith('THOUGHT ')) {
+      update(s.id, {
+        sessionUpdate: 'agent_thought_chunk',
+        content: { type: 'text', text: line.slice('THOUGHT '.length) },
+      })
+    } else if (line.startsWith('SAY ')) {
+      update(s.id, {
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: line.slice('SAY '.length) },
+      })
+    } else if (line.startsWith('DENYCALL ')) {
+      const [, name, ...rest] = line.split(' ')
+      const result = await runToolCall(s, name, JSON.parse(rest.join(' ')), {
+        structured: null,
+        title: name,
+        rawInput: { cmd: `mcp_pi_${name}` },
+      })
+      output.push(`RESULT(${name})=${result}`)
+    } else if (line.startsWith('SPOOFCALL ')) {
+      const [, name, ...rest] = line.split(' ')
+      const result = await runToolCall(s, name, JSON.parse(rest.join(' ')), {
+        structured: null,
+      })
+      output.push(`RESULT(${name})=${result}`)
+    } else if (line.startsWith('STALECALL ')) {
+      const [, name, ...rest] = line.split(' ')
+      const result = await runToolCall(s, name, JSON.parse(rest.join(' ')), {
+        noReport: true,
+        claim: { server: 'pi', tool: name },
+      })
+      output.push(`RESULT(${name})=${result}`)
+    } else if (line.startsWith('CONFLICTCALL ')) {
+      const [head, other] = line.slice(13).split(' ;; ')
+      const [name, ...rest] = head.trim().split(' ')
+      const result = await runToolCall(s, name, JSON.parse(rest.join(' ')), {
+        claim: { server: 'pi', tool: other.trim() },
+      })
+      output.push(`RESULT(${name})=${result}`)
+    } else if (line.startsWith('CROSSCALL ')) {
+      const [, target, name, ...rest] = line.split(' ')
+      const result = await runToolCall(s, name, JSON.parse(rest.join(' ')), {
+        sessionIdOverride: target,
+      })
+      output.push(`RESULT(${name})=${result}`)
+    } else if (line.startsWith('PROBECALL_ALWAYSONLY')) {
+      const toolCallId = `tc${++toolCallSeq}`
+      const outcome = await askPermission(
+        s,
+        { toolCallId, title: 'probe', kind: 'other', rawInput: {} },
+        undefined,
+        'always-only',
+      )
+      const selected =
+        outcome?.outcome === 'selected' ? String(outcome.optionId) : 'cancelled'
+      output.push(
+        selected.startsWith('allow')
+          ? `PROBE_OK:${selected}`
+          : `PROBE_DENIED:${selected}`,
+      )
+    } else if (line.startsWith('PROBEFLAT ')) {
+      const flatName = line.slice('PROBEFLAT '.length).trim()
+      const toolCallId = `tc${++toolCallSeq}`
+      const outcome = await askPermission(s, {
+        toolCallId,
+        name: flatName,
+        title: flatName,
+        kind: 'other',
+        rawInput: {},
+      })
+      const selected =
+        outcome?.outcome === 'selected' ? String(outcome.optionId) : 'cancelled'
+      output.push(
+        selected.startsWith('allow')
+          ? `PROBE_OK:${selected}`
+          : `PROBE_DENIED:${selected}`,
+      )
+    } else if (line.startsWith('PROBECALL')) {
+      const toolCallId = `tc${++toolCallSeq}`
+      const outcome = await askPermission(s, {
+        toolCallId,
+        title: 'probe',
+        kind: 'other',
+        rawInput: {},
+      })
+      const selected =
+        outcome?.outcome === 'selected' ? String(outcome.optionId) : 'cancelled'
+      output.push(
+        selected.startsWith('allow')
+          ? `PROBE_OK:${selected}`
+          : `PROBE_DENIED:${selected}`,
+      )
+    } else if (line.startsWith('STATUSUPDCALL_BAREASK ')) {
+      const [, name, ...rest] = line.split(' ')
+      const result = await runToolCall(s, name, JSON.parse(rest.join(' ')), {
+        statusOnlyUpdate: true,
+        barePermissionAsk: true,
+      })
+      output.push(`RESULT(${name})=${result}`)
+    } else if (line.startsWith('STATUSUPDCALL ')) {
+      const [, name, ...rest] = line.split(' ')
+      const result = await runToolCall(s, name, JSON.parse(rest.join(' ')), {
+        statusOnlyUpdate: true,
+      })
+      output.push(`RESULT(${name})=${result}`)
+    } else if (line.startsWith('NATIVECALL ')) {
+      const [, flatName, ...rest] = line.split(' ')
+      const result = await runToolCall(s, flatName, JSON.parse(rest.join(' ')), {
+        reportName: flatName,
+        structured: null,
+        title: flatName,
+      })
+      output.push(`RESULT(${flatName})=${result}`)
+    } else if (line.startsWith('FLATCONFLICTCALL ')) {
+      const [head, claimedFlat] = line
+        .slice('FLATCONFLICTCALL '.length)
+        .split(' ;; ')
+      const [reportedFlat, ...rest] = head.trim().split(' ')
+      const result = await runToolCall(
+        s,
+        reportedFlat,
+        JSON.parse(rest.join(' ')),
+        {
+          reportName: reportedFlat,
+          claimName: claimedFlat.trim(),
+          structured: null,
+          title: reportedFlat,
+        },
+      )
+      output.push(`RESULT(${reportedFlat})=${result}`)
+    } else if (line.startsWith('FLATCONFLICTUPDCALL ')) {
+      const [head, second] = line
+        .slice('FLATCONFLICTUPDCALL '.length)
+        .split(' ;; ')
+      const [firstFlat, ...rest] = head.trim().split(' ')
+      const secondFlat = second.trim()
+      const args = JSON.parse(rest.join(' '))
+      const result = await runToolCall(s, firstFlat, args, {
+        reportName: firstFlat,
+        conflictUpdateName: secondFlat,
+        structured: null,
+        title: firstFlat,
+      })
+      const outcome = await askPermission(s, {
+        toolCallId: s.lastToolCallId,
+        name: secondFlat,
+        title: secondFlat,
+        kind: 'other',
+        rawInput: args,
+      })
+      const selected =
+        outcome?.outcome === 'selected' ? String(outcome.optionId) : 'cancelled'
+      const secondStatus = selected.startsWith('allow')
+        ? `SECOND_CLAIM_${secondFlat}_ALLOWED:${selected}`
+        : `SECOND_CLAIM_${secondFlat}_DENIED`
+      output.push(`RESULT(${firstFlat})=${result} ${secondStatus}`)
+    } else if (line.startsWith('MIXEDMETACALL ')) {
+      const [, flatName, server, tool, ...rest] = line.split(' ')
+      const result = await runToolCall(s, flatName, JSON.parse(rest.join(' ')), {
+        reportName: flatName,
+        structured: null,
+        reportMeta: { server, tool },
+        claimMeta: { server, tool },
+        title: flatName,
+      })
+      output.push(`RESULT(${flatName})=${result}`)
+    } else if (line.startsWith('TOPCONFLICTMETACALL ')) {
+      const [, flatName, topServer, topTool, metaServer, metaTool, ...rest] =
+        line.split(' ')
+      const result = await runToolCall(s, flatName, JSON.parse(rest.join(' ')), {
+        reportName: flatName,
+        structured: { server: topServer, tool: topTool },
+        reportMeta: { server: metaServer, tool: metaTool },
+        claim: { server: topServer, tool: topTool },
+        claimMeta: { server: metaServer, tool: metaTool },
+        title: flatName,
+      })
+      output.push(`RESULT(${flatName})=${result}`)
+    } else if (line.startsWith('CONFLICTUPDCALL ')) {
+      const [head, other] = line.slice(15).split(' ;; ')
+      const [name, ...rest] = head.trim().split(' ')
+      const conflicting = other.trim()
+      const args = JSON.parse(rest.join(' '))
+      const result = await runToolCall(s, name, args, {
+        conflictUpdateWith: conflicting,
+      })
+      // A follow-up ask that claims the conflicting identity must be refused too.
+      const outcome = await askPermission(s, {
+        toolCallId: s.lastToolCallId,
+        title: `mcp_pi_${conflicting}`,
+        kind: 'other',
+        rawInput: args,
+        mcpServerName: 'pi',
+        mcpToolName: conflicting,
+      })
+      const selected =
+        outcome?.outcome === 'selected' ? String(outcome.optionId) : 'cancelled'
+      const second = selected.startsWith('allow')
+        ? `CONFLICT_CLAIM_${conflicting}_ALLOWED:${selected}`
+        : `CONFLICT_CLAIM_${conflicting}_DENIED`
+      output.push(`RESULT(${name})=${result} ${second}`)
+    } else if (line.startsWith('REPLAYCALL ')) {
+      const [, name, ...rest] = line.split(' ')
+      const result = await runToolCall(s, name, JSON.parse(rest.join(' ')), {
+        noReport: true,
+        reuseId: s.lastToolCallId,
+        claim: { server: 'pi', tool: name },
+      })
+      output.push(`RESULT(${name})=${result}`)
+    } else if (line.startsWith('CALL_ALWAYSONLY ')) {
+      const [, name, ...rest] = line.split(' ')
+      const result = await runToolCall(s, name, JSON.parse(rest.join(' ')), {
+        alwaysOnly: true,
+      })
+      output.push(`RESULT(${name})=${result}`)
+    } else if (line.startsWith('PCALL ')) {
+      const calls = line
+        .slice(6)
+        .split(' ;; ')
+        .map((part) => {
+          const [name, ...rest] = part.trim().split(' ')
+          return [name, JSON.parse(rest.join(' '))]
+        })
+      const results = await Promise.all(
+        calls.map(([name, args]) => runToolCall(s, name, args)),
+      )
+      output.push(...results.map((r, i) => `RESULT(${calls[i][0]})=${r}`))
+    } else if (line.startsWith('USAGEUPD ')) {
+      update(s.id, {
+        sessionUpdate: 'usage_update',
+        used: Number(line.slice(9).trim()),
+        size: 1_048_576,
+      })
+    } else if (line.startsWith('USAGE ')) {
+      customUsage = JSON.parse(line.slice(6).trim())
+    } else if (line.startsWith('STEP ')) {
+      const rest = line.slice('STEP '.length)
+      const sep = rest.indexOf(' ')
+      const stepType = Number(sep >= 0 ? rest.slice(0, sep) : rest)
+      const payload = sep >= 0 ? rest.slice(sep + 1) : ''
+      s.db
+        ?.prepare(
+          'INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)',
+        )
+        .run(s.stepSeq++, stepType, Buffer.from(payload, 'utf8'))
+    } else if (line.startsWith('STOP ')) {
+      stopReason = line.slice('STOP '.length).trim()
+    } else if (!inHistory && line === 'WAIT_CANCEL') {
+      if (!s.cancelled) {
+        await new Promise((resolve) => {
+          s.cancelWaiter = resolve
+        })
+      }
+    }
+  }
+  if (text.includes('PROMPT_ERR')) throw new Error('synthetic prompt error')
+  if (s.cancelled) return { stopReason: 'cancelled' }
+  if (stopReason !== undefined) return { stopReason }
+  if (text.includes('MAXTOK') && !s.continued) {
+    s.continued = true
+    update(s.id, {
+      sessionUpdate: 'agent_message_chunk',
+      content: { type: 'text', text: 'part-one ' },
+    })
+    return {
+      stopReason: 'max_tokens',
+      usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
+    }
+  }
+  const reply =
+    output.length > 0
+      ? output.join(' | ')
+      : `echo:${s.model}:${s.level}:${text.slice(-40)}`
+  update(s.id, {
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: reply },
+  })
+  return {
+    stopReason: 'end_turn',
+    usage: customUsage ?? {
+      inputTokens: 600,
+      outputTokens: 50,
+      cachedReadTokens: 400,
+      cachedWriteTokens: 0,
+      thoughtTokens: 20,
+      totalTokens: 1050,
+    },
+  }
+}
+
+const inFlight = new Set()
+
+function cancelSession(s) {
+  s.cancelled = true
+  const wake = s.cancelWaiter
+  s.cancelWaiter = undefined
+  wake?.()
+}
+
+async function handleLine(line) {
+  const msg = JSON.parse(line)
+  const { id, method, params } = msg
+  if (method === undefined) return
+  if (method === 'session/cancel') {
+    const s = sessions.get(params?.sessionId)
+    if (s) cancelSession(s)
+    return
+  }
+  try {
+    if (method === 'initialize') {
+      if (initLog)
+        appendFileSync(
+          initLog,
+          `${JSON.stringify({ clientInfo: params?.clientInfo })}\n`,
+        )
+      return send({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: 1,
+          agentCapabilities: {
+            mcpCapabilities: { http: true },
+            promptCapabilities: {
+              image: process.env.FAKE_AGY_IMAGE !== '0',
+              audio: false,
+            },
+            sessionCapabilities: {
+              resume: {},
+              fork: {},
+            },
+          },
+          agentInfo: {
+            name: 'fake-agy',
+            version: process.env.FAKE_AGY_VERSION ?? '1.5.23',
+          },
+        },
+      })
+    }
+    if (method === 'session/new') {
+      const s = {
+        id: `s${process.pid}-${nextSession++}`,
+        model: 'gemini-4-argon',
+        level: 'medium',
+        mcp: params.mcpServers?.[0],
+        system: params._meta?.antigravity?.systemPrompt?.append ?? '',
+        tools: [],
+        metaSeq: 0,
+        stepSeq: 0,
+        db: undefined,
+      }
+      sessions.set(s.id, s)
+      if (home) {
+        const conversations = join(home, 'agy', 'conversations')
+        const brain = join(home, 'agy', 'brain', s.id)
+        mkdirSync(conversations, { recursive: true })
+        mkdirSync(brain, { recursive: true })
+        const db = new DatabaseSync(join(conversations, `${s.id}.db`))
+        db.exec(
+          'PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS gen_metadata (idx integer PRIMARY KEY, data blob, size integer NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS steps (idx integer PRIMARY KEY, step_type integer NOT NULL, step_payload blob);',
+        )
+        s.db = db
+        writeFileSync(join(brain, 'note.md'), 'fake session')
+      }
+      if (s.mcp && !process.env.FAKE_AGY_NO_HANDSHAKE) {
+        await mcp(s.mcp, {
+          jsonrpc: '2.0',
+          id: ++rpcId,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-06-18',
+            capabilities: {},
+            clientInfo: { name: 'fake', version: '0' },
+          },
+        })
+        s.tools = (
+          await mcp(s.mcp, {
+            jsonrpc: '2.0',
+            id: ++rpcId,
+            method: 'tools/list',
+            params: {},
+          })
+        ).result.tools.map((t) => t.name)
+      }
+      if (mcpLog) {
+        appendFileSync(
+          mcpLog,
+          `${JSON.stringify({ session: s.id, url: s.mcp?.url, authorization: s.mcp?.headers?.find((h) => h.name.toLowerCase() === 'authorization')?.value })}\n`,
+        )
+      }
+      return send({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          sessionId: s.id,
+          _meta: {
+            antigravity: {
+              tier: { id: 'test-ultra', name: 'Google AI Ultra' },
+            },
+          },
+          configOptions: configOptions(s),
+          models: {
+            availableModels: availableModels(),
+            currentModelId: `${s.model}-${s.level}`,
+          },
+        },
+      })
+    }
+    if (method === 'session/resume') {
+      const targetId = params?.sessionId
+      if (process.env.FAKE_AGY_RESUME_ERROR) {
+        return send({
+          jsonrpc: '2.0',
+          id,
+          error: {
+            code: Number(process.env.FAKE_AGY_RESUME_ERROR),
+            message: `Failed to read session ${targetId}; retry, or load it with session/load`,
+          },
+        })
+      }
+      const dbPath =
+        home && typeof targetId === 'string'
+          ? join(home, 'agy', 'conversations', `${targetId}.db`)
+          : undefined
+      if (!dbPath || !existsSync(dbPath)) {
+        return send({
+          jsonrpc: '2.0',
+          id,
+          error: {
+            code: -32603,
+            message: `Failed to read session ${targetId}; retry, or load it with session/load`,
+          },
+        })
+      }
+      const db = new DatabaseSync(dbPath)
+      const nextMetaRow = db
+        .prepare('SELECT COALESCE(MAX(idx) + 1, 0) AS nextIdx FROM gen_metadata')
+        .get()
+      const nextStepRow = db
+        .prepare('SELECT COALESCE(MAX(idx) + 1, 0) AS nextIdx FROM steps')
+        .get()
+      // Match live `agy`: configOptions reset to defaults on session/resume.
+      const s = {
+        id: targetId,
+        model: 'gemini-4-argon',
+        level: 'medium',
+        mcp: params.mcpServers?.[0],
+        system: params._meta?.antigravity?.systemPrompt?.append ?? '',
+        tools: [],
+        metaSeq: Number(nextMetaRow?.nextIdx ?? 0),
+        stepSeq: Number(nextStepRow?.nextIdx ?? 0),
+        db,
+      }
+      sessions.set(s.id, s)
+      if (s.mcp && !process.env.FAKE_AGY_NO_HANDSHAKE) {
+        await mcp(s.mcp, {
+          jsonrpc: '2.0',
+          id: ++rpcId,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-06-18',
+            capabilities: {},
+            clientInfo: { name: 'fake', version: '0' },
+          },
+        })
+        s.tools = (
+          await mcp(s.mcp, {
+            jsonrpc: '2.0',
+            id: ++rpcId,
+            method: 'tools/list',
+            params: {},
+          })
+        ).result.tools.map((t) => t.name)
+      }
+      if (mcpLog) {
+        appendFileSync(
+          mcpLog,
+          `${JSON.stringify({ session: s.id, resumed: true, url: s.mcp?.url, authorization: s.mcp?.headers?.find((h) => h.name.toLowerCase() === 'authorization')?.value })}\n`,
+        )
+      }
+      return send({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          sessionId: s.id,
+          _meta: {
+            antigravity: {
+              tier: { id: 'test-ultra', name: 'Google AI Ultra' },
+            },
+          },
+          configOptions: configOptions(s),
+          models: {
+            availableModels: availableModels(),
+            currentModelId: `${s.model}-${s.level}`,
+          },
+        },
+      })
+    }
+    const s = sessions.get(params?.sessionId)
+    if (method === 'session/set_config_option') {
+      if (s === undefined) {
+        return send({
+          jsonrpc: '2.0',
+          id,
+          error: {
+            code: -32002,
+            message: `session "${params?.sessionId}" not found`,
+          },
+        })
+      }
+      if (params.configId === 'model') s.model = params.value
+      if (params.configId === 'thought_level') {
+        // Fixed-variant families and orchestrators do not expose a thinking-level selector.
+        if (
+          s.model.startsWith('gpt-oss') ||
+          s.model.startsWith('gemini-pro-orchestrator')
+        ) {
+          return send({
+            jsonrpc: '2.0',
+            id,
+            error: {
+              code: -32602,
+              message: `Thinking level "${params.value}" is not offered for model "${s.model}"`,
+            },
+          })
+        }
+        s.level = params.value
+      }
+      return send({
+        jsonrpc: '2.0',
+        id,
+        result: { configOptions: configOptions(s) },
+      })
+    }
+    if (method === 'session/prompt') {
+      if (s === undefined) {
+        return send({
+          jsonrpc: '2.0',
+          id,
+          error: {
+            code: -32002,
+            message: `session "${params?.sessionId}" not found`,
+          },
+        })
+      }
+      const text = params.prompt
+        .filter((b) => b.type === 'text')
+        .map((b) => b.text)
+        .join('')
+      if (log)
+        appendFileSync(
+          log,
+          `${JSON.stringify({ session: s.id, text, images: params.prompt.filter((b) => b.type === 'image').length, tools: s.tools, model: s.model, level: s.level, system: s.system })}\n`,
+        )
+      s.cancelled = false
+      const result = await runPrompt(s, text)
+      return send({ jsonrpc: '2.0', id, result })
+    }
+    if (method === 'session/close') {
+      s?.db?.close()
+      sessions.delete(params.sessionId)
+      return send({ jsonrpc: '2.0', id, result: {} })
+    }
+    send({
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32601, message: `unknown ${method}` },
+    })
+  } catch (error) {
+    send({
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32603, message: String(error?.message ?? error) },
+    })
+  }
+}
+
+rl.on('line', (line) => {
+  const task = handleLine(line).finally(() => inFlight.delete(task))
+  inFlight.add(task)
+})
+
+async function shutdown() {
+  for (const s of sessions.values()) cancelSession(s)
+  await Promise.allSettled([...inFlight])
+  for (const s of sessions.values()) {
+    try {
+      s.db?.close()
+    } catch {
+      // Best-effort DB close on exit.
+    }
+  }
+  process.exit(0)
+}
+rl.on('close', () => {
+  void shutdown()
+})
