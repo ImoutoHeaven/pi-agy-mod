@@ -58,10 +58,15 @@ with a streamlined TypeScript ACP extension (`src/`, `index.ts`).
 - **Parked tool calls (`src/turn.ts`):** Parallel tool calls batch over
   `parkSettleMs` (250 ms) and stay parked until Pi returns tool results.
   `max_tokens` auto-continues up to `longDecodeContinuations` (3).
-- **Session capacity & sweeping (`src/runtime.ts`):** `capacityMutex` enforces
-  `maxLiveSessions` (16), evicting the oldest idle session first. A 60 s
-  monotonic sweeper closes sessions idle past `idleSessionTtlMs` (30 min) and
-  stops the idle ACP process and bridge.
+- **Session capacity, prefix stability, and resume (`src/runtime.ts`):**
+  `capacityMutex` enforces `maxLiveSessions` (16). Idle sweeps (60 s sweeper,
+  30 min `idleSessionTtlMs`), capacity evictions, and unexpected process exits
+  for idle sessions all park dormant sessions for `session/resume`, preserving
+  their SQLite state and frozen `advertisedTools` (mid-dormancy tool changes
+  travel via `consumeToolDelta()`). Cross-turn incremental deltas skip the
+  session's own assistant and tool messages (`issuedIds`), update `knownIds` on
+  parked tool-result delivery, and roll back `knownIds` on failed non-rebuild
+  turns so retries reuse the live session.
 
 ## Security boundaries and SQLite telemetry
 

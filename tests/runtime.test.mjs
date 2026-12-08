@@ -2,7 +2,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -53,6 +53,7 @@ function makeRuntime(t, overrides = {}) {
     }),
     log: { info: () => {}, warn: () => {} },
     onModelsChanged: () => {},
+    ...(overrides.monotonicNow ? { monotonicNow: overrides.monotonicNow } : {}),
   })
   t.after(async () => {
     await runtime.dispose()
@@ -178,4 +179,246 @@ test('capacity enforcement evicts oldest idle session when maxLiveSessions is re
     }),
   )
   assert.equal(runtime.status().liveSessions, 1)
+})
+
+test('incremental turn skips own assistant messages instead of replaying them as transcript', async (t) => {
+  const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-log-')), 'prompts.jsonl')
+  t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
+  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-DELTA',
+      system: 'You are Pi.',
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'first' }] },
+      ],
+    }),
+  )
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-DELTA',
+      system: 'You are Pi.',
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'first' }] },
+        {
+          id: 'a1',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'antigravity-acp' },
+          content: [{ type: 'text', text: 'OWN_ASSISTANT_REPLY' }],
+        },
+        { id: 'u2', role: 'user', content: [{ type: 'text', text: 'second' }] },
+      ],
+    }),
+  )
+
+  const entries = readFileSync(logFile, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+  assert.equal(entries.length, 2)
+  assert.equal(entries[1].session, entries[0].session)
+  assert.equal(entries[1].text, 'second')
+  assert.ok(!entries[1].text.includes('OWN_ASSISTANT_REPLY'))
+  assert.ok(!entries[1].text.includes('<assistant>'))
+})
+
+test('idle-swept session resumes via session/resume without replaying history', async (t) => {
+  const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-res-')), 'prompts.jsonl')
+  t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
+  let now = 1_000
+  const { runtime } = makeRuntime(t, {
+    config: { idleSessionTtlMs: 1_000 },
+    env: { FAKE_AGY_LOG: logFile },
+    monotonicNow: () => now,
+  })
+
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-RESUME',
+      system: 'You are Pi.',
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'before idle' }] },
+      ],
+    }),
+  )
+  assert.equal(runtime.status().liveSessions, 1)
+
+  now += 2_000
+  await runtime.sweep()
+  assert.equal(runtime.status().liveSessions, 0)
+
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-RESUME',
+      system: 'You are Pi.',
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'before idle' }] },
+        {
+          id: 'a1',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'antigravity-acp' },
+          content: [{ type: 'text', text: 'prior reply' }],
+        },
+        { id: 'u2', role: 'user', content: [{ type: 'text', text: 'after idle' }] },
+      ],
+    }),
+  )
+  assert.equal(runtime.status().liveSessions, 1)
+
+  const entries = readFileSync(logFile, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+  assert.equal(entries.length, 2)
+  assert.equal(entries[1].session, entries[0].session)
+  assert.equal(entries[1].text, 'after idle')
+  assert.ok(!entries[1].text.includes('<pi_history>'))
+})
+
+test('failed turn rolls back knownIds so retrying the same prompt reuses the live session', async (t) => {
+  const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-retry-')), 'prompts.jsonl')
+  t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
+  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-RETRY',
+      system: 'You are Pi.',
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
+      ],
+    }),
+  )
+
+  // Turn 2 fails with a transient RPC error; runtime must roll back knownIds.
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-RETRY',
+          system: 'You are Pi.',
+          messages: [
+            { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
+            {
+              id: 'a1',
+              role: 'assistant',
+              source: { kind: 'model', provider: 'antigravity-acp' },
+              content: [{ type: 'text', text: 'reply 1' }],
+            },
+            { id: 'u2', role: 'user', content: [{ type: 'text', text: 'PROMPT_ERR' }] },
+          ],
+        }),
+      ),
+    /./,
+  )
+
+  // Retrying turn 2 with the same message id reuses the exact same session without rebuild.
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-RETRY',
+      system: 'You are Pi.',
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
+        {
+          id: 'a1',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'antigravity-acp' },
+          content: [{ type: 'text', text: 'reply 1' }],
+        },
+        { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2 retried' }] },
+      ],
+    }),
+  )
+
+  const entries = readFileSync(logFile, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+  assert.equal(entries.length, 3)
+  assert.equal(entries[2].session, entries[0].session)
+  assert.equal(entries[2].text, 'turn 2 retried')
+  assert.ok(!entries[2].text.includes('<pi_history>'))
+})
+
+test('capacity eviction parks evicted session for session/resume and preserves frozen tool list', async (t) => {
+  const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-cap-')), 'prompts.jsonl')
+  t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
+  const { runtime } = makeRuntime(t, {
+    config: { maxLiveSessions: 1 },
+    env: { FAKE_AGY_LOG: logFile },
+  })
+  const toolA = {
+    name: 'read_file',
+    description: 'Read a file.',
+    parameters: { type: 'object' },
+  }
+  const toolB = {
+    name: 'write_file',
+    description: 'Write a file.',
+    parameters: { type: 'object' },
+  }
+
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'MAIN',
+      system: 'You are Pi.',
+      tools: [toolA],
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'main 1' }] },
+      ],
+    }),
+  )
+
+  // Subagent forces eviction of MAIN from live slots.
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'SUB',
+      system: 'Subagent.',
+      messages: [
+        { id: 's1', role: 'user', content: [{ type: 'text', text: 'sub 1' }] },
+      ],
+    }),
+  )
+
+  // Returning to MAIN with an added tool resumes MAIN's session with frozen tools + tail delta.
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'MAIN',
+      system: 'You are Pi.',
+      tools: [toolA, toolB],
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'main 1' }] },
+        {
+          id: 'a1',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'antigravity-acp' },
+          content: [{ type: 'text', text: 'main reply 1' }],
+        },
+        { id: 'u2', role: 'user', content: [{ type: 'text', text: 'main 2' }] },
+      ],
+    }),
+  )
+
+  const entries = readFileSync(logFile, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+  assert.equal(entries.length, 3)
+  assert.equal(entries[2].session, entries[0].session)
+  assert.deepEqual(entries[2].tools, entries[0].tools)
+  assert.ok(entries[2].text.includes('<harness_tool_update>'))
+  assert.ok(entries[2].text.includes('write_file'))
+  assert.ok(entries[2].text.includes('main 2'))
+  assert.ok(!entries[2].text.includes('<pi_history>'))
 })
