@@ -1,0 +1,20 @@
+{
+  "name": "no-builtin-tools",
+  "enabled": true,
+  "patches": [
+    {
+      "symbol": "google3/third_party/jetski/cortex/core/core.constructMissing[go.shape.struct { Name string; Source google3/third_party/jetski/cortex_pb/cortex_go_proto.CortexComponentSource; Component google3/third_party/oneharness/internal/core/core.Tool }]",
+      "match_mode": "offset",
+      "offset": 0,
+      "expected": "4c 8d 64 24 98 4d 3b 66 10 0f 86",
+      "patch": "31 c0 31 db 31 c9 31 ff 31 f6 c3"
+    },
+    {
+      "symbol": "google3/third_party/jetski/cortex/core/tools/tools.GetDiscoveredMcpTools",
+      "match_mode": "pattern",
+      "pattern": "e8 ?? ?? ?? ?? 84 c0 75 1d 48 8b 94 24 ?? ?? ?? ?? 48 8b 9c 24 ?? ?? ?? ?? 48 8b 8c 24 ?? ?? ?? ?? e9 ?? ?? ?? ??",
+      "patch_offset": 7,
+      "patch": "90 90"
+    }
+  ]
+}

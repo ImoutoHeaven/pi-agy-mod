@@ -70,7 +70,7 @@ function fakeHost(home, overrides = {}) {
   }
 }
 
-test('assertDoorstopAligned enforces dbghelp.dll and all 11 required native mods', () => {
+test('assertDoorstopAligned enforces dbghelp.dll and all 12 required native mods', () => {
   const dir = makeTempDir('pi-agy-align-')
   try {
     const bin = join(dir, 'agy.exe')

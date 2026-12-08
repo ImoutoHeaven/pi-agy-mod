@@ -22,7 +22,7 @@ pi -e ./index.ts
 ```
 
 `npm run pin-agy` copies your installed `agy.exe` into `vendor/agy/agy.exe`
-(read-only), deploys `vendor/agy/dbghelp.dll` and all 11 `agy-mods/*.json` files,
+(read-only), deploys `vendor/agy/dbghelp.dll` and all 12 `agy-mods/*.json` files,
 and verifies every patch with `AGY_DOORSTOP_LOG=1 vendor/agy/agy.exe --version`.
 
 When `PI_AGY_COMMAND` is unset on Windows, the extension resolves
@@ -35,6 +35,7 @@ When `PI_AGY_COMMAND` is unset on Windows, the extension resolves
 | `auto-approve-tools.json` | Auto-approves tool permissions in `server.(*Server).resolveToolPermission`, skipping `request_permission` round-trips while `pi-bridge` disables all built-in tools. |
 | `context-1m.json` | Sets all models to a 1,000,000-token context window in `agy`. |
 | `no-autoupdate.json` | Disables background self-updates in `updater.triggerUpdateShared`. |
+| `no-builtin-tools.json` | Blocks force-injected fundamental built-in tools (`manage_task`) and auto-appended MCP resource tools (`list_resources`, `read_resource`) so only Pi harness tools are exposed. |
 | `no-checkpoint.json` | Disables internal checkpointing/compaction in `checkpoint.shouldCheckpoint`. |
 | `no-dynamic-reminders.json` | Disables mid-turn dynamic reminder/context prehooks (`work_efficiently_reminder`, `exploration_budget_v2`, `directory_customizations`, `steer_framing`) that inject `<SYSTEM_MESSAGE>` steps. |
 | `no-internal-retry.json` | Disables the internal model-error retry loop in `core.(*Machine).completeModelError` so Pi owns retries. |
