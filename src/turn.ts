@@ -8,13 +8,15 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import type {
-  ContentBlock,
-  StreamChunk,
-  TokenUsage,
+import {
+  LlmError,
+  type ContentBlock,
+  type StreamChunk,
+  type TokenUsage,
 } from './protocol.ts'
 import type { AcpPromptResult, AcpSessionUpdate } from './acp-process.ts'
 import type { BridgeToolResult } from './mcp-bridge.ts'
+import { StreamTextFilter } from './stream-text.ts'
 import { AsyncQueue, deferred, type Deferred } from './util.ts'
 
 /** One MCP `tools/call` waiting on Pi to execute the tool. */
@@ -61,9 +63,12 @@ export class AcpTurn {
   continuations = 0
   /** Total Pi steps streamed in this turn. */
   steps = 0
+  /** Monotonic timestamp (ms) of the most recent agent activity (refreshes inactivity guard). */
+  lastActivityAtMs = performance.now()
   /** Resolves when the underlying `session/prompt` RPC settles. */
   promptSettled = deferred<void>()
 
+  private readonly textFilter = new StreamTextFilter()
   private terminal:
     | { kind: 'completed' }
     | { kind: 'cancelled'; reason: string }
@@ -85,9 +90,13 @@ export class AcpTurn {
   /** Record one ACP `session/update` notification. */
   onUpdate(update: AcpSessionUpdate): void {
     if (this.terminal !== undefined) return
+    this.lastActivityAtMs = performance.now()
     if (update.sessionUpdate === 'agent_message_chunk') {
       const text = update.content?.type === 'text' ? (update.content.text ?? '') : ''
-      if (text.length > 0) this.events.push({ type: 'text', text })
+      if (text.length > 0) {
+        const clean = this.textFilter.push(text)
+        if (clean.length > 0) this.events.push({ type: 'text', text: clean })
+      }
       return
     }
     if (update.sessionUpdate === 'agent_thought_chunk') {
@@ -117,6 +126,8 @@ export class AcpTurn {
         cancelledToolResult('The harness turn is no longer active.'),
       )
     }
+    this.lastActivityAtMs = performance.now()
+    this.flushText()
     const id = `call_${randomBytes(12).toString('hex')}`
     const call: ParkedCall = {
       id,
@@ -154,19 +165,31 @@ export class AcpTurn {
 
   /** Reset per-segment counters before starting a `max_tokens` continuation. */
   beginContinuation(): void {
+    this.flushText()
+    this.textFilter.reset()
     this.continuations++
     this.segmentCalls = 1
     this.contextTokens = undefined
     this.estimatedContextTokens = undefined
+    this.lastActivityAtMs = performance.now()
     this.promptSettled = deferred<void>()
   }
 
   /** Record one `session/prompt` segment result without terminating the turn (may continue on `max_tokens`). */
   segmentDone(result: AcpPromptResult): void {
     if (this.terminal !== undefined) return
+    this.lastActivityAtMs = performance.now()
+    this.flushText()
     if (result.usage !== undefined) this.lastSegmentUsage = result.usage
     this.usage = accumulateRawUsage(this.usage, result.usage)
     this.events.push({ type: 'done', result })
+  }
+
+  private flushText(): void {
+    const remaining = this.textFilter.flush()
+    if (remaining.length > 0) {
+      this.events.push({ type: 'text', text: remaining })
+    }
   }
 
   /** Mark the turn completed after the final segment and release any remaining parked waiters. */
@@ -230,6 +253,8 @@ export interface PumpHost {
   continuePrompt(): void
   /** Request cancellation of the running turn. */
   cancel(): void
+  /** Optional inactivity stall timeout (ms) while waiting for agent output (`0` or omitted disables). */
+  inactivityTimeoutMs?: number
 }
 
 /** Optional single-call context occupancy inputs for {@link toTokenUsage}. */
@@ -446,8 +471,31 @@ async function* stepChunks(
   }
 
   turn.steps++
+  const inactivityTimeoutMs =
+    host.inactivityTimeoutMs !== undefined && host.inactivityTimeoutMs > 0
+      ? host.inactivityTimeoutMs
+      : undefined
+  // Refresh activity baseline whenever Pi resumes streaming after parked tool execution.
+  turn.lastActivityAtMs = performance.now()
   for (;;) {
-    const ready = await turn.events.wait(signal)
+    let ready: boolean
+    if (inactivityTimeoutMs !== undefined) {
+      const elapsed = performance.now() - turn.lastActivityAtMs
+      const remaining = Math.max(1, inactivityTimeoutMs - elapsed)
+      ready = await turn.events.wait(signal, remaining)
+      if (!ready && !signal?.aborted) {
+        if (performance.now() - turn.lastActivityAtMs < inactivityTimeoutMs) {
+          continue
+        }
+        host.cancel()
+        throw new LlmError(
+          `Antigravity ACP turn stalled for ${Math.round(inactivityTimeoutMs / 1000)}s with no output.`,
+          'TIMEOUT',
+        )
+      }
+    } else {
+      ready = await turn.events.wait(signal)
+    }
     if (!ready) {
       yield* close()
       yield { type: 'finish', reason: { kind: 'aborted' } }

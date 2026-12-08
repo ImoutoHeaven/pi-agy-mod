@@ -41,6 +41,8 @@ export interface Config {
   longDecodeContinuations: number
   /** Minimum interval between quota refreshes through `agy usage`. */
   quotaTtlMs: number
+  /** Inactivity stall timeout (ms) while waiting for model output (paused during parked tool calls); `0` disables. */
+  turnInactivityTimeoutMs: number
   /** Enforce that `dbghelp.dll` and all required `agy-mods/*.json` exist alongside the `agy` binary. */
   requireDoorstop: boolean
 }
@@ -57,6 +59,7 @@ export const DEFAULT_CONFIG: Config = {
   keepAliveMs: 15000,
   longDecodeContinuations: 3,
   quotaTtlMs: 120000,
+  turnInactivityTimeoutMs: 300000,
   requireDoorstop: true,
 }
 

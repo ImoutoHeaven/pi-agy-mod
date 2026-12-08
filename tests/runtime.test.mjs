@@ -633,3 +633,115 @@ test('parked tool call with trailing user steering preserves real tool result an
   assert.ok(text2.includes('REAL_TOOL_OUTPUT'))
   assert.ok(text2.includes('STEERING_NOTE'))
 })
+
+test('turnInactivityTimeoutMs aborts stalled prompts with TIMEOUT but pauses during parked tool execution', async (t) => {
+  const { runtime } = makeRuntime(t, {
+    config: { turnInactivityTimeoutMs: 120 },
+  })
+  // 1. Genuine stall (WAIT_CANCEL produces no output) -> TIMEOUT error
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-STALL',
+          messages: [
+            { id: 'u1', role: 'user', content: [{ type: 'text', text: 'WAIT_CANCEL' }] },
+          ],
+        }),
+      ),
+    (err) => err?.code === 'TIMEOUT' && /stalled/i.test(err.message),
+  )
+
+  // 2. Parked tool call: waiting 220ms (> 120ms inactivity timeout) while Pi runs the tool must NOT stall.
+  const tool = { name: 'bash', description: 'Run.', parameters: { type: 'object' } }
+  const step1 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-PARK-LONG',
+      tools: [tool],
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'CALL bash {"cmd":"sleep"}' }] },
+      ],
+    }),
+  )
+  const callBlock = step1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')
+  assert.ok(callBlock)
+  await new Promise((r) => setTimeout(r, 220))
+  const step2 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-PARK-LONG',
+      tools: [tool],
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'CALL bash {"cmd":"sleep"}' }] },
+        {
+          id: 'a1',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'antigravity-acp' },
+          content: [{ type: 'tool-call', id: callBlock.block.id, name: 'bash', arguments: '{"cmd":"sleep"}' }],
+        },
+        {
+          id: 't1',
+          role: 'tool',
+          toolCallId: callBlock.block.id,
+          content: [{ type: 'text', text: 'DONE_AFTER_WAIT' }],
+        },
+      ],
+    }),
+  )
+  assert.equal(step2.at(-1)?.reason.kind, 'stop')
+  const text2 = step2
+    .filter((c) => c.type === 'text-delta')
+    .map((c) => c.text)
+    .join('')
+  assert.ok(text2.includes('DONE_AFTER_WAIT'))
+})
+
+test('reused session returning -32002 before output transparently rebuilds and replays history once', async (t) => {
+  const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-32002-')), 'prompts.jsonl')
+  t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
+  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-STALE',
+      system: 'Sys.',
+      messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] }],
+    }),
+  )
+  // Close the ACP session behind the runtime's back so the next prompt fails with -32002.
+  const conv = runtime.conversations.get('S-STALE')
+  const staleSid = conv.session.sessionId
+  await conv.session.process.closeSession(staleSid)
+
+  const chunks2 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-STALE',
+      system: 'Sys.',
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
+        {
+          id: 'a1',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'antigravity-acp' },
+          content: [{ type: 'text', text: 'reply 1' }],
+        },
+        { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2 after drop' }] },
+      ],
+    }),
+  )
+  assert.equal(chunks2.at(-1)?.reason.kind, 'stop')
+  assert.notEqual(runtime.conversations.get('S-STALE')?.session?.sessionId, staleSid)
+
+  const entries = readFileSync(logFile, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+  const last = entries.at(-1)
+  assert.notEqual(last.session, staleSid)
+  assert.ok(last.text.includes('<pi_history>'))
+  assert.ok(last.text.includes('turn 2 after drop'))
+})

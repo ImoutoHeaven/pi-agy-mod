@@ -477,6 +477,7 @@ export class AntigravityRuntime {
     let emittedAnyOutput = false
     let emittedReasoning = false
     let resumedParkedTurn = false
+    let usedDeltaSession = false
 
     try {
       const release = await this.mutex.acquire(key)
@@ -620,6 +621,7 @@ export class AntigravityRuntime {
             const { history, input } = splitTrailingInput(split.messages)
             blocks = replayPrompt(history, input)
           } else {
+            usedDeltaSession = true
             blocks = inputPrompt(delta)
             priorKnownTools = new Map(conv.session!.knownTools)
             const toolDelta = consumeToolDelta(conv.session!, tools)
@@ -645,47 +647,116 @@ export class AntigravityRuntime {
           this.launchPromptSegment(conv, turn, proc, session, blocks)
         }
 
-        const session = conv.session!
-        const proc = session.process
-        const turn = turnRef!
-        const pump = pumpStep(
-          turn,
-          {
-            parkSettleMs: this.host.config.parkSettleMs,
-            maxContinuations: this.host.config.longDecodeContinuations,
-            continuePrompt: () => {
-              this.launchPromptSegment(conv, turn, proc, session, [
-                { type: 'text', text: CONTINUE_PROMPT },
-              ])
+        const pumpAndYield = async function* (
+          self: AntigravityRuntime,
+          session: LiveSession,
+          turn: AcpTurn,
+        ): AsyncGenerator<StreamChunk, boolean> {
+          const proc = session.process
+          const pump = pumpStep(
+            turn,
+            {
+              parkSettleMs: self.host.config.parkSettleMs,
+              maxContinuations: self.host.config.longDecodeContinuations,
+              inactivityTimeoutMs: self.host.config.turnInactivityTimeoutMs,
+              continuePrompt: () => {
+                self.launchPromptSegment(conv, turn, proc, session, [
+                  { type: 'text', text: CONTINUE_PROMPT },
+                ])
+              },
+              cancel: () => {
+                if (proc.alive) proc.cancel(session.sessionId)
+              },
             },
-            cancel: () => {
-              if (proc.alive) proc.cancel(session.sessionId)
-            },
-          },
-          options.signal,
-        )
+            options.signal,
+          )
+          let handedOffToolCalls = false
+          for await (const chunk of pump) {
+            if (
+              chunk.type === 'text-delta' ||
+              chunk.type === 'tool-call-delta'
+            ) {
+              emittedAnyOutput = true
+            } else if (chunk.type === 'reasoning-delta') {
+              emittedReasoning = true
+            }
+            if (chunk.type === 'block-end' && chunk.block.type === 'tool-call') {
+              conv.issuedIds.add(chunk.block.id)
+            }
+            if (chunk.type === 'finish') {
+              outcome = chunk.reason.kind === 'aborted' ? 'aborted' : 'completed'
+              handedOffToolCalls = chunk.reason.kind === 'tool-calls'
+            }
+            yield chunk
+          }
+          return handedOffToolCalls
+        }
 
         let handedOffToolCalls = false
-        for await (const chunk of pump) {
-          if (
-            chunk.type === 'text-delta' ||
-            chunk.type === 'tool-call-delta'
-          ) {
-            emittedAnyOutput = true
-          } else if (chunk.type === 'reasoning-delta') {
-            emittedReasoning = true
+        try {
+          handedOffToolCalls = yield* pumpAndYield(this, conv.session!, turnRef!)
+        } catch (err) {
+          // Transparent 1-shot rebuild when a reused/resumed session requires rebuild
+          // (e.g., -32002 stale session, process exit, or invalid thinking signature)
+          // before any output, reasoning, or tool call has been emitted.
+          const canRetryRebuild =
+            usedDeltaSession &&
+            !resumedParkedTurn &&
+            conv.needsRebuild &&
+            !emittedAnyOutput &&
+            !emittedReasoning &&
+            !options.signal?.aborted &&
+            conv.turn?.parked.size === 0
+          if (!canRetryRebuild) throw err
+          const oldSid = conv.session?.sessionId
+          const oldProc = conv.session?.process
+          conv.turn = undefined
+          turnRef = undefined
+          conv.knownIds = undefined
+          priorKnownIds = undefined
+          priorKnownTools = undefined
+          updatedKnownIds = false
+          this.clearSession(conv)
+          if (oldSid !== undefined) {
+            if (oldProc?.alive)
+              await oldProc.closeSession(oldSid).catch(() => {})
+            removeSessionArtifacts(this.home, oldSid)
           }
-          if (chunk.type === 'block-end' && chunk.block.type === 'tool-call') {
-            conv.issuedIds.add(chunk.block.id)
-          }
-          if (chunk.type === 'finish') {
-            outcome = chunk.reason.kind === 'aborted' ? 'aborted' : 'completed'
-            handedOffToolCalls = chunk.reason.kind === 'tool-calls'
-          }
-          yield chunk
+          const proc = await this.ensureProcess()
+          await this.bridge.start()
+          await this.ensureCapacity(key)
+          await this.establishSession(conv, tools, proc, split.system)
+          conv.systemHash = systemHash
+          conv.needsRebuild = false
+          const { history, input } = splitTrailingInput(split.messages)
+          const rebuildBlocks = replayPrompt(history, input)
+          const rebuiltSession = conv.session!
+          chosenEffort = await this.selectModelAndEffort(
+            proc,
+            rebuiltSession,
+            options.model,
+            asEffort(options.reasoningEffort),
+          )
+          const retryTurn = new AcpTurn()
+          conv.turn = retryTurn
+          turnRef = retryTurn
+          conv.knownIds = historyIds
+          updatedKnownIds = true
+          this.launchPromptSegment(
+            conv,
+            retryTurn,
+            proc,
+            rebuiltSession,
+            rebuildBlocks,
+          )
+          handedOffToolCalls = yield* pumpAndYield(
+            this,
+            rebuiltSession,
+            retryTurn,
+          )
         }
-        if (!handedOffToolCalls && turn.isActive) {
-          turn.abandon('Stream closed before completion.')
+        if (!handedOffToolCalls && turnRef!.isActive) {
+          turnRef!.abandon('Stream closed before completion.')
         }
       } finally {
         const conv = this.conversations.get(key)
@@ -710,7 +781,9 @@ export class AntigravityRuntime {
             !emittedAnyOutput &&
             !conv.needsRebuild &&
             ((outcome === 'error' &&
-              (conv.turn === undefined || conv.turn.failure !== undefined)) ||
+              (conv.turn === undefined ||
+                (conv.turn.failure !== undefined &&
+                  conv.turn.promptSettled.settled))) ||
               (outcome === 'aborted' && !emittedReasoning && abortSettled))
           if (shouldRollback) {
             if (updatedKnownIds) conv.knownIds = priorKnownIds
