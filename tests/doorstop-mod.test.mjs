@@ -70,7 +70,7 @@ function fakeHost(home, overrides = {}) {
   }
 }
 
-test('assertDoorstopAligned enforces dbghelp.dll and all 10 required native mods', () => {
+test('assertDoorstopAligned enforces dbghelp.dll and all 11 required native mods', () => {
   const dir = makeTempDir('pi-agy-align-')
   try {
     const bin = join(dir, 'agy.exe')
@@ -82,14 +82,14 @@ test('assertDoorstopAligned enforces dbghelp.dll and all 10 required native mods
     // Missing dbghelp.dll
     assert.throws(() => assertDoorstopAligned(bin), /missing dbghelp\.dll/)
 
-    // Add dbghelp.dll, still missing all 7 mods
+    // Add dbghelp.dll, still missing all required mods
     writeFileSync(join(dir, 'dbghelp.dll'), '')
     assert.throws(
       () => assertDoorstopAligned(bin),
       /missing or disabled required doorstop mods/,
     )
 
-    // Deploy all 7 mods -> passes
+    // Deploy all required mods -> passes
     for (const mod of REQUIRED_DOORSTOP_MODS) {
       writeFileSync(
         join(modsDir, mod),

@@ -1,9 +1,9 @@
 /**
  * Process, session, and conversation orchestration for the Antigravity ACP
  * provider, aligned with `agy-doorstop` native patches (`auto-approve-tools`,
- * `context-1m`, `no-autoupdate`, `no-checkpoint`, `no-internal-retry`,
- * `no-lazy-mcp`, `no-mcp-prefix`, `no-mcp-timeout`, `no-retry-notices`,
- * `no-step-truncation`).
+ * `context-1m`, `no-autoupdate`, `no-checkpoint`, `no-dynamic-reminders`,
+ * `no-internal-retry`, `no-lazy-mcp`, `no-mcp-prefix`, `no-mcp-timeout`,
+ * `no-retry-notices`, `no-step-truncation`).
  * @module pi-agy-acp/runtime
  */
 

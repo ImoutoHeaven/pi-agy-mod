@@ -22,7 +22,7 @@ pi -e ./index.ts
 ```
 
 `npm run pin-agy` copies your installed `agy.exe` into `vendor/agy/agy.exe`
-(read-only), deploys `vendor/agy/dbghelp.dll` and all 10 `agy-mods/*.json` files,
+(read-only), deploys `vendor/agy/dbghelp.dll` and all 11 `agy-mods/*.json` files,
 and verifies every patch with `AGY_DOORSTOP_LOG=1 vendor/agy/agy.exe --version`.
 
 When `PI_AGY_COMMAND` is unset on Windows, the extension resolves
@@ -36,6 +36,7 @@ When `PI_AGY_COMMAND` is unset on Windows, the extension resolves
 | `context-1m.json` | Sets all models to a 1,000,000-token context window in `agy`. |
 | `no-autoupdate.json` | Disables background self-updates in `updater.triggerUpdateShared`. |
 | `no-checkpoint.json` | Disables internal checkpointing/compaction in `checkpoint.shouldCheckpoint`. |
+| `no-dynamic-reminders.json` | Disables mid-turn dynamic reminder/context prehooks (`work_efficiently_reminder`, `exploration_budget_v2`, `directory_customizations`, `steer_framing`) that inject `<SYSTEM_MESSAGE>` steps. |
 | `no-internal-retry.json` | Disables the internal model-error retry loop in `core.(*Machine).completeModelError` so Pi owns retries. |
 | `no-lazy-mcp.json` | Exposes all enabled MCP tools eagerly without 1.5 KB lazy truncation. |
 | `no-mcp-prefix.json` | Returns raw MCP tool names in `mcpcore.GetMcpToolNameWithPrefix` without `mcp_pi_` prefixing. |
