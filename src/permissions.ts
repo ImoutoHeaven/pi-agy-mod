@@ -49,9 +49,11 @@ function reconcileCandidates(values: readonly unknown[]): {
  * Extract tool identity `(serverName, toolName)` from `session/update`
  * (`recordReportedToolCall`) or `session/request_permission` (`answerPermission`).
  * Reads top-level `mcpServerName`/`mcpToolName` or `_meta`, and reconciles flat
- * `name` (`mcp_<server>_<tool>`). Non-Pi flat names map to a `non-pi:<name>`
- * server sentinel, and contradictions across explicit fields or `name` set
- * `conflict: true`. Returns `{}` only when no identity fields are present.
+ * `name` (`mcp_<server>_<tool>` or unprefixed under `no-mcp-prefix`). Foreign
+ * `mcp_<other>_` flat names map to a `non-pi:<name>` server sentinel, while
+ * unprefixed flat names without an explicit server return `{ toolName }` so the
+ * permission gate can verify `mcpSeen`, MCP `kind`, and advertised tools.
+ * Contradictions across explicit fields or `name` set `conflict: true`.
  * `title` and `rawInput` are deliberately not consulted.
  */
 export function structuredToolMeta(
@@ -89,22 +91,24 @@ export function structuredToolMeta(
   const prefix = `mcp_${candidateServer}_`
   const hasPrefixedTool =
     flat.startsWith(prefix) && flat.length > prefix.length
-  const unprefixedExplicitPi =
-    explicitServer === MCP_SERVER_NAME && !flat.startsWith('mcp_')
-  const flatServer =
-    hasPrefixedTool || unprefixedExplicitPi
-      ? candidateServer
-      : `non-pi:${flat}`
+  const unprefixed = !flat.startsWith('mcp_')
   const flatTool = hasPrefixedTool ? flat.slice(prefix.length) : flat
+  const flatServer = hasPrefixedTool
+    ? candidateServer
+    : unprefixed
+      ? explicitServer
+      : `non-pi:${flat}`
   const hasExplicit = explicitServer !== undefined || explicitTool !== undefined
   const conflict =
     server.conflict ||
     tool.conflict ||
     (hasExplicit &&
-      ((!hasPrefixedTool && !unprefixedExplicitPi) ||
+      ((!hasPrefixedTool && !unprefixed) ||
         (explicitTool !== undefined && explicitTool !== flatTool)))
   return {
-    serverName: explicitServer ?? flatServer,
+    ...(explicitServer !== undefined || flatServer !== undefined
+      ? { serverName: explicitServer ?? flatServer }
+      : {}),
     toolName: explicitTool ?? flatTool,
     ...(conflict ? { conflict: true } : {}),
   }

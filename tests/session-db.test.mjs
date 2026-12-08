@@ -25,7 +25,9 @@ import {
 
 function makeTempHome(t) {
   const root = mkdtempSync(join(tmpdir(), 'pi-session-db-'))
-  t.after(() => rmSync(root, { recursive: true, force: true }))
+  t.after(() =>
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
+  )
   return root
 }
 
@@ -373,7 +375,11 @@ test('readSessionCursors and readSessionTurnData handle missing DBs, idx=0 steps
   mkdirSync(convDir, { recursive: true })
   const dbPath = join(convDir, 'sess-1.db')
   const db = new DatabaseSync(dbPath)
-  t.after(() => db.close())
+  t.after(() => {
+    try {
+      db.close()
+    } catch {}
+  })
   db.exec(`
     PRAGMA journal_mode=WAL;
     CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
@@ -459,6 +465,7 @@ test('readSessionCursors and readSessionTurnData handle missing DBs, idx=0 steps
     checkStepsError: true,
   })
   assert.equal(recovered?.hiddenError, undefined)
+  db.close()
 })
 
 test('readSessionTurnData bounds gen_metadata scan with LIMIT and resolves dual floors in one pass', (t) => {
@@ -466,7 +473,11 @@ test('readSessionTurnData bounds gen_metadata scan with LIMIT and resolves dual 
   const convDir = join(home, 'agy', 'conversations')
   mkdirSync(convDir, { recursive: true })
   const db = new DatabaseSync(join(convDir, 'bounded.db'))
-  t.after(() => db.close())
+  t.after(() => {
+    try {
+      db.close()
+    } catch {}
+  })
   db.exec('CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);')
   const insert = db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)')
 
@@ -496,6 +507,7 @@ test('readSessionTurnData bounds gen_metadata scan with LIMIT and resolves dual 
   })
   assert.equal(dual?.maxContextTokens, 512_000)
   assert.equal(dual?.estimatedTokensUsed, 1234)
+  db.close()
 })
 
 test('resolveSessionDbPath rejects -journal symlinks/dirs and artifact cleanup handles -journal and annotations', (t) => {

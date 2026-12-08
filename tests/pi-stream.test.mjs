@@ -604,7 +604,9 @@ test('streamPi aligns prompt usage with live context occupancy, prevents false o
     assert.equal(realOverflow.message.stopReason, 'stop')
     assert.equal(realOverflow.message.usage.totalTokens, 550_000)
     assert.equal(
-      realOverflow.message.usage.input + realOverflow.message.usage.cacheRead,
+      realOverflow.message.usage.input +
+        realOverflow.message.usage.cacheRead +
+        realOverflow.message.usage.output,
       550_000,
     )
     assert.equal(isContextOverflow(realOverflow.message, 512_000), true)

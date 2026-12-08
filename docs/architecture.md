@@ -35,7 +35,7 @@ with a streamlined TypeScript ACP extension (`src/`, `index.ts`).
 1. `auto-approve-tools.json`: Sets the pre-approved flag in `server.(*Server).resolveToolPermission` to skip `requestPermissionFromClient` round-trips.
 2. `context-1m.json`: Patches `model_config.ModelDetailsToModelInfo` (`MaxTokens = 1_000_000`) and `server.(*Server).contextWindowSize` (returns `1_000_000`).
 3. `no-autoupdate.json`: Short-circuits `updater.triggerUpdateShared` to return `nil`.
-4. `no-checkpoint.json`: Short-circuits `checkpoint.shouldCheckpoint` to return `(false, nil)`.
+4. `no-checkpoint.json`: Short-circuits `checkpoint.shouldCheckpoint` and `oneharness/internal/hooks/hooks.checkpointNeeded` to return `(false, nil)`.
 5. `no-internal-retry.json`: NOPs the retry jump in `core.(*Machine).completeModelError` so model errors fail immediately into `failGenerate`.
 6. `no-lazy-mcp.json`: Returns `(allEnabledTools, nil)` in `mcp.SplitEnabledToolsByEagerLazy`.
 7. `no-mcp-prefix.json`: Short-circuits `mcpcore.GetMcpToolNameWithPrefix` to return the raw `toolName` directly.
@@ -71,10 +71,12 @@ with a streamlined TypeScript ACP extension (`src/`, `index.ts`).
 ## Security boundaries and SQLite telemetry
 
 - **Fail-closed permissions (`src/permissions.ts`):** Isolated `settings.json`
-  sets `toolPermission: 'request-review'` and `agentMode: ''`.
-  `session/request_permission` grants `allow_once` only during an active turn
-  when structured metadata (`mcpServerName`/`mcpToolName`/`_meta`/flat `name`)
-  unambiguously identifies `pi` and an advertised tool (or `pi_call_tool`), plus
+  sets `toolPermission: 'request-review'` and `agentMode: ''` (and `pi-bridge`
+  declares `tools: []`). `session/request_permission` grants `allow_once` only
+  during an active turn when structured metadata (`mcpServerName`/`mcpToolName`/
+  `_meta`/flat `name`) unambiguously identifies `pi` and an advertised tool (or
+  `pi_call_tool`), or when an unprefixed flat name under `no-mcp-prefix` matches
+  an advertised tool after an MCP handshake with `kind` absent or `'other'`, plus
   the narrow identity-less empty-input `kind === 'other'` probe after an MCP
   handshake.
 - **Read-only SQLite inspection (`src/session-db.ts`):** On `end_turn` and

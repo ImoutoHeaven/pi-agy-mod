@@ -14,6 +14,16 @@ static bool test_write_mem(void *dst, const uint8_t *src, size_t len) {
     return true;
 }
 
+static size_t fail_second_calls = 0;
+static bool test_fail_second_write(void *dst, const uint8_t *src, size_t len) {
+    fail_second_calls++;
+    if (fail_second_calls == 2) {
+        return false;
+    }
+    memcpy(dst, src, len);
+    return true;
+}
+
 typedef struct {
     int ok_count;
     int err_count;
@@ -196,9 +206,37 @@ static void test_json_and_apply(void) {
     assert(mod_apply(&ctx, &spec, test_write_mem, test_log_fn, &log));
     assert(fake_text[0] == 0x90 && fake_text[0x40] == 0xc3);
 
-    /* 6. Malformed JSON & oversized rejected */
+    /* 6. Malformed JSON, duplicate patches, & oversized rejected */
     assert(!mod_parse_json("{bad", 4, &spec, err, sizeof(err)));
     assert(!mod_parse_json(j1, MOD_MAX_FILE_BYTES + 1, &spec, err, sizeof(err)));
+    const char *j_dup =
+        "{\"name\":\"dup\",\"patches\":[{\"symbol\":\"pkg/mod.Alpha\",\"offset\":0,\"expected\":\"90\",\"patch\":\"90\"}],"
+        "\"patches\":[{\"symbol\":\"pkg/mod.Beta\",\"offset\":0,\"expected\":\"c3\",\"patch\":\"c3\"}]}";
+    assert(!mod_parse_json(j_dup, strlen(j_dup), &spec, err, sizeof(err)));
+
+    /* 7. Pattern offset signed overflow rejected */
+    const char *j_ovf =
+        "{\"name\":\"ovf\",\"symbol\":\"pkg/mod.Alpha\",\"match_mode\":\"pattern\","
+        "\"pattern\":\"90 90 90\",\"patch_offset\":9223372036854775807,\"patch\":\"c3\"}";
+    assert(mod_parse_json(j_ovf, strlen(j_ovf), &spec, err, sizeof(err)));
+    memset(&log, 0, sizeof(log));
+    assert(!mod_apply(&ctx, &spec, test_write_mem, test_log_fn, &log));
+    assert(log.err_count == 1);
+
+    /* 8. Partial multi-patch write failure rolls back prior patches */
+    fail_second_calls = 0;
+    fake_text[0] = 0xAA;
+    fake_text[0x40] = 0xBB;
+    const char *j_rb =
+        "{\"name\":\"rb\",\"patches\":["
+        "{\"symbol\":\"pkg/mod.Alpha\",\"offset\":0,\"expected\":\"aa\",\"patch\":\"11\"},"
+        "{\"symbol\":\"pkg/mod.Beta\",\"offset\":0,\"expected\":\"bb\",\"patch\":\"22\"}"
+        "]}";
+    assert(mod_parse_json(j_rb, strlen(j_rb), &spec, err, sizeof(err)));
+    memset(&log, 0, sizeof(log));
+    assert(!mod_apply(&ctx, &spec, test_fail_second_write, test_log_fn, &log));
+    assert(log.err_count == 1);
+    assert(fake_text[0] == 0xAA && fake_text[0x40] == 0xBB);
 
     printf("[PASS] test_json_and_apply\n");
 }

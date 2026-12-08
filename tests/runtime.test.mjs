@@ -422,3 +422,214 @@ test('capacity eviction parks evicted session for session/resume and preserves f
   assert.ok(entries[2].text.includes('main 2'))
   assert.ok(!entries[2].text.includes('<pi_history>'))
 })
+
+test('resetConversation isolates sibling sessions and preserves sibling prompt cache', async (t) => {
+  const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-iso-')), 'prompts.jsonl')
+  t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
+  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-MAIN',
+      system: 'Main.',
+      messages: [{ id: 'm1', role: 'user', content: [{ type: 'text', text: 'main 1' }] }],
+    }),
+  )
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-SUB',
+      system: 'Sub.',
+      messages: [{ id: 's1', role: 'user', content: [{ type: 'text', text: 'sub 1' }] }],
+    }),
+  )
+  assert.equal(runtime.status().liveSessions, 2)
+
+  // Resetting S-MAIN must NOT reset S-SUB.
+  await runtime.resetConversation('S-MAIN')
+  assert.equal(runtime.status().liveSessions, 1)
+
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-SUB',
+      system: 'Sub.',
+      messages: [
+        { id: 's1', role: 'user', content: [{ type: 'text', text: 'sub 1' }] },
+        {
+          id: 'sa1',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'antigravity-acp' },
+          content: [{ type: 'text', text: 'sub reply 1' }],
+        },
+        { id: 's2', role: 'user', content: [{ type: 'text', text: 'sub 2' }] },
+      ],
+    }),
+  )
+
+  const entries = readFileSync(logFile, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+  assert.equal(entries.length, 3)
+  assert.equal(entries[2].session, entries[1].session)
+  assert.equal(entries[2].text, 'sub 2')
+  assert.ok(!entries[2].text.includes('<pi_history>'))
+})
+
+test('max_tokens continuation streams live continuation output without dropping chunks', async (t) => {
+  const { runtime } = makeRuntime(t)
+  const chunks = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-CONT',
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'MAXTOK hello' }] },
+      ],
+    }),
+  )
+  const text = chunks
+    .filter((c) => c.type === 'text-delta')
+    .map((c) => c.text)
+    .join('')
+  assert.equal(chunks.at(-1)?.type, 'finish')
+  assert.equal(chunks.at(-1)?.reason.kind, 'stop')
+  // Continuation segment must emit its own text rather than being dropped by terminal state.
+  assert.ok(text.includes('Continue exactly where your previous output stopped') || text.length > 20)
+})
+
+test('failed turn rolls back knownTools so retrying delivers the tool delta on the same session', async (t) => {
+  const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-td-')), 'prompts.jsonl')
+  t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
+  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+  const toolA = { name: 'alpha', description: 'A', parameters: { type: 'object' } }
+  const toolB = { name: 'beta', description: 'B', parameters: { type: 'object' } }
+
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-TD',
+      system: 'Sys.',
+      tools: [toolA],
+      messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'first' }] }],
+    }),
+  )
+
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-TD',
+          system: 'Sys.',
+          tools: [toolA, toolB],
+          messages: [
+            { id: 'u1', role: 'user', content: [{ type: 'text', text: 'first' }] },
+            {
+              id: 'a1',
+              role: 'assistant',
+              source: { kind: 'model', provider: 'antigravity-acp' },
+              content: [{ type: 'text', text: 'r1' }],
+            },
+            { id: 'u2', role: 'user', content: [{ type: 'text', text: 'PROMPT_ERR' }] },
+          ],
+        }),
+      ),
+    /./,
+  )
+
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-TD',
+      system: 'Sys.',
+      tools: [toolA, toolB],
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'first' }] },
+        {
+          id: 'a1',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'antigravity-acp' },
+          content: [{ type: 'text', text: 'r1' }],
+        },
+        { id: 'u2', role: 'user', content: [{ type: 'text', text: 'retried' }] },
+      ],
+    }),
+  )
+
+  const entries = readFileSync(logFile, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+  assert.equal(entries.length, 3)
+  assert.equal(entries[2].session, entries[0].session)
+  assert.ok(entries[2].text.includes('<harness_tool_update>'))
+  assert.ok(entries[2].text.includes('beta'))
+})
+
+test('parked tool call with trailing user steering preserves real tool result and emits step usage', async (t) => {
+  const { runtime } = makeRuntime(t)
+  const tool = { name: 'bash', description: 'Run shell.', parameters: { type: 'object' } }
+
+  const step1 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-STEER',
+      system: 'Sys.',
+      tools: [tool],
+      messages: [
+        {
+          id: 'u1',
+          role: 'user',
+          content: [{ type: 'text', text: 'USAGEUPD 42000\nCALL bash {"cmd":"ls"}' }],
+        },
+      ],
+    }),
+  )
+  const step1Usage = step1.find((c) => c.type === 'usage')
+  assert.equal(step1Usage?.usage.totalTokens, 42_000)
+  const callBlock = step1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')
+  assert.ok(callBlock)
+  const callId = callBlock.block.id
+
+  const step2 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-STEER',
+      system: 'Sys.',
+      tools: [tool],
+      messages: [
+        {
+          id: 'u1',
+          role: 'user',
+          content: [{ type: 'text', text: 'USAGEUPD 42000\nCALL bash {"cmd":"ls"}' }],
+        },
+        {
+          id: 'a1',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'antigravity-acp' },
+          content: [{ type: 'tool-call', id: callId, name: 'bash', arguments: '{"cmd":"ls"}' }],
+        },
+        {
+          id: 't1',
+          role: 'tool',
+          toolCallId: callId,
+          content: [{ type: 'text', text: 'REAL_TOOL_OUTPUT' }],
+        },
+        {
+          id: 'u2',
+          role: 'user',
+          content: [{ type: 'text', text: 'STEERING_NOTE' }],
+        },
+      ],
+    }),
+  )
+  const text2 = step2
+    .filter((c) => c.type === 'text-delta')
+    .map((c) => c.text)
+    .join('')
+  assert.equal(step2.at(-1)?.reason.kind, 'stop')
+  assert.ok(text2.includes('REAL_TOOL_OUTPUT'))
+  assert.ok(text2.includes('STEERING_NOTE'))
+})

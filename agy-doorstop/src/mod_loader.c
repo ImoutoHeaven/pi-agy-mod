@@ -283,11 +283,19 @@ static bool skip_value(JsonParser *jp, int depth) {
         while (jp->pos < jp->len && jp->src[jp->pos] >= '0' && jp->src[jp->pos] <= '9') jp->pos++;
         if (jp->pos < jp->len && jp->src[jp->pos] == '.') {
             jp->pos++;
+            if (jp->pos >= jp->len || jp->src[jp->pos] < '0' || jp->src[jp->pos] > '9') {
+                set_err(jp, "invalid fractional number");
+                return false;
+            }
             while (jp->pos < jp->len && jp->src[jp->pos] >= '0' && jp->src[jp->pos] <= '9') jp->pos++;
         }
         if (jp->pos < jp->len && (jp->src[jp->pos] == 'e' || jp->src[jp->pos] == 'E')) {
             jp->pos++;
             if (jp->pos < jp->len && (jp->src[jp->pos] == '+' || jp->src[jp->pos] == '-')) jp->pos++;
+            if (jp->pos >= jp->len || jp->src[jp->pos] < '0' || jp->src[jp->pos] > '9') {
+                set_err(jp, "invalid exponent");
+                return false;
+            }
             while (jp->pos < jp->len && jp->src[jp->pos] >= '0' && jp->src[jp->pos] <= '9') jp->pos++;
         }
         return true;
@@ -452,6 +460,7 @@ bool mod_parse_json(
             } else if (strcmp(key, "enabled") == 0) {
                 if (!parse_bool(&jp, &out_spec->enabled)) return false;
             } else if (strcmp(key, "patches") == 0) {
+                if (has_patches_array) { set_err(&jp, "duplicate patches field"); return false; }
                 if (!consume_char(&jp, '[')) { set_err(&jp, "expected '[' for patches"); return false; }
                 has_patches_array = true;
                 if (!consume_char(&jp, ']')) {
@@ -555,9 +564,16 @@ bool mod_apply(
         }
 
         const uint8_t *func_ptr = (const uint8_t *)(uintptr_t)func_va;
-        int64_t rel_off = 0;
+        size_t uoff = 0;
         if (p->match_mode == MATCH_MODE_OFFSET) {
-            rel_off = p->offset;
+            if (p->offset < 0 || (uint64_t)p->offset >= (uint64_t)func_size) {
+                if (log_fn) {
+                    snprintf(msg, sizeof(msg), "[ERROR] %s: patch offset out of function bounds", spec->name);
+                    log_fn(log_user, true, msg);
+                }
+                return false;
+            }
+            uoff = (size_t)p->offset;
         } else {
             size_t match_off = 0;
             size_t count = mod_find_pattern(func_ptr, func_size, &p->pattern, &match_off);
@@ -572,18 +588,29 @@ bool mod_apply(
                 }
                 return false;
             }
-            rel_off = (int64_t)match_off + p->offset;
-        }
-
-        if (rel_off < 0 || (uint64_t)rel_off >= (uint64_t)func_size) {
-            if (log_fn) {
-                snprintf(msg, sizeof(msg), "[ERROR] %s: patch offset out of function bounds", spec->name);
-                log_fn(log_user, true, msg);
+            if (p->offset < 0) {
+                uint64_t back = (uint64_t)(-(p->offset + 1)) + 1ULL;
+                if (back > (uint64_t)match_off) {
+                    if (log_fn) {
+                        snprintf(msg, sizeof(msg), "[ERROR] %s: patch offset out of function bounds", spec->name);
+                        log_fn(log_user, true, msg);
+                    }
+                    return false;
+                }
+                uoff = match_off - (size_t)back;
+            } else {
+                uint64_t fwd = (uint64_t)p->offset;
+                if (fwd >= (uint64_t)(func_size - match_off)) {
+                    if (log_fn) {
+                        snprintf(msg, sizeof(msg), "[ERROR] %s: patch offset out of function bounds", spec->name);
+                        log_fn(log_user, true, msg);
+                    }
+                    return false;
+                }
+                uoff = match_off + (size_t)fwd;
             }
-            return false;
         }
 
-        size_t uoff = (size_t)rel_off;
         if (p->patch_len > func_size - uoff) {
             if (log_fn) {
                 snprintf(msg, sizeof(msg), "[ERROR] %s: patch length exceeds function bounds", spec->name);
@@ -603,7 +630,8 @@ bool mod_apply(
 
         uint64_t patch_va = func_va + (uint64_t)uoff;
         if (patch_va < pclntab->text_va_start ||
-            patch_va + p->patch_len > pclntab->text_va_end) {
+            patch_va >= pclntab->text_va_end ||
+            p->patch_len > pclntab->text_va_end - patch_va) {
             if (log_fn) {
                 snprintf(msg, sizeof(msg), "[ERROR] %s: patch VA outside .text", spec->name);
                 log_fn(log_user, true, msg);
@@ -616,6 +644,12 @@ bool mod_apply(
         resolved[i].patch_len = p->patch_len;
     }
 
+    /* Snapshot original bytes so a mid-batch write failure can roll back cleanly. */
+    uint8_t originals[MOD_MAX_PATCHES][MOD_MAX_BYTES];
+    for (size_t i = 0; i < spec->patch_count; ++i) {
+        memcpy(originals[i], (const void *)(uintptr_t)resolved[i].patch_va, resolved[i].patch_len);
+    }
+
     /* All patches verified; commit writes. */
     for (size_t i = 0; i < spec->patch_count; ++i) {
         if (!write_mem(
@@ -623,9 +657,16 @@ bool mod_apply(
                 resolved[i].patch_bytes,
                 resolved[i].patch_len
             )) {
+            for (size_t j = i; j > 0; --j) {
+                write_mem(
+                    (void *)(uintptr_t)resolved[j - 1].patch_va,
+                    originals[j - 1],
+                    resolved[j - 1].patch_len
+                );
+            }
             if (log_fn) {
-                snprintf(msg, sizeof(msg), "[ERROR] %s: memory write failed at 0x%llx",
-                    spec->name, (unsigned long long)resolved[i].patch_va);
+                snprintf(msg, sizeof(msg), "[ERROR] %s: memory write failed at 0x%llx (rolled back %zu patch%s)",
+                    spec->name, (unsigned long long)resolved[i].patch_va, i, i == 1 ? "" : "es");
                 log_fn(log_user, true, msg);
             }
             return false;

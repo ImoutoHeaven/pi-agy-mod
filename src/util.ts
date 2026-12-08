@@ -159,6 +159,23 @@ export class KeyedMutex {
       throw error
     }
   }
+
+  /**
+   * Acquire the lock immediately if uncontended, or return `undefined` without waiting.
+   * @param key - lock key.
+   */
+  tryAcquire(key: string): (() => void) | undefined {
+    if (this.tails.has(key)) return undefined
+    let release!: () => void
+    const current = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    this.tails.set(key, current)
+    void current.then(() => {
+      if (this.tails.get(key) === current) this.tails.delete(key)
+    })
+    return release
+  }
 }
 
 /**

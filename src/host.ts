@@ -149,6 +149,7 @@ export const spawnAcp: AcpSpawner = (argv, cwd) => {
     env: buildAgyEnv(),
     stdio: ['pipe', 'pipe', 'pipe'],
     detached: process.platform !== 'win32',
+    windowsHide: true,
   })
   let stderr = ''
   child.stderr.setEncoding('utf8')
@@ -201,6 +202,7 @@ export const runCommand: CommandRunner = (
       env: buildAgyEnv(),
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: process.platform !== 'win32',
+      windowsHide: true,
     })
     const stdoutChunks: Buffer[] = []
     let stdoutBytes = 0

@@ -1,8 +1,9 @@
 /**
  * Process, session, and conversation orchestration for the Antigravity ACP
- * provider, aligned with `agy-doorstop` native patches (`context-1m`,
- * `no-autoupdate`, `no-checkpoint`, `no-lazy-mcp`, `no-mcp-timeout`,
- * `no-retry-notices`, `no-step-truncation`).
+ * provider, aligned with `agy-doorstop` native patches (`auto-approve-tools`,
+ * `context-1m`, `no-autoupdate`, `no-checkpoint`, `no-internal-retry`,
+ * `no-lazy-mcp`, `no-mcp-prefix`, `no-mcp-timeout`, `no-retry-notices`,
+ * `no-step-truncation`).
  * @module pi-agy-acp/runtime
  */
 
@@ -197,6 +198,9 @@ interface ResumableSession {
   readonly advertisedTools: readonly BridgeTool[]
   readonly advertisedToolDigests: ReadonlyMap<string, string>
   readonly knownTools: ReadonlyMap<string, string>
+  readonly model: string | undefined
+  readonly effort: Effort | undefined
+  readonly metaFloorIdx: number | null
 }
 
 /** Owner of the ACP process, the MCP bridge, and every conversation. */
@@ -222,6 +226,7 @@ export class AntigravityRuntime {
   private readonly monotonicNow: () => number
   private lastSweepAtMs: number
   private activeStreams = 0
+  private parkingCount = 0
   private processIdleMs = 0
   private emailCache:
     | { email: string | undefined; atMs: number }
@@ -381,32 +386,50 @@ export class AntigravityRuntime {
     }
   }
 
+  hasOtherConversations(sessionId: string): boolean {
+    for (const key of this.conversations.keys()) {
+      if (key !== sessionId) return true
+    }
+    for (const key of this.resumableSessions.keys()) {
+      if (key !== sessionId) return true
+    }
+    return false
+  }
+
+  async resetConversation(sessionId: string): Promise<void> {
+    if (!sessionId) {
+      await this.resetConversations()
+      return
+    }
+    const release = await this.mutex.acquire(sessionId)
+    try {
+      this.dropResumableSession(sessionId)
+      const conv = this.conversations.get(sessionId)
+      if (!conv) return
+      const sid = conv.session?.sessionId
+      const proc = conv.session?.process
+      if (conv.turn?.isActive && sid && proc?.alive) {
+        proc.cancel(sid)
+      }
+      conv.turn?.abandon('Session reset.')
+      conv.turn = undefined
+      this.clearSession(conv)
+      conv.knownIds = undefined
+      conv.issuedIds.clear()
+      conv.systemHash = undefined
+      conv.needsRebuild = false
+      this.conversations.delete(sessionId)
+      if (sid && proc?.alive) await proc.closeSession(sid).catch(() => {})
+      if (sid) removeSessionArtifacts(this.home, sid)
+    } finally {
+      release()
+    }
+  }
+
   async resetConversations(): Promise<void> {
     this.clearResumableSessions()
     const keys = [...this.conversations.keys()]
-    await Promise.all(
-      keys.map(async (key) => {
-        const release = await this.mutex.acquire(key)
-        try {
-          const conv = this.conversations.get(key)
-          if (!conv) return
-          conv.turn?.abandon('Session reset.')
-          conv.turn = undefined
-          const sid = conv.session?.sessionId
-          const proc = conv.session?.process
-          this.clearSession(conv)
-          conv.knownIds = undefined
-          conv.issuedIds.clear()
-          conv.systemHash = undefined
-          conv.needsRebuild = false
-          this.conversations.delete(key)
-          if (sid && proc?.alive) await proc.closeSession(sid).catch(() => {})
-          if (sid) removeSessionArtifacts(this.home, sid)
-        } finally {
-          release()
-        }
-      }),
-    )
+    await Promise.all(keys.map((key) => this.resetConversation(key)))
   }
 
   async dispose(): Promise<void> {
@@ -449,7 +472,11 @@ export class AntigravityRuntime {
     let turnRef: AcpTurn | undefined
     let chosenEffort: Effort = this.host.config.defaultEffort
     let priorKnownIds: string[] | undefined
+    let priorKnownTools: Map<string, string> | undefined
     let updatedKnownIds = false
+    let emittedAnyOutput = false
+    let emittedReasoning = false
+    let resumedParkedTurn = false
 
     try {
       const release = await this.mutex.acquire(key)
@@ -460,37 +487,92 @@ export class AntigravityRuntime {
         conv.idleMs = 0
 
         const split = splitSystem(options)
+        const systemHash = digest(split.system)
         const tools = toBridgeTools(options.tools)
         conv.toolNames = new Set(tools.map((t) => t.name))
         const historyIds = split.messages.map((m, i) => m.id ?? `idx-${i}`)
 
-        // Resume a parked turn if Pi is delivering results for active parked calls.
-        const trailingTools = collectTrailingToolResults(split.messages)
+        // Resume a parked turn if Pi is delivering results for all active parked calls.
+        const delivery =
+          conv.knownIds !== undefined && hasPrefix(historyIds, conv.knownIds)
+            ? collectParkedDelivery(split.messages, conv.knownIds.length)
+            : { tools: [], trailing: [] }
+        const distinctDeliveryIds = new Set(
+          delivery.tools.map((m) => m.toolCallId),
+        )
         if (
-          trailingTools.length > 0 &&
           conv.turn !== undefined &&
           conv.turn.isActive &&
+          conv.turn.parked.size > 0 &&
           conv.session !== undefined &&
           conv.session.process.alive &&
           !conv.needsRebuild &&
-          trailingTools.every((m) => conv.turn!.parked.has(m.toolCallId))
+          conv.systemHash === systemHash &&
+          delivery.tools.length === conv.turn.parked.size &&
+          distinctDeliveryIds.size === conv.turn.parked.size &&
+          delivery.tools.every((m) => conv.turn!.parked.has(m.toolCallId))
         ) {
+          resumedParkedTurn = true
           turnRef = conv.turn
           chosenEffort = conv.session.effort ?? this.host.config.defaultEffort
           conv.knownIds = historyIds
-          for (const msg of trailingTools) {
-            conv.turn.deliverToolResult(msg.toolCallId, toBridgeToolResult(msg))
+          updatedKnownIds = true
+          const toolDelta = consumeToolDelta(conv.session, tools)
+          const extraContent: BridgeContent[] = []
+          if (toolDelta.length > 0) {
+            extraContent.push({ type: 'text', text: `\n\n${toolDelta}` })
+          }
+          if (delivery.trailing.length > 0) {
+            for (const block of inputPrompt(delivery.trailing)) {
+              if (block.type === 'text' && block.text.length > 0) {
+                extraContent.push({ type: 'text', text: `\n\n${block.text}` })
+              } else if (block.type === 'image') {
+                extraContent.push({
+                  type: 'image',
+                  data: block.data,
+                  mimeType: block.mimeType,
+                })
+              }
+            }
+          }
+          for (let i = 0; i < delivery.tools.length; i++) {
+            const msg = delivery.tools[i]!
+            const result = toBridgeToolResult(msg)
+            if (i === delivery.tools.length - 1 && extraContent.length > 0) {
+              result.content.push(...extraContent)
+            }
+            conv.turn.deliverToolResult(msg.toolCallId, result)
           }
         } else {
           // Abandon any stale turn before starting a fresh prompt.
           if (conv.turn !== undefined) {
-            conv.turn.abandon('Replaced by a new prompt.')
+            const staleTurn = conv.turn
+            const wasActive = staleTurn.isActive
+            if (wasActive && conv.session?.process.alive) {
+              conv.session.process.cancel(conv.session.sessionId)
+            }
+            staleTurn.abandon('Replaced by a new prompt.')
             conv.turn = undefined
+            if (wasActive) {
+              await settleWithTimeout(staleTurn.promptSettled.promise, 5_000, options.signal)
+              // Force rebuild so undelivered tool results are never skipped via issuedIds.
+              conv.needsRebuild = true
+              if (options.signal?.aborted) {
+                outcome = 'aborted'
+                yield {
+                  type: 'finish',
+                  reason: {
+                    kind: 'aborted',
+                    failure: { code: 'ABORTED', message: 'Request aborted' },
+                  },
+                }
+                return
+              }
+            }
           }
           const proc = await this.ensureProcess()
           await this.bridge.start()
 
-          const systemHash = digest(split.system)
           let delta: readonly RequestMessage[] | undefined
           if (
             !conv.needsRebuild &&
@@ -539,6 +621,7 @@ export class AntigravityRuntime {
             blocks = replayPrompt(history, input)
           } else {
             blocks = inputPrompt(delta)
+            priorKnownTools = new Map(conv.session!.knownTools)
             const toolDelta = consumeToolDelta(conv.session!, tools)
             if (toolDelta.length > 0) {
               blocks.unshift({ type: 'text', text: `${toolDelta}\n\n` })
@@ -570,10 +653,11 @@ export class AntigravityRuntime {
           {
             parkSettleMs: this.host.config.parkSettleMs,
             maxContinuations: this.host.config.longDecodeContinuations,
-            continuePrompt: () =>
-              this.runPromptSegment(conv, turn, proc, session, [
+            continuePrompt: () => {
+              this.launchPromptSegment(conv, turn, proc, session, [
                 { type: 'text', text: CONTINUE_PROMPT },
-              ]),
+              ])
+            },
             cancel: () => {
               if (proc.alive) proc.cancel(session.sessionId)
             },
@@ -583,6 +667,14 @@ export class AntigravityRuntime {
 
         let handedOffToolCalls = false
         for await (const chunk of pump) {
+          if (
+            chunk.type === 'text-delta' ||
+            chunk.type === 'tool-call-delta'
+          ) {
+            emittedAnyOutput = true
+          } else if (chunk.type === 'reasoning-delta') {
+            emittedReasoning = true
+          }
           if (chunk.type === 'block-end' && chunk.block.type === 'tool-call') {
             conv.issuedIds.add(chunk.block.id)
           }
@@ -601,15 +693,35 @@ export class AntigravityRuntime {
           conv.inUse = false
           conv.lastUsedMs = this.monotonicNow()
           if (conv.turn && outcome === 'error' && conv.turn.isActive) {
+            if (conv.session?.process.alive) {
+              conv.session.process.cancel(conv.session.sessionId)
+            }
             conv.turn.abandon('Stream terminated with error.')
           }
-          if (
-            updatedKnownIds &&
-            outcome === 'error' &&
+          let abortSettled = false
+          if (outcome === 'aborted' && turnRef !== undefined) {
+            abortSettled = await settleWithTimeout(
+              turnRef.promptSettled.promise,
+              2_000,
+            )
+          }
+          const shouldRollback =
+            !resumedParkedTurn &&
+            !emittedAnyOutput &&
             !conv.needsRebuild &&
-            conv.turn?.failure !== undefined
-          ) {
-            conv.knownIds = priorKnownIds
+            ((outcome === 'error' &&
+              (conv.turn === undefined || conv.turn.failure !== undefined)) ||
+              (outcome === 'aborted' && !emittedReasoning && abortSettled))
+          if (shouldRollback) {
+            if (updatedKnownIds) conv.knownIds = priorKnownIds
+            if (priorKnownTools !== undefined && conv.session !== undefined) {
+              conv.session.knownTools.clear()
+              for (const [k, v] of priorKnownTools) {
+                conv.session.knownTools.set(k, v)
+              }
+            }
+          } else if (outcome === 'aborted' || outcome === 'error') {
+            conv.needsRebuild = true
           }
           if (conv.turn && !conv.turn.isActive) conv.turn = undefined
           if (ephemeral && conv.turn === undefined) {
@@ -617,8 +729,14 @@ export class AntigravityRuntime {
             const proc = conv.session?.process
             this.clearSession(conv)
             this.conversations.delete(key)
-            if (sid && proc?.alive) void proc.closeSession(sid).catch(() => {})
-            if (sid) removeSessionArtifacts(this.home, sid)
+            if (sid && proc?.alive) {
+              void proc
+                .closeSession(sid)
+                .catch(() => {})
+                .finally(() => removeSessionArtifacts(this.home, sid))
+            } else if (sid) {
+              removeSessionArtifacts(this.home, sid)
+            }
           }
         }
         release()
@@ -647,9 +765,10 @@ export class AntigravityRuntime {
     session: LiveSession,
     blocks: AcpPromptBlock[],
   ): void {
+    const settled = turn.promptSettled
     void this.runPromptSegment(conv, turn, proc, session, blocks)
       .then((result) => {
-        turn.complete(result)
+        turn.segmentDone(result)
       })
       .catch((error) => {
         if (error instanceof JsonRpcRemoteError && error.rpc.code === -32002) {
@@ -658,7 +777,7 @@ export class AntigravityRuntime {
         turn.fail(mapError(error))
       })
       .finally(() => {
-        turn.promptSettled.resolve()
+        settled.resolve()
       })
   }
 
@@ -704,7 +823,7 @@ export class AntigravityRuntime {
   ): HiddenTurnError | undefined {
     if (this.lifecycle !== 'active') return undefined
     const data = readSessionTurnData(this.home, session.sessionId, {
-      metaFloorIdx: session.metaFloorIdx,
+      metaFloorIdx: null,
       turnMetaFloorIdx: options.turn?.metaFloorIdx ?? null,
       lastStepIdx: options.lastStepIdx,
       checkStepsError: options.checkStepsError,
@@ -893,9 +1012,9 @@ export class AntigravityRuntime {
       advertisedToolDigests,
       knownTools,
       reportedToolCalls: new Map(),
-      model: modelOption?.currentValue,
-      effort: asEffort(levelOption?.currentValue),
-      metaFloorIdx: 0,
+      model: modelOption?.currentValue ?? resumable?.model,
+      effort: asEffort(levelOption?.currentValue) ?? resumable?.effort,
+      metaFloorIdx: resumable?.metaFloorIdx ?? 0,
     }
     conv.needsRebuild = false
     if (resumable !== undefined) {
@@ -903,6 +1022,7 @@ export class AntigravityRuntime {
       conv.knownIds = [...resumable.knownIds]
       conv.issuedIds = new Set(resumable.issuedIds)
     } else {
+      conv.knownIds = undefined
       conv.issuedIds.clear()
     }
   }
@@ -929,11 +1049,22 @@ export class AntigravityRuntime {
         reported.serverName !== reqMeta.serverName) ||
       (reported?.toolName !== undefined &&
         reqMeta.toolName !== undefined &&
-        reported.toolName !== reqMeta.toolName)
+        reported.toolName !== reqMeta.toolName) ||
+      (reported?.kind !== undefined &&
+        request.toolCall?.kind !== undefined &&
+        reported.kind !== request.toolCall.kind)
 
     if (conflict) return pickPermission(request.options, 'reject_once')
 
-    if (serverName === MCP_SERVER_NAME && toolName !== undefined) {
+    const effectiveKind = reported?.kind ?? request.toolCall?.kind
+    const isUnprefixedMcp =
+      serverName === undefined &&
+      tenant?.mcpSeen === true &&
+      (effectiveKind === undefined || effectiveKind === 'other')
+    if (
+      (serverName === MCP_SERVER_NAME || isUnprefixedMcp) &&
+      toolName !== undefined
+    ) {
       const allowed =
         toolName === CALL_TOOL_NAME ||
         session.advertisedToolDigests.has(toolName)
@@ -947,7 +1078,7 @@ export class AntigravityRuntime {
     if (
       serverName === undefined &&
       toolName === undefined &&
-      (reported?.kind ?? request.toolCall?.kind) === 'other' &&
+      effectiveKind === 'other' &&
       isEmptyInput(request.toolCall?.rawInput) &&
       tenant?.mcpSeen === true
     ) {
@@ -1037,7 +1168,10 @@ export class AntigravityRuntime {
         (msg) => this.host.log.warn(msg),
         {
           cleanArtifacts:
-            this.process === undefined && this.resumableSessions.size === 0,
+            this.process === undefined &&
+            this.resumableSessions.size === 0 &&
+            this.parkingCount === 0 &&
+            this.conversations.size === 0,
         },
       )
       const result: PreflightResult = {
@@ -1157,14 +1291,27 @@ export class AntigravityRuntime {
       const idle = live
         .filter((c) => !c.inUse && (!c.turn || !c.turn.isActive))
         .sort((a, b) => a.lastUsedMs - b.lastUsedMs)
-      const victim = idle[0]
-      if (!victim) {
-        throw new LlmError(
-          `Maximum concurrent ACP sessions (${this.host.config.maxLiveSessions}) reached.`,
-          'RATE_LIMIT',
-        )
+      for (const victim of idle) {
+        const victimRelease = this.mutex.tryAcquire(victim.key)
+        if (!victimRelease) continue
+        try {
+          if (
+            victim.inUse ||
+            victim.turn?.isActive ||
+            victim.session === undefined
+          ) {
+            continue
+          }
+          await this.parkOrCloseIdleSession(victim)
+          return
+        } finally {
+          victimRelease()
+        }
       }
-      await this.parkOrCloseIdleSession(victim)
+      throw new LlmError(
+        `Maximum concurrent ACP sessions (${this.host.config.maxLiveSessions}) reached.`,
+        'RATE_LIMIT',
+      )
     } finally {
       release()
     }
@@ -1231,6 +1378,7 @@ export class AntigravityRuntime {
   private clearSession(conv: Conversation): void {
     if (conv.session !== undefined) {
       this.tenants.delete(conv.session.tenantKey)
+      this.bridge.forgetTenant(conv.session.tenantKey)
       conv.session = undefined
     }
   }
@@ -1302,27 +1450,35 @@ export class AntigravityRuntime {
       advertisedTools: session.advertisedTools,
       advertisedToolDigests: new Map(session.advertisedToolDigests),
       knownTools: new Map(session.knownTools),
+      model: session.model,
+      effort: session.effort,
+      metaFloorIdx: session.metaFloorIdx,
     }
   }
 
   private async parkOrCloseIdleSession(conv: Conversation): Promise<void> {
-    const session = conv.session
-    const sid = session?.sessionId
-    const proc = session?.process
-    const resumable = this.snapshotResumable(conv)
-    this.clearSession(conv)
-    conv.knownIds = undefined
-    conv.issuedIds.clear()
-    conv.needsRebuild = false
-    if (sid && proc?.alive) await proc.closeSession(sid).catch(() => {})
-    if (
-      resumable !== undefined &&
-      this.lifecycle === 'active' &&
-      !this.shutdown.signal.aborted
-    ) {
-      this.parkResumableSession(conv.key, resumable)
-    } else if (sid) {
-      removeSessionArtifacts(this.home, sid)
+    this.parkingCount++
+    try {
+      const session = conv.session
+      const sid = session?.sessionId
+      const proc = session?.process
+      const resumable = this.snapshotResumable(conv)
+      this.clearSession(conv)
+      conv.knownIds = undefined
+      conv.issuedIds.clear()
+      conv.needsRebuild = false
+      if (sid && proc?.alive) await proc.closeSession(sid).catch(() => {})
+      if (
+        resumable !== undefined &&
+        this.lifecycle === 'active' &&
+        !this.shutdown.signal.aborted
+      ) {
+        this.parkResumableSession(conv.key, resumable)
+      } else if (sid) {
+        removeSessionArtifacts(this.home, sid)
+      }
+    } finally {
+      this.parkingCount--
     }
   }
 
@@ -1428,16 +1584,55 @@ function hasPrefix(ids: readonly string[], prefix: readonly string[]): boolean {
   return true
 }
 
-function collectTrailingToolResults(
+function collectParkedDelivery(
   messages: readonly RequestMessage[],
-): Extract<RequestMessage, { role: 'tool' }>[] {
-  const results: Extract<RequestMessage, { role: 'tool' }>[] = []
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i]!
-    if (m.role !== 'tool') break
-    results.unshift(m)
+  knownLength: number,
+): {
+  tools: Extract<RequestMessage, { role: 'tool' }>[]
+  trailing: RequestMessage[]
+} {
+  const start = Math.min(messages.length, Math.max(0, knownLength))
+  let i = start
+  while (i < messages.length && messages[i]!.role === 'assistant') i++
+  const tools: Extract<RequestMessage, { role: 'tool' }>[] = []
+  while (i < messages.length && messages[i]!.role === 'tool') {
+    tools.push(messages[i]! as Extract<RequestMessage, { role: 'tool' }>)
+    i++
   }
-  return results
+  const trailing: RequestMessage[] = []
+  while (
+    i < messages.length &&
+    (messages[i]!.role === 'user' || messages[i]!.role === 'system')
+  ) {
+    trailing.push(messages[i]!)
+    i++
+  }
+  if (i !== messages.length) return { tools: [], trailing: [] }
+  return { tools, trailing }
+}
+
+async function settleWithTimeout(
+  promise: Promise<void>,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await abortable(
+      Promise.race([
+        promise.then(() => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), timeoutMs)
+          timer.unref()
+        }),
+      ]),
+      signal,
+    )
+  } catch {
+    return false
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
 }
 
 function splitTrailingInput(messages: readonly RequestMessage[]): {

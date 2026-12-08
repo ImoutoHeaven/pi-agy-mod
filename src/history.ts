@@ -2,9 +2,9 @@
  * Projection of Pi request history into Antigravity ACP prompts.
  *
  * With `no-step-truncation.json` and `no-lazy-mcp.json` active natively in
- * `agy.exe`, opening prompts send `<system_instructions>`, `<pi_history>`, and
- * trailing live input in a single shot with no prelude round-trips or 160 KB
- * budget truncation.
+ * `agy.exe`, opening prompts send `<pi_history>` and trailing live input in a
+ * single shot with no prelude round-trips or 160 KB budget truncation, while
+ * system instructions travel natively via `session/new` `systemPrompt.append`.
  * @module pi-agy-acp/history
  */
 

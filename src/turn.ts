@@ -62,7 +62,7 @@ export class AcpTurn {
   /** Total Pi steps streamed in this turn. */
   steps = 0
   /** Resolves when the underlying `session/prompt` RPC settles. */
-  readonly promptSettled = deferred<void>()
+  promptSettled = deferred<void>()
 
   private terminal:
     | { kind: 'completed' }
@@ -158,16 +158,22 @@ export class AcpTurn {
     this.segmentCalls = 1
     this.contextTokens = undefined
     this.estimatedContextTokens = undefined
+    this.promptSettled = deferred<void>()
   }
 
-  /** Record the final `session/prompt` result and release waiters. */
-  complete(result: AcpPromptResult): void {
+  /** Record one `session/prompt` segment result without terminating the turn (may continue on `max_tokens`). */
+  segmentDone(result: AcpPromptResult): void {
     if (this.terminal !== undefined) return
-    this.lastSegmentUsage = result.usage
+    if (result.usage !== undefined) this.lastSegmentUsage = result.usage
     this.usage = accumulateRawUsage(this.usage, result.usage)
+    this.events.push({ type: 'done', result })
+  }
+
+  /** Mark the turn completed after the final segment and release any remaining parked waiters. */
+  finalizeCompleted(): void {
+    if (this.terminal !== undefined) return
     this.terminal = { kind: 'completed' }
     this.releaseParked('The turn completed before this tool call finished.')
-    this.events.push({ type: 'done', result })
   }
 
   /** Cancel the turn (user abort or disconnect). First terminal state wins. */
@@ -220,8 +226,8 @@ export interface PumpHost {
   parkSettleMs: number
   /** Allowed long-decode continuations. */
   maxContinuations: number
-  /** Send one continuation prompt in the same session; resolves with its result. */
-  continuePrompt(): Promise<AcpPromptResult>
+  /** Launch one continuation prompt asynchronously in the same session. */
+  continuePrompt(): void
   /** Request cancellation of the running turn. */
   cancel(): void
 }
@@ -327,18 +333,24 @@ export function toTokenUsage(
   const promptSource = segPromptSum > 0 ? seg : usage
   const rawPrompt = segPromptSum > 0 ? segBuckets : promptBuckets(usage)
 
-  const liveContext =
-    positiveInt(options?.contextTokens) ??
-    positiveInt(options?.estimatedContextTokens)
+  const liveUsed = positiveInt(options?.contextTokens)
+  const liveEstimated = positiveInt(options?.estimatedContextTokens)
+  const segOutput = nonNegativeInt(seg.outputTokens)
   let promptCap: number
   let totalTokens: number
-  if (liveContext !== undefined) {
-    promptCap = liveContext
-    totalTokens = liveContext
+  if (liveUsed !== undefined) {
+    // usage_update.used already includes output tokens for the latest step.
+    totalTokens = liveUsed
+    promptCap =
+      calls <= 1 && liveUsed > segOutput ? liveUsed - segOutput : liveUsed
+  } else if (liveEstimated !== undefined) {
+    // gen_metadata.estimated_tokens_used is a pre-request prompt estimate only.
+    promptCap = liveEstimated
+    totalTokens = liveEstimated + Math.round(segOutput / Math.max(1, calls))
   } else {
     const scale = Math.max(1, calls)
     promptCap = Math.max(0, Math.round(segPromptSum / scale))
-    totalTokens = promptCap + nonNegativeInt(seg.outputTokens)
+    totalTokens = promptCap + segOutput
   }
 
   const [input, cacheRead, cacheWrite] = capPromptBuckets(rawPrompt, promptCap)
@@ -500,6 +512,18 @@ async function* stepChunks(
         }
         yield { type: 'block-end', index: i, block }
       }
+      if (turn.contextTokens !== undefined && turn.contextTokens > 0) {
+        // Report live context occupancy on tool-call steps without double-counting
+        // cumulative input/output buckets in Pi's session stats.
+        yield {
+          type: 'usage',
+          usage: {
+            inputTokens: 0,
+            outputTokens: 0,
+            totalTokens: turn.contextTokens,
+          },
+        }
+      }
       yield { type: 'finish', reason: { kind: 'tool-calls' } }
       return
     }
@@ -511,12 +535,10 @@ async function* stepChunks(
         !signal?.aborted
       ) {
         turn.beginContinuation()
-        const cont = await host.continuePrompt()
-        turn.lastSegmentUsage = cont.usage
-        turn.usage = accumulateRawUsage(turn.usage, cont.usage)
-        turn.events.push({ type: 'done', result: cont })
+        host.continuePrompt()
         continue
       }
+      turn.finalizeCompleted()
       yield* close()
       const usage = toTokenUsage(turn.usage, turn.segmentCalls, {
         contextTokens: turn.contextTokens,

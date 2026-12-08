@@ -164,6 +164,13 @@ export default function (
   }
   let pendingSettle: PendingSettle | undefined
   const warned = new Set<string>()
+  const uiSessions = new Set<string>()
+  const trackUiSession = (ctx?: ExtensionContext) => {
+    if (ctx?.hasUI) {
+      const sid = ctx.sessionManager?.getSessionId?.()
+      if (sid) uiSessions.add(sid)
+    }
+  }
   const clearStatusDisplay = (ctx?: ExtensionContext) => {
     if (currentState().kind !== 'disposed' && ctx?.hasUI)
       ctx.ui.setStatus(config.provider, undefined)
@@ -220,11 +227,22 @@ export default function (
     }
     return done.promise
   }
-  pi.on('session_tree', () => activeRuntime()?.resetConversations())
-  pi.on('session_compact', () => activeRuntime()?.resetConversations())
+  pi.on('session_tree', (_event, ctx) =>
+    activeRuntime()?.resetConversation(
+      ctx?.sessionManager?.getSessionId() ?? '',
+    ),
+  )
+  pi.on('session_compact', (_event, ctx) =>
+    activeRuntime()?.resetConversation(
+      ctx?.sessionManager?.getSessionId() ?? '',
+    ),
+  )
   pi.on('session_start', async (event, ctx) => {
-    invalidatePendingUi()
-    clearStatusDisplay(ctx)
+    trackUiSession(ctx)
+    if (ctx?.hasUI) {
+      invalidatePendingUi()
+      clearStatusDisplay(ctx)
+    }
     const epoch = uiEpoch
     let current: AntigravityRuntime
     try {
@@ -233,11 +251,26 @@ export default function (
       return
     }
     if (['new', 'resume', 'fork'].includes(event.reason))
-      await current.resetConversations()
-    if (activeRuntime() === current && epoch === uiEpoch)
+      await current.resetConversation(
+        ctx?.sessionManager?.getSessionId() ?? '',
+      )
+    if (ctx?.hasUI && activeRuntime() === current && epoch === uiEpoch)
       updateStatus(ctx, current.quota.peek())
   })
   pi.on('session_shutdown', async (_event, ctx) => {
+    const sid = ctx?.sessionManager?.getSessionId?.()
+    if (ctx?.hasUI === false) {
+      const current = activeRuntime()
+      if (
+        uiSessions.size > 0 ||
+        (current && sid && current.hasOtherConversations(sid))
+      ) {
+        if (current && sid) await current.resetConversation(sid)
+        return
+      }
+    } else if (sid) {
+      uiSessions.delete(sid)
+    }
     invalidatePendingUi()
     clearStatusDisplay(ctx)
     const previous = currentState()
@@ -249,6 +282,8 @@ export default function (
     ctx.model?.provider === config.provider ? { action: 'stop' } : undefined,
   )
   pi.on('model_select', (event, ctx) => {
+    trackUiSession(ctx)
+    if (!ctx.hasUI) return
     clearStatusDisplay(ctx)
     const current = activeRuntime()
     if (
@@ -267,6 +302,7 @@ export default function (
     updateStatus(ctx, current?.quota.peek(), event.model)
   })
   pi.on('agent_settled', (_event, ctx) => {
+    trackUiSession(ctx)
     // Pi 1.5.2 AgentSession._emitAgentSettled runs after tools and the run finish.
     const current = activeRuntime()
     if (!current) return

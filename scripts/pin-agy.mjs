@@ -60,7 +60,7 @@ function readAgyVersion(binary) {
 function main() {
   const opts = parseArgs(process.argv.slice(2))
   const sourceAgy = findSourceAgy(opts.source)
-  const version = readAgyVersion(sourceAgy)
+  readAgyVersion(sourceAgy)
 
   const dllSrc = join(repoRoot, 'agy-doorstop', 'dist', 'dbghelp.dll')
   if (!existsSync(dllSrc)) {
@@ -85,13 +85,20 @@ function main() {
   copyFileSync(dllSrc, join(destDir, 'dbghelp.dll'))
 
   const enabledModNames = []
+  const sourceModFiles = new Set()
   for (const entry of readdirSync(modsSrcDir).sort()) {
     if (!entry.endsWith('.json')) continue
+    sourceModFiles.add(entry)
     const src = join(modsSrcDir, entry)
     copyFileSync(src, join(modsDestDir, entry))
     const parsed = JSON.parse(readFileSync(src, 'utf8'))
     if (parsed.enabled !== false && typeof parsed.name === 'string') {
       enabledModNames.push(parsed.name)
+    }
+  }
+  for (const entry of readdirSync(modsDestDir)) {
+    if (entry.endsWith('.json') && !sourceModFiles.has(entry)) {
+      rmSync(join(modsDestDir, entry), { force: true })
     }
   }
 

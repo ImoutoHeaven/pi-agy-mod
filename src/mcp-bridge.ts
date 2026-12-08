@@ -21,9 +21,9 @@ import type { ToolSchema } from './protocol.ts'
 import { digest, isRecord } from './util.ts'
 import { VERSION } from './version.ts'
 
-/** Server name under which Pi tools reach the agent; the agent prefixes tool names with `mcp_<server>_`. */
+/** Server name under which Pi tools reach the agent. */
 export const MCP_SERVER_NAME = 'pi'
-/** Agent-visible prefix of every Pi tool. */
+/** Legacy agent-side prefix (`mcp_pi_`) stripped defensively when present. */
 export const AGENT_TOOL_PREFIX = `mcp_${MCP_SERVER_NAME}_`
 /** Fallback MCP tool name for invoking any Pi tool omitted from direct declarations. */
 export const CALL_TOOL_NAME = 'pi_call_tool'
@@ -39,13 +39,13 @@ export interface BridgeTool {
 export const CALL_TOOL: BridgeTool = {
   name: CALL_TOOL_NAME,
   description:
-    'Invoke any harness tool by exact name when mcp_pi_<name> is absent from your direct tool declarations.',
+    'Invoke any harness tool by exact name when it is absent from your direct tool declarations.',
   inputSchema: {
     type: 'object',
     properties: {
       name: {
         type: 'string',
-        description: 'Exact Pi tool name without mcp_pi_ prefix.',
+        description: 'Exact Pi tool name.',
       },
       arguments: {
         type: 'object',

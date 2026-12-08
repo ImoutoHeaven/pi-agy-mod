@@ -91,18 +91,38 @@ static bool build_mods_dir(HMODULE hinst, WCHAR *out_dir, size_t out_cap) {
     return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0;
 }
 
+static int ascii_wcsicmp(const WCHAR *a, const WCHAR *b) {
+    while (*a && *b) {
+        WCHAR ca = (*a >= L'A' && *a <= L'Z') ? (WCHAR)(*a + (L'a' - L'A')) : *a;
+        WCHAR cb = (*b >= L'A' && *b <= L'Z') ? (WCHAR)(*b + (L'a' - L'A')) : *b;
+        if (ca != cb) return (int)ca - (int)cb;
+        a++;
+        b++;
+    }
+    return (int)*a - (int)*b;
+}
+
 static void sort_filenames(WCHAR names[][MAX_PATH], size_t count) {
     /* Insertion sort: small N, zero CRT qsort callback overhead. */
     for (size_t i = 1; i < count; ++i) {
         WCHAR key[MAX_PATH];
         memcpy(key, names[i], sizeof(key));
         size_t j = i;
-        while (j > 0 && lstrcmpiW(names[j - 1], key) > 0) {
+        while (j > 0 && ascii_wcsicmp(names[j - 1], key) > 0) {
             memcpy(names[j], names[j - 1], sizeof(key));
             j--;
         }
         memcpy(names[j], key, sizeof(key));
     }
+}
+
+static bool join_wide_path(WCHAR *out, size_t cap, const WCHAR *dir, const WCHAR *leaf) {
+    int n = _snwprintf(out, cap, L"%ls\\%ls", dir, leaf);
+    if (n < 0 || (size_t)n >= cap) {
+        if (cap > 0) out[0] = L'\0';
+        return false;
+    }
+    return true;
 }
 
 static void run_doorstop(HMODULE hinst) {
@@ -118,8 +138,7 @@ static void run_doorstop(HMODULE hinst) {
     LogCtx log_ctx;
     memset(&log_ctx, 0, sizeof(log_ctx));
     log_ctx.log_info = env_is_one(L"AGY_DOORSTOP_LOG");
-    _snwprintf(log_ctx.log_path, MAX_PATH, L"%ls\\doorstop.log", mods_dir);
-    log_ctx.log_path[MAX_PATH - 1] = L'\0';
+    join_wide_path(log_ctx.log_path, MAX_PATH, mods_dir, L"doorstop.log");
 
     const uint8_t *exe_base = (const uint8_t *)GetModuleHandleW(NULL);
     PclntabCtx pclntab;
@@ -129,8 +148,10 @@ static void run_doorstop(HMODULE hinst) {
     }
 
     WCHAR search_pat[MAX_PATH];
-    _snwprintf(search_pat, MAX_PATH, L"%ls\\*.json", mods_dir);
-    search_pat[MAX_PATH - 1] = L'\0';
+    if (!join_wide_path(search_pat, MAX_PATH, mods_dir, L"*.json")) {
+        doorstop_log(&log_ctx, true, "[ERROR] doorstop: mods directory path too long");
+        return;
+    }
 
     WIN32_FIND_DATAW fd;
     HANDLE hfind = FindFirstFileW(search_pat, &fd);
@@ -146,14 +167,22 @@ static void run_doorstop(HMODULE hinst) {
     }
 
     size_t file_count = 0;
+    bool overflowed = false;
     do {
-        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0 && file_count < MAX_MOD_FILES) {
-            wcsncpy(names[file_count], fd.cFileName, MAX_PATH - 1);
-            names[file_count][MAX_PATH - 1] = L'\0';
-            file_count++;
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+            if (file_count < MAX_MOD_FILES) {
+                wcsncpy(names[file_count], fd.cFileName, MAX_PATH - 1);
+                names[file_count][MAX_PATH - 1] = L'\0';
+                file_count++;
+            } else {
+                overflowed = true;
+            }
         }
     } while (FindNextFileW(hfind, &fd));
     FindClose(hfind);
+    if (overflowed) {
+        doorstop_log(&log_ctx, true, "[ERROR] doorstop: more than 128 mod files found; extra files skipped");
+    }
 
     sort_filenames(names, file_count);
 
@@ -162,8 +191,10 @@ static void run_doorstop(HMODULE hinst) {
     if (buf && spec) {
         for (size_t i = 0; i < file_count; ++i) {
             WCHAR full_path[MAX_PATH];
-            _snwprintf(full_path, MAX_PATH, L"%ls\\%ls", mods_dir, names[i]);
-            full_path[MAX_PATH - 1] = L'\0';
+            if (!join_wide_path(full_path, MAX_PATH, mods_dir, names[i])) {
+                doorstop_log(&log_ctx, true, "[ERROR] doorstop: mod file path too long");
+                continue;
+            }
 
             HANDLE hf = CreateFileW(
                 full_path,
@@ -175,6 +206,7 @@ static void run_doorstop(HMODULE hinst) {
                 NULL
             );
             if (hf == INVALID_HANDLE_VALUE) {
+                doorstop_log(&log_ctx, true, "[ERROR] doorstop: failed to open mod file");
                 continue;
             }
             LARGE_INTEGER fsize;

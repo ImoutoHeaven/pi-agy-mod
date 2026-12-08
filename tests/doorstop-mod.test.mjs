@@ -231,4 +231,10 @@ test('bridgeSystemPrompt and renderTranscript omit mcp_pi_ prefix and pass syste
     name: 'read_file',
   })
   assert.deepEqual(meta, { serverName: 'pi', toolName: 'read_file' })
+
+  const unprefixed = structuredToolMeta({ name: 'read_file' })
+  assert.deepEqual(unprefixed, { toolName: 'read_file' })
+
+  const foreign = structuredToolMeta({ name: 'mcp_other_tool' })
+  assert.deepEqual(foreign, { serverName: 'non-pi:mcp_other_tool', toolName: 'mcp_other_tool' })
 })

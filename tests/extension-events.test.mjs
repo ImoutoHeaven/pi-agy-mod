@@ -221,9 +221,14 @@ test('refresh does not re-register and abort itself, forwards force/signal, and 
   assert.equal(h.registrations.length, 2)
 })
 
-test('lifecycle uses light resets, cache warming stops only for this provider, and selecting models only reads fresh memory', async (t) => {
+test('lifecycle uses session-scoped light resets, cache warming stops only for this provider, and selecting models only reads fresh memory', async (t) => {
   let now = 1_000_000
-  const light = t.mock.method(
+  const scoped = t.mock.method(
+    AntigravityRuntime.prototype,
+    'resetConversation',
+    async () => {},
+  )
+  const resetAll = t.mock.method(
     AntigravityRuntime.prototype,
     'resetConversations',
     async () => {},
@@ -256,12 +261,32 @@ test('lifecycle uses light resets, cache warming stops only for this provider, a
   assert.equal(h.handlers.get('session_before_compact'), undefined)
 
   await h.handlers.get('session_start')({ reason: 'startup' }, h.ctx)
-  assert.equal(light.mock.callCount(), 0)
+  assert.equal(scoped.mock.callCount(), 0)
   await h.handlers.get('session_start')({ reason: 'resume' }, h.ctx)
   await h.handlers.get('session_tree')({}, h.ctx)
   await h.handlers.get('session_compact')({ willRetry: true }, h.ctx)
-  assert.equal(light.mock.callCount(), 3)
+  assert.equal(scoped.mock.callCount(), 3)
+  assert.deepEqual(
+    scoped.mock.calls.map((c) => c.arguments),
+    [['events-session'], ['events-session'], ['events-session']],
+  )
+  assert.equal(resetAll.mock.callCount(), 0)
   assert.equal(dispose.mock.callCount(), 0)
+
+  // Headless subagent session_start / model_select / session_shutdown does not clobber primary UI or dispose active runtime,
+  // even when the primary UI session has no antigravity-acp conversation yet.
+  const subCtx = {
+    ...h.ctx,
+    hasUI: false,
+    sessionManager: { getSessionId: () => 'subagent-session' },
+  }
+  await h.handlers.get('session_start')({ reason: 'new' }, subCtx)
+  h.handlers.get('model_select')({ model: { provider: 'other', id: 'other' } }, subCtx)
+  await h.handlers.get('session_shutdown')({}, subCtx)
+  assert.equal(dispose.mock.callCount(), 0)
+  assert.equal(scoped.mock.callCount(), 5)
+  assert.deepEqual(scoped.mock.calls[3].arguments, ['subagent-session'])
+  assert.deepEqual(scoped.mock.calls[4].arguments, ['subagent-session'])
 
   // Seed fresh in-memory cache via explicit /agy-acp quota command.
   await h.command.handler('quota', h.ctx)

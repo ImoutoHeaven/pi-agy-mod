@@ -14,7 +14,7 @@
       "match_mode": "pattern",
       "pattern": "48 89 d9 31 ff 31 f6 48 89 c3 b8 01 00 00 00 c9 c3",
       "patch_offset": 0,
-      "patch": "31 db 31 c9 31 ff 31 f6 90"
+      "patch": "31 db 31 c9 31 ff 31 f6 90 90"
     }
   ]
 }
