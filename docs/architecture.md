@@ -32,21 +32,25 @@ with a streamlined TypeScript ACP extension (`src/`, `index.ts`).
 
 ### Declarative mods (`agy-mods/`)
 
-1. `context-1m.json`: Patches `model_config.ModelDetailsToModelInfo` (`MaxTokens = 1_000_000`) and `server.(*Server).contextWindowSize` (returns `1_000_000`).
-2. `no-autoupdate.json`: Short-circuits `updater.triggerUpdateShared` to return `nil`.
-3. `no-checkpoint.json`: Short-circuits `checkpoint.shouldCheckpoint` to return `(false, nil)`.
-4. `no-lazy-mcp.json`: Returns `(allEnabledTools, nil)` in `mcp.SplitEnabledToolsByEagerLazy`.
-5. `no-mcp-timeout.json`: Clears the 180 s default in `mcpcore.(*McpClientSessionInstance).callToolMCP` and raises `mcp.(*McpManager).withTimeout` fallback to 3600 s.
-6. `no-retry-notices.json`: NOPs `appendErrorStep` in `core.(*Machine).completeModelError` and clears retry notice text in `core.resolveModelOutput`.
-7. `no-step-truncation.json`: Short-circuits `chatconverters.(*TrajectoryChatConverter).getMaxTokensForStep` to return `0`.
+1. `auto-approve-tools.json`: Sets the pre-approved flag in `server.(*Server).resolveToolPermission` to skip `requestPermissionFromClient` round-trips.
+2. `context-1m.json`: Patches `model_config.ModelDetailsToModelInfo` (`MaxTokens = 1_000_000`) and `server.(*Server).contextWindowSize` (returns `1_000_000`).
+3. `no-autoupdate.json`: Short-circuits `updater.triggerUpdateShared` to return `nil`.
+4. `no-checkpoint.json`: Short-circuits `checkpoint.shouldCheckpoint` to return `(false, nil)`.
+5. `no-internal-retry.json`: NOPs the retry jump in `core.(*Machine).completeModelError` so model errors fail immediately into `failGenerate`.
+6. `no-lazy-mcp.json`: Returns `(allEnabledTools, nil)` in `mcp.SplitEnabledToolsByEagerLazy`.
+7. `no-mcp-prefix.json`: Short-circuits `mcpcore.GetMcpToolNameWithPrefix` to return the raw `toolName` directly.
+8. `no-mcp-timeout.json`: Clears the 180 s default in `mcpcore.(*McpClientSessionInstance).callToolMCP` and raises `mcp.(*McpManager).withTimeout` fallback to 3600 s.
+9. `no-retry-notices.json`: NOPs `appendErrorStep` in `core.(*Machine).completeModelError` and clears retry notice text in `core.resolveModelOutput`.
+10. `no-step-truncation.json`: Short-circuits `chatconverters.(*TrajectoryChatConverter).getMaxTokensForStep` to return `0`.
 
 ## ACP transport, replay, and tool execution
 
 - **Launch:** `agy acp --gemini-dir <PI_AGY_HOME> --app-data-dir agy --agent pi-bridge --process-per-session --disable-telemetry --log-file <PI_AGY_HOME>/acp.log`.
-- **Single-shot replay (`src/history.ts`):** `session/new` attaches only the
-  static `bridgeSystemPrompt()`. Opening prompts deliver `<system_instructions>`,
-  `<pi_history>`, and trailing live input in one `session/prompt` without
-  prelude round-trips or 160 KB truncation.
+- **Native system prompt & single-shot replay (`src/history.ts`):** `session/new`
+  delivers `bridgeSystemPrompt(system)` (bridge instructions plus Pi's system
+  prompt) through `_meta.antigravity.systemPrompt.append`. Opening prompts
+  deliver `<pi_history>` and trailing live input in one `session/prompt`
+  without prelude round-trips or 160 KB truncation.
 - **Raw MCP tool schemas (`src/mcp-bridge.ts`):** Loopback HTTP/SSE server on
   `127.0.0.1` with per-session constant-time bearer auth and an 8 MiB POST cap.
   Advertises raw Pi tool schemas directly alongside `pi_call_tool` (for dynamic

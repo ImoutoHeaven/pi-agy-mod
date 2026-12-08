@@ -89,14 +89,19 @@ export function structuredToolMeta(
   const prefix = `mcp_${candidateServer}_`
   const hasPrefixedTool =
     flat.startsWith(prefix) && flat.length > prefix.length
-  const flatServer = hasPrefixedTool ? candidateServer : `non-pi:${flat}`
+  const unprefixedExplicitPi =
+    explicitServer === MCP_SERVER_NAME && !flat.startsWith('mcp_')
+  const flatServer =
+    hasPrefixedTool || unprefixedExplicitPi
+      ? candidateServer
+      : `non-pi:${flat}`
   const flatTool = hasPrefixedTool ? flat.slice(prefix.length) : flat
   const hasExplicit = explicitServer !== undefined || explicitTool !== undefined
   const conflict =
     server.conflict ||
     tool.conflict ||
     (hasExplicit &&
-      (!hasPrefixedTool ||
+      ((!hasPrefixedTool && !unprefixedExplicitPi) ||
         (explicitTool !== undefined && explicitTool !== flatTool)))
   return {
     serverName: explicitServer ?? flatServer,

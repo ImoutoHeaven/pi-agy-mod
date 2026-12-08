@@ -12,8 +12,13 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { CONTEXT_WINDOW_1M, DEFAULT_CONFIG } from '../src/config.ts'
-import { replayPrompt } from '../src/history.ts'
+import {
+  bridgeSystemPrompt,
+  renderTranscript,
+  replayPrompt,
+} from '../src/history.ts'
 import { CALL_TOOL_NAME } from '../src/mcp-bridge.ts'
+import { structuredToolMeta } from '../src/permissions.ts'
 import {
   assertDoorstopAligned,
   detectDoorstopMod,
@@ -65,7 +70,7 @@ function fakeHost(home, overrides = {}) {
   }
 }
 
-test('assertDoorstopAligned enforces dbghelp.dll and all 7 required native mods', () => {
+test('assertDoorstopAligned enforces dbghelp.dll and all 10 required native mods', () => {
   const dir = makeTempDir('pi-agy-align-')
   try {
     const bin = join(dir, 'agy.exe')
@@ -203,4 +208,27 @@ test('OOBE vendor/agy is resolved by default on Windows and passes doorstop alig
   const resolved = resolveAgyBinary('')
   assert.equal(resolved, vendoredAgyBinary())
   assert.doesNotThrow(() => assertDoorstopAligned(resolved))
+})
+
+test('bridgeSystemPrompt and renderTranscript omit mcp_pi_ prefix and pass system prompt natively', () => {
+  const prompt = bridgeSystemPrompt('Custom Pi instructions.')
+  assert.ok(prompt.includes('Custom Pi instructions.'))
+  assert.ok(!prompt.includes('mcp_pi_'))
+  assert.ok(!prompt.includes('<system_instructions>'))
+
+  const transcript = renderTranscript([
+    {
+      role: 'assistant',
+      content: [{ type: 'tool-call', id: 'c1', name: 'read_file', arguments: '{}' }],
+    },
+  ])
+  assert.ok(transcript.includes('name="read_file"'))
+  assert.ok(!transcript.includes('mcp_pi_'))
+
+  const meta = structuredToolMeta({
+    mcpServerName: 'pi',
+    mcpToolName: 'read_file',
+    name: 'read_file',
+  })
+  assert.deepEqual(meta, { serverName: 'pi', toolName: 'read_file' })
 })

@@ -556,7 +556,7 @@ export function consumeToolDelta(
     conv.knownTools.set(tool.name, hash)
     const advertisedHash = conv.advertisedToolDigests.get(tool.name)
     if (advertisedHash === hash) {
-      lines.push(`[tool restored: ${AGENT_TOOL_PREFIX}${tool.name}]`)
+      lines.push(`[tool restored: ${tool.name}]`)
     } else {
       const spec = JSON.stringify({
         name: tool.name,
@@ -565,8 +565,8 @@ export function consumeToolDelta(
       })
       lines.push(
         advertisedHash !== undefined
-          ? `[tool updated — direct ${AGENT_TOOL_PREFIX}${tool.name} is stale; invoke via ${AGENT_TOOL_PREFIX}${CALL_TOOL_NAME} with {"name":"${tool.name}","arguments":{...}}]: ${spec}`
-          : `[tool available via ${AGENT_TOOL_PREFIX}${CALL_TOOL_NAME} with {"name":"${tool.name}","arguments":{...}}]: ${spec}`,
+          ? `[tool updated — direct ${tool.name} is stale; invoke via ${CALL_TOOL_NAME} with {"name":"${tool.name}","arguments":{...}}]: ${spec}`
+          : `[tool available via ${CALL_TOOL_NAME} with {"name":"${tool.name}","arguments":{...}}]: ${spec}`,
       )
     }
   }

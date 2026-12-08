@@ -28,11 +28,12 @@ In TUI mode, `/agy-acp quota` and `/agy-acp refresh` show cancellable loaders
 
 ## Doorstop alignment
 
-Preflight enforces that `dbghelp.dll` and all 7 required `agy-mods/*.json` files
+Preflight enforces that `dbghelp.dll` and all 10 required `agy-mods/*.json` files
 exist and are enabled alongside the resolved `agy` binary:
 
-`context-1m.json`, `no-autoupdate.json`, `no-checkpoint.json`,
-`no-lazy-mcp.json`, `no-mcp-timeout.json`, `no-retry-notices.json`,
+`auto-approve-tools.json`, `context-1m.json`, `no-autoupdate.json`,
+`no-checkpoint.json`, `no-internal-retry.json`, `no-lazy-mcp.json`,
+`no-mcp-prefix.json`, `no-mcp-timeout.json`, `no-retry-notices.json`,
 `no-step-truncation.json`.
 
 If any file is missing or disabled, startup fails with instructions to run

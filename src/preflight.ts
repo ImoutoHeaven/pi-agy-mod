@@ -529,10 +529,13 @@ export async function readVersion(
 
 /** Declarative mods required alongside the pinned `agy` binary. */
 export const REQUIRED_DOORSTOP_MODS = [
+  'auto-approve-tools.json',
   'context-1m.json',
   'no-autoupdate.json',
   'no-checkpoint.json',
+  'no-internal-retry.json',
   'no-lazy-mcp.json',
+  'no-mcp-prefix.json',
   'no-mcp-timeout.json',
   'no-retry-notices.json',
   'no-step-truncation.json',

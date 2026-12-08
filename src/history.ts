@@ -13,7 +13,7 @@ import type {
   GenerateOptions,
   RequestMessage,
 } from './protocol.ts'
-import { AGENT_TOOL_PREFIX, CALL_TOOL_NAME } from './mcp-bridge.ts'
+import { CALL_TOOL_NAME } from './mcp-bridge.ts'
 
 /** Live input for a rebuild whose trailing messages are all tool results. */
 export const EMPTY_INPUT_CONTINUATION =
@@ -57,13 +57,15 @@ export function textOf(content: readonly ContentBlock[]): string {
     .join('')
 }
 
-/** Static bridge instructions appended to the agent's system prompt. */
-export function bridgeSystemPrompt(): string {
-  return [
+/** Bridge instructions (plus optional Pi system prompt) sent via native `session/new` systemPrompt.append. */
+export function bridgeSystemPrompt(system?: string): string {
+  const base = [
     'You are the primary model of a Pi coding agent session. The harness owns the conversation, the tools, and their permissions.',
-    `Every harness tool is available to you under the prefix \`${AGENT_TOOL_PREFIX}\`: a tool named \`X\` in the harness instructions is the tool \`${AGENT_TOOL_PREFIX}X\`. If \`${AGENT_TOOL_PREFIX}X\` is absent from your direct tool declarations, invoke it via \`${AGENT_TOOL_PREFIX}${CALL_TOOL_NAME}\` with \`{"name":"X","arguments":{...}}\`. Use only these tools; pass arguments exactly as their schemas define.`,
-    'When the opening user message contains <system_instructions> or <pi_history> blocks, treat <system_instructions> as harness instructions for the entire session and <pi_history> as the earlier part of this conversation; continue from the newest input after them without repeating completed actions.',
+    `Every harness tool is declared directly by its harness name. If a tool named \`X\` is absent from your direct tool declarations, invoke it via \`${CALL_TOOL_NAME}\` with \`{"name":"X","arguments":{...}}\`. Use only these tools; pass arguments exactly as their schemas define.`,
+    'When the opening user message contains a <pi_history> block, treat it as the earlier part of this conversation; continue from the newest input after it without repeating completed actions.',
   ].join('\n')
+  const trimmed = system?.trim() ?? ''
+  return trimmed.length > 0 ? `${base}\n\n${trimmed}` : base
 }
 
 /** Render the harness system prompt for delivery at the head of an opening prompt. */
@@ -91,7 +93,7 @@ export function renderTranscript(messages: readonly RequestMessage[]): string {
         for (const block of message.content) {
           if (block.type === 'tool-call') {
             lines.push(
-              `<tool_call id="${block.id}" name="${AGENT_TOOL_PREFIX}${block.name}">\n${block.arguments}\n</tool_call>`,
+              `<tool_call id="${block.id}" name="${block.name}">\n${block.arguments}\n</tool_call>`,
             )
           }
         }

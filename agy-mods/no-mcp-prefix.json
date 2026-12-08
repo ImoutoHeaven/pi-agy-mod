@@ -1,0 +1,9 @@
+{
+  "name": "no-mcp-prefix",
+  "enabled": true,
+  "symbol": "google3/third_party/jetski/cortex/utils/mcp/mcpcore/mcpcore.GetMcpToolNameWithPrefix",
+  "match_mode": "offset",
+  "offset": 0,
+  "expected": "49 3b 66 10 0f 86 ?? ?? ?? ?? 55 48 89 e5",
+  "patch": "48 89 c8 48 89 fb c3"
+}

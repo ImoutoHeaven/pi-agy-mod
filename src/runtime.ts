@@ -484,11 +484,11 @@ export class AntigravityRuntime {
           let blocks: AcpPromptBlock[]
           if (!canContinue) {
             await this.ensureCapacity(key)
-            await this.establishSession(conv, tools, proc)
+            await this.establishSession(conv, tools, proc, split.system)
             conv.systemHash = systemHash
             conv.needsRebuild = false
             const { history, input } = splitTrailingInput(split.messages)
-            blocks = replayPrompt(history, input, { system: split.system })
+            blocks = replayPrompt(history, input)
           } else {
             const delta = split.messages.slice(conv.knownIds!.length)
             blocks = inputPrompt(delta)
@@ -713,6 +713,7 @@ export class AntigravityRuntime {
     conv: Conversation,
     tools: readonly BridgeTool[],
     proc: AcpProcess,
+    system?: string,
   ): Promise<void> {
     try {
       syncOAuthToken(this.home)
@@ -743,7 +744,7 @@ export class AntigravityRuntime {
           },
         ],
         _meta: {
-          antigravity: { systemPrompt: { append: bridgeSystemPrompt() } },
+          antigravity: { systemPrompt: { append: bridgeSystemPrompt(system) } },
         },
       },
       {

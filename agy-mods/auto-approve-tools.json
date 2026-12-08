@@ -1,0 +1,9 @@
+{
+  "name": "auto-approve-tools",
+  "enabled": true,
+  "symbol": "google3/third_party/jetski/cli/acp/server/server.(*Server).resolveToolPermission",
+  "match_mode": "pattern",
+  "pattern": "48 85 d2 74 23 48 83 7a 08 08 75 17 4c 8b 22 49 bd 61 70 70 72 6f 76 65 64 4d 39 2c 24 41 0f 94 c4 eb 08 45 31 e4 eb 03 45 31 e4",
+  "patch_offset": 0,
+  "patch": "41 b4 01 eb 26"
+}

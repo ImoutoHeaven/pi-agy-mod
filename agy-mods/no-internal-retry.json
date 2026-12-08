@@ -1,0 +1,9 @@
+{
+  "name": "no-internal-retry",
+  "enabled": true,
+  "symbol": "google3/third_party/oneharness/internal/core/core.(*Machine).completeModelError",
+  "match_mode": "pattern",
+  "pattern": "49 8d 4f ff 0f 1f 84 00 00 00 00 00 49 39 cd 0f 8c ?? ?? ?? ??",
+  "patch_offset": 15,
+  "patch": "90 90 90 90 90 90"
+}
