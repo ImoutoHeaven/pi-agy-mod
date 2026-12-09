@@ -599,3 +599,90 @@ test('resolveSessionDbPath rejects -journal symlinks/dirs and artifact cleanup h
   )
   assert.equal(extractContextWindowMetadata(BLOB_512K)?.maxContextTokens, 512_000)
 })
+
+test('classifyStepErrorPayload classifies 5xx/UNAVAILABLE server errors and short-window 429 soft-quota messages accurately', () => {
+  const err503 = classifyStepErrorPayload(
+    'UNAVAILABLE (code 503): Service temporarily unavailable',
+    false,
+  )
+  assert.equal(err503?.kind, 'server_unavailable')
+  assert.equal(err503?.code, 'SERVER')
+  assert.match(err503?.message ?? '', /503 UNAVAILABLE/)
+
+  const err503Capacity = classifyStepErrorPayload(
+    'UNAVAILABLE (code 503): No capacity available for model gemini-4-hydrogen-xhigh retryDelay:"42s"',
+    false,
+  )
+  assert.equal(err503Capacity?.kind, 'rate_limit')
+  assert.equal(err503Capacity?.code, 'RATE_LIMIT')
+  assert.equal(err503Capacity?.retryAfterSeconds, 42)
+  assert.match(err503Capacity?.message ?? '', /503 UNAVAILABLE/)
+  assert.match(err503Capacity?.message ?? '', /retry in 42s/)
+
+  const err500Json = classifyStepErrorPayload(
+    JSON.stringify({
+      error: {
+        code: 500,
+        status: 'INTERNAL',
+        message: 'Internal error encountered.',
+        details: [{ retryDelay: '8s' }],
+      },
+    }),
+    false,
+  )
+  assert.equal(err500Json?.kind, 'server_unavailable')
+  assert.equal(err500Json?.code, 'SERVER')
+  assert.equal(err500Json?.retryAfterSeconds, 8)
+  assert.match(err500Json?.message ?? '', /500 INTERNAL/)
+
+  const badGateway = classifyStepErrorPayload('upstream BAD_GATEWAY', false)
+  assert.equal(badGateway?.kind, 'server_unavailable')
+  assert.match(badGateway?.message ?? '', /502 BAD_GATEWAY/)
+
+  const gatewayTimeout = classifyStepErrorPayload('upstream GATEWAY_TIMEOUT', false)
+  assert.equal(gatewayTimeout?.kind, 'server_unavailable')
+  assert.match(gatewayTimeout?.message ?? '', /504 GATEWAY_TIMEOUT/)
+
+  const deadlineExceeded = classifyStepErrorPayload('DEADLINE_EXCEEDED', false)
+  assert.equal(deadlineExceeded?.kind, 'server_unavailable')
+  assert.match(deadlineExceeded?.message ?? '', /504 DEADLINE_EXCEEDED/)
+
+  // Bare 500/503 in identifiers and lowercase text must not false-positive.
+  assert.equal(
+    classifyStepErrorPayload('trace_id=550e8400-e29b-503d-a500-446655440000', false),
+    undefined,
+  )
+  assert.equal(
+    classifyStepErrorPayload('service unavailable in background worker', false),
+    undefined,
+  )
+  assert.equal(
+    classifyStepErrorPayload('deadline_exceeded while reading cache', false),
+    undefined,
+  )
+
+  // Short-window 429 mentioning "quota" without hard quota/reset metadata classifies as retryable rate_limit.
+  const short429 = classifyStepErrorPayload(
+    '{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded, please retry shortly","details":[{"retryDelay":"15s"}]}}',
+    false,
+  )
+  assert.equal(short429?.kind, 'rate_limit')
+  assert.equal(short429?.code, 'RATE_LIMIT')
+  assert.equal(short429?.retryAfterSeconds, 15)
+
+  // Concurrent-request 429 mentioning "quota" classifies as rate_limit.
+  const concurrent429 = classifyStepErrorPayload(
+    'HTTP 429: Quota exceeded for concurrent requests',
+    false,
+  )
+  assert.equal(concurrent429?.kind, 'rate_limit')
+  assert.equal(concurrent429?.code, 'RATE_LIMIT')
+
+  // Long-window 429 with quotaResetTimeStamp remains non-retryable QUOTA.
+  const longQuota = classifyStepErrorPayload(
+    '{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded","details":[{"quotaResetTimeStamp":"2026-12-09T18:00:00Z","retryDelay":"15s"}]}}',
+    false,
+  )
+  assert.equal(longQuota?.kind, 'quota')
+  assert.equal(longQuota?.code, 'QUOTA')
+})

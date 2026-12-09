@@ -2,8 +2,9 @@
  * Process, session, and conversation orchestration for the Antigravity ACP
  * provider, aligned with `agy-doorstop` native patches (`auto-approve-tools`,
  * `context-1m`, `no-autoupdate`, `no-builtin-tools`, `no-checkpoint`,
- * `no-dynamic-reminders`, `no-internal-retry`, `no-lazy-mcp`, `no-mcp-prefix`,
- * `no-mcp-timeout`, `no-retry-notices`, `no-step-truncation`).
+ * `no-dynamic-reminders`, `no-error-chunks`, `no-internal-retry`,
+ * `no-lazy-mcp`, `no-mcp-prefix`, `no-mcp-timeout`, `no-retry-notices`,
+ * `no-step-truncation`).
  * @module pi-agy-acp/runtime
  */
 
@@ -86,6 +87,7 @@ import {
   CONTEXT_WINDOW_RE,
   INVALID_ARGUMENT_RE,
   isExplicitQuotaError,
+  isTransientServerError,
   PERMISSION_DENIED_RE,
   RATE_LIMIT_RE,
   readSessionCursors,
@@ -105,10 +107,15 @@ import { VERSION } from './version.ts'
 
 const CONTINUE_PROMPT =
   'Continue exactly where your previous output stopped. Do not repeat any earlier text.'
+const RETRY_TOOL_CONTINUATION_PROMPT =
+  'Continue from the latest tool results.'
 const SWEEP_INTERVAL_MS = 60_000
 const EMAIL_CACHE_TTL_MS = 10_000
 const STARTUP_TIMEOUT_MS = 120_000
 const SESSION_TIMEOUT_MS = 120_000
+const MAX_RETRY_COOLDOWN_MS = 90_000
+const HARNESS_BANNER_SAMPLE_LIMIT = 1_024
+const HARNESS_ERROR_BANNER_RE = /^\s*⚠\s+\S[\s\S]*$/
 
 /** Host services the runtime uses. */
 export interface RuntimeHost {
@@ -177,6 +184,15 @@ interface TenantBinding {
   mcpSeen: boolean
 }
 
+interface FailedTurnState {
+  readonly committedIds: readonly string[]
+  readonly mode: 'prompt' | 'parked-delivery'
+}
+
+type DeltaResolution =
+  | { readonly kind: 'messages'; readonly messages: readonly RequestMessage[] }
+  | { readonly kind: 'continuation' }
+
 interface Conversation {
   readonly key: string
   session: LiveSession | undefined
@@ -184,6 +200,7 @@ interface Conversation {
   toolNames: Set<string>
   inUse: boolean
   knownIds: string[] | undefined
+  failedTurn: FailedTurnState | undefined
   issuedIds: Set<string>
   turn: AcpTurn | undefined
   needsRebuild: boolean
@@ -195,6 +212,7 @@ interface ResumableSession {
   readonly sessionId: string
   readonly systemHash: string
   readonly knownIds: readonly string[]
+  readonly failedTurn?: FailedTurnState
   readonly issuedIds: ReadonlySet<string>
   readonly advertisedTools: readonly BridgeTool[]
   readonly advertisedToolDigests: ReadonlyMap<string, string>
@@ -223,6 +241,7 @@ export class AntigravityRuntime {
   private readonly conversations = new Map<string, Conversation>()
   private readonly resumableSessions = new Map<string, ResumableSession>()
   private readonly tenants = new Map<string, TenantBinding>()
+  private readonly modelCooldownUntilMs = new Map<string, number>()
   private readonly mutex = new KeyedMutex()
   private readonly capacityMutex = new KeyedMutex()
   private readonly pendingSessionSlots = new Set<string>()
@@ -423,10 +442,7 @@ export class AntigravityRuntime {
       conv.turn?.abandon('Session reset.')
       conv.turn = undefined
       this.clearSession(conv)
-      conv.knownIds = undefined
-      conv.issuedIds.clear()
-      conv.systemHash = undefined
-      conv.needsRebuild = false
+      this.resetConversationTracking(conv, { clearSystemHash: true })
       this.conversations.delete(sessionId)
       if (sid && proc?.alive) await proc.closeSession(sid).catch(() => {})
       if (sid) removeSessionArtifacts(this.home, sid)
@@ -436,6 +452,7 @@ export class AntigravityRuntime {
   }
 
   async resetConversations(): Promise<void> {
+    this.modelCooldownUntilMs.clear()
     this.clearResumableSessions()
     const keys = [...this.conversations.keys()]
     await Promise.all(keys.map((key) => this.resetConversation(key)))
@@ -446,6 +463,7 @@ export class AntigravityRuntime {
     this.lifecycle = 'disposing'
     this.shutdown.abort()
     this.stopSweeper()
+    this.modelCooldownUntilMs.clear()
     const work = (async () => {
       const sidsToClean: string[] = []
       for (const conv of this.conversations.values()) {
@@ -487,15 +505,39 @@ export class AntigravityRuntime {
     let outcome: 'completed' | 'aborted' | 'error' = 'error'
     let turnRef: AcpTurn | undefined
     let chosenEffort: Effort = this.host.config.defaultEffort
-    let priorKnownIds: string[] | undefined
-    let priorKnownTools: Map<string, string> | undefined
-    let updatedKnownIds = false
-    let emittedAnyOutput = false
-    let emittedReasoning = false
-    let resumedParkedTurn = false
-    let usedDeltaSession = false
+    let currentHistoryIds: string[] | undefined
+    const attempt = {
+      priorKnownIds: undefined as string[] | undefined,
+      priorKnownTools: undefined as Map<string, string> | undefined,
+      updatedKnownIds: false,
+      segmentLaunched: false,
+      emittedToolCall: false,
+      emittedTextSample: '',
+      emittedReasoning: false,
+      resumedParkedTurn: false,
+      deliveredParkedTools: false,
+      retryingParkedDelivery: false,
+      usedDeltaSession: false,
+    }
+    const emittedAnyOutput = () =>
+      attempt.emittedToolCall || attempt.emittedTextSample.length > 0
 
     try {
+      const cooldownOk = await this.waitForModelCooldown(
+        options.model,
+        options.signal,
+      )
+      if (!cooldownOk) {
+        outcome = 'aborted'
+        yield {
+          type: 'finish',
+          reason: {
+            kind: 'aborted',
+            failure: { code: 'ABORTED', message: 'Request aborted' },
+          },
+        }
+        return
+      }
       const release = await this.mutex.acquire(key)
       try {
         const conv = this.getOrCreateConversation(key)
@@ -510,6 +552,7 @@ export class AntigravityRuntime {
         const historyIds = split.messages.map((m, i) =>
           this.messagePrefixKey(m, i),
         )
+        currentHistoryIds = historyIds
 
         // Resume a parked turn if Pi is delivering results for all active parked calls.
         const delivery =
@@ -534,11 +577,12 @@ export class AntigravityRuntime {
           distinctDeliveryIds.size === conv.turn.parked.size &&
           delivery.tools.every((m) => conv.turn!.parked.has(m.toolCallId))
         ) {
-          resumedParkedTurn = true
+          attempt.resumedParkedTurn = true
           turnRef = conv.turn
           chosenEffort = conv.session.effort ?? this.host.config.defaultEffort
+          attempt.priorKnownTools = new Map(conv.session.knownTools)
           conv.knownIds = historyIds
-          updatedKnownIds = true
+          attempt.updatedKnownIds = true
           const toolDelta = consumeToolDelta(conv.session, tools)
           const steerBlocks: AcpPromptBlock[] =
             delivery.trailing.length > 0 ? inputPrompt(delivery.trailing) : []
@@ -576,6 +620,7 @@ export class AntigravityRuntime {
                 toBridgeToolResult(msg),
               )
             }
+            attempt.deliveredParkedTools = true
           }
         } else {
           // Abandon any stale turn before starting a fresh prompt.
@@ -607,7 +652,7 @@ export class AntigravityRuntime {
           const proc = await this.ensureProcess()
           await this.bridge.start()
 
-          let delta: readonly RequestMessage[] | undefined
+          let delta: DeltaResolution | undefined
           if (
             !conv.needsRebuild &&
             conv.session !== undefined &&
@@ -661,9 +706,13 @@ export class AntigravityRuntime {
               systemHash,
             )
           } else {
-            usedDeltaSession = true
-            blocks = inputPrompt(delta)
-            priorKnownTools = new Map(conv.session!.knownTools)
+            attempt.usedDeltaSession = true
+            attempt.retryingParkedDelivery = delta.kind === 'continuation'
+            blocks =
+              delta.kind === 'continuation'
+                ? [{ type: 'text', text: RETRY_TOOL_CONTINUATION_PROMPT }]
+                : inputPrompt(delta.messages)
+            attempt.priorKnownTools = new Map(conv.session!.knownTools)
             const toolDelta = consumeToolDelta(conv.session!, tools)
             if (toolDelta.length > 0) {
               blocks.unshift({ type: 'text', text: `${toolDelta}\n\n` })
@@ -697,9 +746,10 @@ export class AntigravityRuntime {
           const turn = new AcpTurn()
           conv.turn = turn
           turnRef = turn
-          priorKnownIds = conv.knownIds
+          attempt.priorKnownIds = conv.knownIds
           conv.knownIds = historyIds
-          updatedKnownIds = true
+          attempt.updatedKnownIds = true
+          attempt.segmentLaunched = true
           this.launchPromptSegment(
             conv,
             turn,
@@ -714,7 +764,10 @@ export class AntigravityRuntime {
           self: AntigravityRuntime,
           session: LiveSession,
           turn: AcpTurn,
-        ): AsyncGenerator<StreamChunk, boolean> {
+        ): AsyncGenerator<
+          StreamChunk,
+          { handedOff: boolean; outcome: 'completed' | 'aborted' | 'error' }
+        > {
           const p = session.process
           const pump = pumpStep(
             turn,
@@ -734,25 +787,30 @@ export class AntigravityRuntime {
             options.signal,
           )
           let handedOff = false
+          let stepOutcome: 'completed' | 'aborted' | 'error' = 'error'
           for await (const chunk of pump) {
-            if (
-              chunk.type === 'text-delta' ||
-              chunk.type === 'tool-call-delta'
-            ) {
-              emittedAnyOutput = true
+            if (chunk.type === 'text-delta') {
+              if (
+                attempt.emittedTextSample.length <= HARNESS_BANNER_SAMPLE_LIMIT
+              ) {
+                attempt.emittedTextSample += chunk.text
+              }
+            } else if (chunk.type === 'tool-call-delta') {
+              attempt.emittedToolCall = true
             } else if (chunk.type === 'reasoning-delta') {
-              emittedReasoning = true
+              attempt.emittedReasoning = true
             }
             if (chunk.type === 'block-end' && chunk.block.type === 'tool-call') {
               conv.issuedIds.add(chunk.block.id)
             }
             if (chunk.type === 'finish') {
-              outcome = chunk.reason.kind === 'aborted' ? 'aborted' : 'completed'
+              stepOutcome =
+                chunk.reason.kind === 'aborted' ? 'aborted' : 'completed'
               handedOff = chunk.reason.kind === 'tool-calls'
             }
             yield chunk
           }
-          return handedOff
+          return { handedOff, outcome: stepOutcome }
         }
 
         let handedOffToolCalls = false
@@ -763,37 +821,44 @@ export class AntigravityRuntime {
               pendingSegment.session,
               pendingSegment.blocks,
             )
-            handedOffToolCalls = yield* pumpAndYield(
+            const result = yield* pumpAndYield(
               this,
               pendingSegment.session,
               turn,
             )
+            handedOffToolCalls = result.handedOff
+            outcome = result.outcome
           } else {
-            handedOffToolCalls = yield* pumpAndYield(
+            const result = yield* pumpAndYield(
               this,
               conv.session!,
               turnRef!,
             )
+            handedOffToolCalls = result.handedOff
+            outcome = result.outcome
           }
         } catch (err) {
           // Transparent 1-shot rebuild when a reused/resumed session requires rebuild
           // (e.g., -32002 stale session, process exit, or invalid thinking signature)
           // before any output, reasoning, or tool call has been emitted.
           const canRetryRebuild =
-            usedDeltaSession &&
-            !resumedParkedTurn &&
+            attempt.usedDeltaSession &&
+            !attempt.resumedParkedTurn &&
             conv.needsRebuild &&
-            !emittedAnyOutput &&
-            !emittedReasoning &&
+            !emittedAnyOutput() &&
+            !attempt.emittedReasoning &&
             !options.signal?.aborted &&
             (conv.turn === undefined || conv.turn.parked.size === 0)
           if (!canRetryRebuild) throw err
           conv.turn = undefined
           turnRef = undefined
           conv.knownIds = undefined
-          priorKnownIds = undefined
-          priorKnownTools = undefined
-          updatedKnownIds = false
+          conv.failedTurn = undefined
+          attempt.priorKnownIds = undefined
+          attempt.priorKnownTools = undefined
+          attempt.updatedKnownIds = false
+          attempt.segmentLaunched = false
+          attempt.retryingParkedDelivery = false
           const rebuildProc = await this.ensureProcess()
           await this.bridge.start()
           const rebuildBlocks = await this.openFreshSessionBlocks(
@@ -810,11 +875,9 @@ export class AntigravityRuntime {
             rebuiltSession,
             rebuildBlocks,
           )
-          handedOffToolCalls = yield* pumpAndYield(
-            this,
-            rebuiltSession,
-            retryTurn,
-          )
+          const result = yield* pumpAndYield(this, rebuiltSession, retryTurn)
+          handedOffToolCalls = result.handedOff
+          outcome = result.outcome
         }
         if (!handedOffToolCalls && turnRef?.isActive) {
           turnRef.abandon('Stream closed before completion.')
@@ -830,32 +893,64 @@ export class AntigravityRuntime {
             }
             conv.turn.abandon('Stream terminated with error.')
           }
-          let abortSettled = false
-          if (outcome === 'aborted' && turnRef !== undefined) {
-            abortSettled = await settleWithTimeout(
+          let promptSettled = turnRef === undefined
+          if (
+            (outcome === 'aborted' || outcome === 'error') &&
+            turnRef !== undefined
+          ) {
+            promptSettled = await settleWithTimeout(
               turnRef.promptSettled.promise,
               2_000,
             )
           }
-          const shouldRollback =
-            !resumedParkedTurn &&
-            !emittedAnyOutput &&
-            !conv.needsRebuild &&
-            ((outcome === 'error' &&
-              (conv.turn === undefined ||
-                (conv.turn.failure !== undefined &&
-                  conv.turn.promptSettled.settled))) ||
-              (outcome === 'aborted' && !emittedReasoning && abortSettled))
-          if (shouldRollback) {
-            if (updatedKnownIds) conv.knownIds = priorKnownIds
-            if (priorKnownTools !== undefined && conv.session !== undefined) {
-              conv.session.knownTools.clear()
-              for (const [k, v] of priorKnownTools) {
-                conv.session.knownTools.set(k, v)
+          const hasSubstantiveOutput =
+            attempt.emittedToolCall ||
+            (attempt.emittedTextSample.length > 0 &&
+              (attempt.emittedTextSample.length > HARNESS_BANNER_SAMPLE_LIMIT ||
+                !HARNESS_ERROR_BANNER_RE.test(attempt.emittedTextSample)))
+          if (outcome === 'completed') {
+            conv.failedTurn = undefined
+          } else {
+            const canPreserveSession =
+              (!attempt.resumedParkedTurn || attempt.deliveredParkedTools) &&
+              !hasSubstantiveOutput &&
+              !conv.needsRebuild &&
+              ((outcome === 'error' &&
+                (conv.turn === undefined ||
+                  (conv.turn.failure !== undefined && promptSettled))) ||
+                (outcome === 'aborted' &&
+                  !attempt.emittedReasoning &&
+                  promptSettled))
+            if (canPreserveSession) {
+              if (attempt.resumedParkedTurn || attempt.retryingParkedDelivery) {
+                if (currentHistoryIds !== undefined) {
+                  conv.failedTurn = {
+                    committedIds: currentHistoryIds,
+                    mode: 'parked-delivery',
+                  }
+                }
+              } else {
+                if (attempt.updatedKnownIds) conv.knownIds = attempt.priorKnownIds
+                if (attempt.segmentLaunched && currentHistoryIds !== undefined) {
+                  conv.failedTurn = {
+                    committedIds: currentHistoryIds,
+                    mode: 'prompt',
+                  }
+                }
               }
+              if (
+                attempt.priorKnownTools !== undefined &&
+                conv.session !== undefined
+              ) {
+                conv.session.knownTools.clear()
+                for (const [k, v] of attempt.priorKnownTools) {
+                  conv.session.knownTools.set(k, v)
+                }
+              }
+            } else {
+              conv.needsRebuild = true
+              conv.failedTurn = undefined
             }
-          } else if (outcome === 'aborted' || outcome === 'error') {
-            conv.needsRebuild = true
           }
           if (conv.turn && !conv.turn.isActive) conv.turn = undefined
           if (ephemeral && conv.turn === undefined) {
@@ -951,6 +1046,7 @@ export class AntigravityRuntime {
     })
     if (hidden !== undefined) {
       if (hidden.needsRebuild) conv.needsRebuild = true
+      this.recordRetryCooldown(session.model, hidden)
       throw toHiddenLlmError(hidden)
     }
     return result
@@ -1193,14 +1289,14 @@ export class AntigravityRuntime {
       metaFloorIdx: resumable?.metaFloorIdx ?? 0,
       hasHistory,
     }
-    conv.needsRebuild = false
     if (resumable !== undefined) {
       conv.systemHash = resumable.systemHash
       conv.knownIds = [...resumable.knownIds]
+      conv.failedTurn = resumable.failedTurn
       conv.issuedIds = new Set(resumable.issuedIds)
+      conv.needsRebuild = false
     } else {
-      conv.knownIds = undefined
-      conv.issuedIds.clear()
+      this.resetConversationTracking(conv)
     }
   }
 
@@ -1423,12 +1519,11 @@ export class AntigravityRuntime {
               this.lifecycle === 'active' &&
               !this.shutdown.signal.aborted
             ) {
-              conv.knownIds = undefined
-              conv.issuedIds.clear()
-              conv.needsRebuild = false
+              this.resetConversationTracking(conv)
               this.parkResumableSession(conv.key, resumable)
             } else {
               conv.needsRebuild = true
+              conv.failedTurn = undefined
             }
           }
         }
@@ -1588,34 +1683,58 @@ export class AntigravityRuntime {
     state: {
       readonly systemHash: string | undefined
       readonly knownIds: readonly string[] | undefined
+      readonly failedTurn?: FailedTurnState
       readonly issuedIds: ReadonlySet<string>
     },
     systemHash: string,
     messages: readonly RequestMessage[],
     historyIds: readonly string[],
-  ): readonly RequestMessage[] | undefined {
-    if (
-      state.knownIds === undefined ||
-      state.systemHash !== systemHash ||
-      !hasPrefix(historyIds, state.knownIds)
-    ) {
+  ): DeltaResolution | undefined {
+    if (state.systemHash !== systemHash) return undefined
+    const extractTrailingUserInput = (
+      baseIds: readonly string[],
+    ): readonly RequestMessage[] | undefined => {
+      if (!hasPrefix(historyIds, baseIds)) return undefined
+      let rest = messages.slice(baseIds.length)
+      let skip = 0
+      while (
+        skip < rest.length &&
+        this.isOwn(state.issuedIds, rest[skip] as RequestMessage)
+      ) {
+        skip++
+      }
+      rest = rest.slice(skip)
+      if (
+        rest.length > 0 &&
+        rest.every((m) => m.role === 'user' || m.role === 'system')
+      ) {
+        return rest
+      }
       return undefined
     }
-    let rest = messages.slice(state.knownIds.length)
-    let skip = 0
-    while (
-      skip < rest.length &&
-      this.isOwn(state.issuedIds, rest[skip] as RequestMessage)
-    ) {
-      skip++
+
+    if (state.knownIds !== undefined) {
+      const trailing = extractTrailingUserInput(state.knownIds)
+      if (trailing !== undefined) {
+        return { kind: 'messages', messages: trailing }
+      }
     }
-    rest = rest.slice(skip)
-    if (
-      rest.length > 0 &&
-      rest.every((m) => m.role === 'user' || m.role === 'system')
-    ) {
-      return rest
+
+    const failed = state.failedTurn
+    if (failed !== undefined) {
+      if (
+        failed.mode === 'parked-delivery' &&
+        historyIds.length === failed.committedIds.length &&
+        hasPrefix(historyIds, failed.committedIds)
+      ) {
+        return { kind: 'continuation' }
+      }
+      const trailing = extractTrailingUserInput(failed.committedIds)
+      if (trailing !== undefined) {
+        return { kind: 'messages', messages: trailing }
+      }
     }
+
     return undefined
   }
 
@@ -1668,6 +1787,14 @@ export class AntigravityRuntime {
       sessionId: session.sessionId,
       systemHash: conv.systemHash,
       knownIds: [...conv.knownIds],
+      ...(conv.failedTurn !== undefined
+        ? {
+            failedTurn: {
+              committedIds: [...conv.failedTurn.committedIds],
+              mode: conv.failedTurn.mode,
+            },
+          }
+        : {}),
       issuedIds: new Set(conv.issuedIds),
       advertisedTools: session.advertisedTools,
       advertisedToolDigests: new Map(session.advertisedToolDigests),
@@ -1687,9 +1814,7 @@ export class AntigravityRuntime {
       const proc = session?.process
       const resumable = this.snapshotResumable(conv)
       this.clearSession(conv)
-      conv.knownIds = undefined
-      conv.issuedIds.clear()
-      conv.needsRebuild = false
+      this.resetConversationTracking(conv)
       if (sid && proc?.alive) await proc.closeSession(sid).catch(() => {})
       if (
         resumable !== undefined &&
@@ -1730,6 +1855,17 @@ export class AntigravityRuntime {
     this.resumableSessions.clear()
   }
 
+  private resetConversationTracking(
+    conv: Conversation,
+    options?: { clearSystemHash?: boolean },
+  ): void {
+    conv.knownIds = undefined
+    conv.failedTurn = undefined
+    conv.issuedIds.clear()
+    conv.needsRebuild = false
+    if (options?.clearSystemHash) conv.systemHash = undefined
+  }
+
   private getOrCreateConversation(key: string): Conversation {
     let conv = this.conversations.get(key)
     if (!conv) {
@@ -1740,6 +1876,7 @@ export class AntigravityRuntime {
         toolNames: new Set(),
         inUse: false,
         knownIds: undefined,
+        failedTurn: undefined,
         issuedIds: new Set(),
         turn: undefined,
         needsRebuild: false,
@@ -1749,6 +1886,51 @@ export class AntigravityRuntime {
       this.conversations.set(key, conv)
     }
     return conv
+  }
+
+  private recordRetryCooldown(
+    model: string | undefined,
+    hidden: HiddenTurnError,
+  ): void {
+    if (
+      model === undefined ||
+      (hidden.kind !== 'rate_limit' && hidden.kind !== 'server_unavailable') ||
+      hidden.retryAfterSeconds === undefined ||
+      hidden.retryAfterSeconds <= 0
+    ) {
+      return
+    }
+    const delayMs = Math.min(
+      Math.ceil(hidden.retryAfterSeconds * 1000),
+      MAX_RETRY_COOLDOWN_MS,
+    )
+    const deadline = this.monotonicNow() + delayMs
+    const existing = this.modelCooldownUntilMs.get(model)
+    if (existing === undefined || deadline > existing) {
+      this.modelCooldownUntilMs.set(model, deadline)
+    }
+  }
+
+  private async waitForModelCooldown(
+    model: string,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    const deadline = this.modelCooldownUntilMs.get(model)
+    if (deadline === undefined) return true
+    const remainingMs = deadline - this.monotonicNow()
+    if (remainingMs <= 0) {
+      this.modelCooldownUntilMs.delete(model)
+      return true
+    }
+    const combinedSignal =
+      signal !== undefined
+        ? AbortSignal.any([signal, this.shutdown.signal])
+        : this.shutdown.signal
+    const completed = await sleepAbortable(remainingMs, combinedSignal)
+    if (completed && this.modelCooldownUntilMs.get(model) === deadline) {
+      this.modelCooldownUntilMs.delete(model)
+    }
+    return completed
   }
 
   private currentBinaryFingerprint(): string | undefined {
@@ -1834,6 +2016,25 @@ function collectParkedDelivery(
   return { tools, trailing }
 }
 
+async function sleepAbortable(
+  ms: number,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (signal?.aborted) return false
+  return new Promise<boolean>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve(false)
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve(true)
+    }, ms)
+    timer.unref()
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 async function settleWithTimeout(
   promise: Promise<void>,
   timeoutMs: number,
@@ -1894,6 +2095,7 @@ const HIDDEN_ERROR_CODES: Record<HiddenTurnError['kind'], LlmErrorCode> = {
   context_window: 'CONTEXT_WINDOW_EXCEEDED',
   invalid_thinking_signature: 'PROVIDER_ERROR',
   rate_limit: 'RATE_LIMIT',
+  server_unavailable: 'SERVER',
   transient_not_found: 'SERVER',
   model_not_found: 'UNKNOWN_MODEL',
   invalid_request: 'INVALID_REQUEST',
@@ -1923,6 +2125,7 @@ export function mapError(err: unknown): LlmError {
   }
   if (isExplicitQuotaError(msg)) return new LlmError(msg, 'QUOTA')
   if (RATE_LIMIT_RE.test(msg)) return new LlmError(msg, 'RATE_LIMIT')
+  if (isTransientServerError(msg)) return new LlmError(msg, 'SERVER')
   if (AUTH_RE.test(msg)) {
     const hint = msg.includes('agy acp --login')
       ? msg

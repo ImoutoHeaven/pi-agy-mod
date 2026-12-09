@@ -979,3 +979,386 @@ test('reformatting persisted own assistant text/reasoning keeps live session pre
   )
   assert.notEqual(runtime.conversations.get('S-OWN-PREFIX')?.session?.sessionId, sid1)
 })
+
+test('user follow-up after a 503 hidden error (even with harness warning banner) reuses live session without rebuild', async (t) => {
+  const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-503-followup-')), 'prompts.jsonl')
+  t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
+  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-503-FOLLOWUP',
+      system: 'Sys.',
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
+      ],
+    }),
+  )
+  const sid1 = runtime.conversations.get('S-503-FOLLOWUP')?.session?.sessionId
+  assert.ok(sid1)
+
+  // Turn 2 hits hidden SQLite 503 and emits a harness warning banner.
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-503-FOLLOWUP',
+          system: 'Sys.',
+          messages: [
+            { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
+            {
+              id: 'a1',
+              role: 'assistant',
+              source: { kind: 'model', provider: 'antigravity-acp' },
+              content: [{ type: 'text', text: 'reply 1' }],
+            },
+            {
+              id: 'u2',
+              role: 'user',
+              content: [
+                {
+                  type: 'text',
+                  text: [
+                    'SAY \u26a0 Our servers are experiencing high traffic right now',
+                    'SAY \nPlease try again in a minute. (UNAVAILABLE (code 503))',
+                    'STEP 17 UNAVAILABLE (code 503): Service temporarily unavailable',
+                    'STOP end_turn',
+                  ].join('\n'),
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+    /503 UNAVAILABLE/,
+  )
+
+  // User sends follow-up u3 while Pi keeps the failed own assistant message a2-err in history.
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-503-FOLLOWUP',
+      system: 'Sys.',
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
+        {
+          id: 'a1',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'antigravity-acp' },
+          content: [{ type: 'text', text: 'reply 1' }],
+        },
+        { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2 failed' }] },
+        {
+          id: 'a2-err',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'antigravity-acp' },
+          content: [],
+        },
+        { id: 'u3', role: 'user', content: [{ type: 'text', text: 'turn 3 follow-up' }] },
+      ],
+    }),
+  )
+
+  assert.equal(runtime.conversations.get('S-503-FOLLOWUP')?.session?.sessionId, sid1)
+  const entries = readFileSync(logFile, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+  assert.equal(entries.length, 3)
+  assert.equal(entries[2].session, sid1)
+  assert.equal(entries[2].text, 'turn 3 follow-up')
+  assert.ok(!entries[2].text.includes('<conversation_history>'))
+})
+
+test('parked tool delivery hitting 503 preserves live session for both Pi retry continuation and user follow-up', async (t) => {
+  const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-parked-503-')), 'prompts.jsonl')
+  t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
+  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+  const tool = { name: 'bash', description: 'Run shell.', parameters: { type: 'object' } }
+
+  const step1 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-PARKED-503',
+      system: 'Sys.',
+      tools: [tool],
+      messages: [
+        {
+          id: 'u1',
+          role: 'user',
+          content: [
+            {
+              type: 'text',
+              text: [
+                'CALL bash {"cmd":"ls"}',
+                'STEP 17 UNAVAILABLE (code 503): Service temporarily unavailable',
+                'STOP end_turn',
+              ].join('\n'),
+            },
+          ],
+        },
+      ],
+    }),
+  )
+  const sid1 = runtime.conversations.get('S-PARKED-503')?.session?.sessionId
+  const callId = step1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call').block.id
+  assert.ok(sid1)
+  assert.ok(callId)
+
+  const deliveredMessages = [
+    { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
+    {
+      id: 'a1',
+      role: 'assistant',
+      source: { kind: 'model', provider: 'antigravity-acp' },
+      content: [{ type: 'tool-call', id: callId, name: 'bash', arguments: '{"cmd":"ls"}' }],
+    },
+    {
+      id: 't1',
+      role: 'tool',
+      toolCallId: callId,
+      content: [{ type: 'text', text: 'FILE_LIST' }],
+    },
+  ]
+
+  // Delivering tool result triggers post-tool-delivery 503.
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-PARKED-503',
+          system: 'Sys.',
+          tools: [tool],
+          messages: deliveredMessages,
+        }),
+      ),
+    /503 UNAVAILABLE/,
+  )
+
+  // Path 3a: Pi auto-retry with identical historyIds sends continuation on the same live session.
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-PARKED-503',
+      system: 'Sys.',
+      tools: [tool],
+      messages: deliveredMessages,
+    }),
+  )
+
+  assert.equal(runtime.conversations.get('S-PARKED-503')?.session?.sessionId, sid1)
+  const entries = readFileSync(logFile, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+  assert.equal(entries.length, 2)
+  assert.equal(entries[1].session, sid1)
+  assert.match(entries[1].text, /Continue from the latest tool results/)
+  assert.ok(!entries[1].text.includes('<conversation_history>'))
+
+  // Path 3b: Post-tool-delivery 503 followed by a user follow-up (with persisted A_err) reuses live session.
+  const step2 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-PARKED-503-FOLLOWUP',
+      system: 'Sys.',
+      tools: [tool],
+      messages: [
+        {
+          id: 'u1',
+          role: 'user',
+          content: [
+            {
+              type: 'text',
+              text: [
+                'CALL bash {"cmd":"pwd"}',
+                'STEP 17 UNAVAILABLE (code 503): Service temporarily unavailable',
+                'STOP end_turn',
+              ].join('\n'),
+            },
+          ],
+        },
+      ],
+    }),
+  )
+  const sid2 = runtime.conversations.get('S-PARKED-503-FOLLOWUP')?.session?.sessionId
+  const callId2 = step2.find((c) => c.type === 'block-end' && c.block.type === 'tool-call').block.id
+  const delivered2 = [
+    { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
+    {
+      id: 'a1',
+      role: 'assistant',
+      source: { kind: 'model', provider: 'antigravity-acp' },
+      content: [{ type: 'tool-call', id: callId2, name: 'bash', arguments: '{"cmd":"pwd"}' }],
+    },
+    {
+      id: 't1',
+      role: 'tool',
+      toolCallId: callId2,
+      content: [{ type: 'text', text: '/work' }],
+    },
+  ]
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-PARKED-503-FOLLOWUP',
+          system: 'Sys.',
+          tools: [tool],
+          messages: delivered2,
+        }),
+      ),
+    /503 UNAVAILABLE/,
+  )
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-PARKED-503-FOLLOWUP',
+      system: 'Sys.',
+      tools: [tool],
+      messages: [
+        ...delivered2,
+        {
+          id: 'a2-err',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'antigravity-acp' },
+          content: [],
+        },
+        { id: 'u2', role: 'user', content: [{ type: 'text', text: 'follow-up after tool 503' }] },
+      ],
+    }),
+  )
+  assert.equal(runtime.conversations.get('S-PARKED-503-FOLLOWUP')?.session?.sessionId, sid2)
+  const entries2 = readFileSync(logFile, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+    .filter((entry) => entry.session === sid2)
+  assert.equal(entries2.length, 2)
+  assert.equal(entries2[1].text, 'follow-up after tool 503')
+  assert.ok(!entries2[1].text.includes('<conversation_history>'))
+})
+
+test('hidden 429 and 503 retryDelay enforce per-model abortable cooldown without blocking other models', async (t) => {
+  const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-cooldown-')), 'prompts.jsonl')
+  t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
+  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-COOL',
+          system: 'Sys.',
+          messages: [
+            {
+              id: 'u1',
+              role: 'user',
+              content: [
+                {
+                  type: 'text',
+                  text: [
+                    'STEP 17 {"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"retryDelay":"250ms"}]}}',
+                    'STOP end_turn',
+                  ].join('\n'),
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+    /429 RESOURCE_EXHAUSTED/,
+  )
+
+  // A different model is not blocked by gemini-4-argon's cooldown.
+  const otherStart = performance.now()
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-neon',
+      sessionId: 'S-COOL-OTHER',
+      system: 'Sys.',
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'other model ok' }] },
+      ],
+    }),
+  )
+  assert.ok(
+    performance.now() - otherStart < 200,
+    'other model should not wait for gemini-4-argon cooldown',
+  )
+
+  // Abort during cooldown returns aborted immediately.
+  const ac = new AbortController()
+  setTimeout(() => ac.abort(), 15)
+  const abortedChunks = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-COOL',
+      system: 'Sys.',
+      signal: ac.signal,
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'retry aborted' }] },
+      ],
+    }),
+  )
+  assert.equal(abortedChunks.at(-1)?.reason.kind, 'aborted')
+
+  // Next retry on the same model waits out the remaining cooldown then succeeds.
+  const t0 = performance.now()
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-COOL',
+      system: 'Sys.',
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'retry ok' }] },
+      ],
+    }),
+  )
+  assert.ok(performance.now() - t0 >= 50, 'expected cooldown wait before retry')
+
+  // 503 server_unavailable with retryDelay also sets per-model cooldown.
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-COOL-503',
+          system: 'Sys.',
+          messages: [
+            {
+              id: 'u1',
+              role: 'user',
+              content: [
+                {
+                  type: 'text',
+                  text: [
+                    'STEP 17 UNAVAILABLE (code 503): Service temporarily unavailable retryDelay:"100ms"',
+                    'STOP end_turn',
+                  ].join('\n'),
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+    /503 UNAVAILABLE/,
+  )
+  const t503 = performance.now()
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-COOL-503',
+      system: 'Sys.',
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'retry 503 ok' }] },
+      ],
+    }),
+  )
+  assert.ok(performance.now() - t503 >= 50, 'expected 503 cooldown wait before retry')
+})

@@ -44,6 +44,7 @@ export type HiddenTurnErrorKind =
   | 'context_window'
   | 'invalid_thinking_signature'
   | 'rate_limit'
+  | 'server_unavailable'
   | 'transient_not_found'
   | 'model_not_found'
   | 'invalid_request'
@@ -373,12 +374,28 @@ export const PERMISSION_DENIED_RE =
 /** Context-window overflow phrases shared with runtime error classification. */
 export const CONTEXT_WINDOW_RE =
   /context.*(length|window|limit|overflow|exceeded)|too long|token limit|maximum.*tokens/i
+const SHORT_RETRY_QUOTA_CEILING_SECONDS = 60
 const TIMEOUT_GUARD_RE = /\b(?:timeout|timed out|deadline)\b/i
 const HARD_QUOTA_RE =
   /\bquota_exhausted\b|prepaid\s+balance|spend\s+cap|insufficient\s+(?:funds|credits?|balance)|billing\s+(?:limit|exhausted|disabled|required)/i
 const SOFT_QUOTA_RE = /quota|\bexceeded your\b|\blimit reached\b/i
+const QUOTA_WINDOW_RE = /\b(?:hour|day|week|month|daily|weekly|monthly)\b/i
 const RATE_LIMIT_PHRASE_RE =
-  /\brate[\s_-]+limit\b|\btoo many requests\b|\b(?:requests?|tokens?)\s+per\s+(?:minute|second)\b|\b(?:rpm|tpm|qpm|qps)\b/i
+  /\brate[\s_-]+limit(?:_exceeded)?\b|\btoo many requests\b|\bconcurrent\s+requests?\b|\bthrottl(?:ed|ing)\b|\b(?:requests?|tokens?)\s+per\s+(?:minute|second)\b|\b(?:rpm|tpm|qpm|qps)\b/i
+
+function extractRetryDelay(
+  payload: string,
+  includeQuotaReset = false,
+): { rawDelay: string; retryAfterSeconds: number } | undefined {
+  const rawDelay = includeQuotaReset
+    ? (extractPayloadField(payload, 'quotaResetDelay') ??
+      extractPayloadField(payload, 'retryDelay'))
+    : extractPayloadField(payload, 'retryDelay')
+  if (rawDelay === undefined) return undefined
+  const parsed = parseDurationSeconds(rawDelay)
+  if (parsed === undefined || parsed <= 0) return undefined
+  return { rawDelay, retryAfterSeconds: parsed }
+}
 
 /**
  * Whether an error payload or message explicitly indicates quota/billing
@@ -387,17 +404,74 @@ const RATE_LIMIT_PHRASE_RE =
 export function isExplicitQuotaError(text: string): boolean {
   if (HARD_QUOTA_RE.test(text)) return true
   if (!SOFT_QUOTA_RE.test(text)) return false
-  return !RATE_LIMIT_PHRASE_RE.test(text) && !CONTEXT_WINDOW_RE.test(text)
+  if (RATE_LIMIT_PHRASE_RE.test(text) || CONTEXT_WINDOW_RE.test(text)) {
+    return false
+  }
+  if (
+    RATE_LIMIT_429_RE.test(text) &&
+    !QUOTA_WINDOW_RE.test(text) &&
+    extractPayloadField(text, 'quotaResetTimeStamp') === undefined &&
+    extractPayloadField(text, 'quotaResetDelay') === undefined
+  ) {
+    const retry = extractRetryDelay(text)
+    if (
+      retry !== undefined &&
+      retry.retryAfterSeconds <= SHORT_RETRY_QUOTA_CEILING_SECONDS
+    ) {
+      return false
+    }
+  }
+  return true
 }
 
 const INVALID_THINKING_SIG_RE =
   /\bmessages\.\d+\.content\.\d+(?:\.thinking\.signature: Field required|: Invalid `signature` in `thinking` block)/
 /** Rate-limit and overload phrases shared with runtime error classification. */
 export const RATE_LIMIT_RE =
-  /(?:\b(?:http|status|code)\s*[:=]?\s*429\b|\(code\s+429\)|"code"\s*:\s*429|\bresource[\s_-]?exhausted\b|\brate[\s_-]+limit\b|\btoo many requests\b|\boverloaded\b|\bcapacity\b)/i
+  /(?:\b(?:http|status|code)\s*[:=]?\s*429\b|\(code\s+429\)|"code"\s*:\s*429|\bresource[\s_-]?exhausted\b|\brate[\s_-]+limit(?:_exceeded)?\b|\btoo many requests\b|\boverloaded\b|\bcapacity\b)/i
 const RATE_LIMIT_429_RE =
   /(?:\b(?:http|status|code)\s*[:=]?\s*429\b|\(code\s+429\)|"code"\s*:\s*429|\bresource[\s_-]?exhausted\b)/i
 const OVERLOAD_RE = /\b(?:overloaded|capacity)\b/i
+const HTTP_5XX_RE =
+  /(?:\b(?:http|status|code)\s*[:=]?\s*(50[0234])\b|\(code\s+(50[0234])\)|"code"\s*:\s*(50[0234]))/i
+const SERVER_STATUS_LABELS: Record<string, string> = {
+  '500': '500 INTERNAL',
+  '502': '502 BAD_GATEWAY',
+  '503': '503 UNAVAILABLE',
+  '504': '504 GATEWAY_TIMEOUT',
+}
+const SERVER_STATUS_PATTERNS: readonly (readonly [RegExp, string])[] = [
+  [/\bBAD_GATEWAY\b/, '502 BAD_GATEWAY'],
+  [/\bGATEWAY_TIMEOUT\b/, '504 GATEWAY_TIMEOUT'],
+  [/\bDEADLINE_EXCEEDED\b|"status"\s*:\s*"DEADLINE_EXCEEDED"/, '504 DEADLINE_EXCEEDED'],
+  [/"status"\s*:\s*"INTERNAL"|\bINTERNAL\s*\(code\s+500\)/, '500 INTERNAL'],
+  [
+    /\bSERVICE_UNAVAILABLE\b|\bUNAVAILABLE\b(?=\s*(?:\(code\s+50[0234]\)|:|,|"|$))|"status"\s*:\s*"UNAVAILABLE"/,
+    '503 UNAVAILABLE',
+  ],
+]
+
+function extractHttp5xxCode(text: string): string | undefined {
+  const match = HTTP_5XX_RE.exec(text)
+  return match?.[1] ?? match?.[2] ?? match?.[3]
+}
+
+function classifyTransientServerStatus(text: string): string | undefined {
+  const http5xx = extractHttp5xxCode(text)
+  if (http5xx !== undefined) {
+    return SERVER_STATUS_LABELS[http5xx] ?? `HTTP ${http5xx}`
+  }
+  for (const [pattern, label] of SERVER_STATUS_PATTERNS) {
+    if (pattern.test(text)) return label
+  }
+  return undefined
+}
+
+/** Whether an error payload or message indicates a transient upstream 5xx / unavailable failure. */
+export function isTransientServerError(text: string): boolean {
+  return classifyTransientServerStatus(text) !== undefined
+}
+
 const NOT_FOUND_RE =
   /(?:HTTP\s+404|\(code\s+404\)|"code"\s*:\s*404|\bNOT_FOUND\b)/
 /** Invalid-argument phrases shared with runtime error classification. */
@@ -423,25 +497,20 @@ export function classifyStepErrorPayload(
 
   if (isExplicitQuotaError(payload)) {
     const resetTimestamp = extractPayloadField(payload, 'quotaResetTimeStamp')
-    const rawDelay =
-      extractPayloadField(payload, 'quotaResetDelay') ??
-      extractPayloadField(payload, 'retryDelay')
-    const parsedDelay =
-      rawDelay !== undefined ? parseDurationSeconds(rawDelay) : undefined
-    const retryAfterSeconds =
-      parsedDelay !== undefined && parsedDelay > 0 ? parsedDelay : undefined
+    const retry = extractRetryDelay(payload, true)
     const details: string[] = []
     if (resetTimestamp !== undefined)
       details.push(`resets at ${resetTimestamp}`)
-    if (rawDelay !== undefined && retryAfterSeconds !== undefined)
-      details.push(`retry in ${rawDelay}`)
+    if (retry !== undefined) details.push(`retry in ${retry.rawDelay}`)
     const suffix = details.length > 0 ? ` (${details.join(', ')})` : ''
     return {
       kind: 'quota',
       code: 'QUOTA',
       message: `Antigravity quota exceeded${suffix}`,
       ...(resetTimestamp !== undefined ? { resetTimestamp } : {}),
-      ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+      ...(retry !== undefined
+        ? { retryAfterSeconds: retry.retryAfterSeconds }
+        : {}),
     }
   }
 
@@ -477,15 +546,14 @@ export function classifyStepErrorPayload(
   }
 
   if (RATE_LIMIT_RE.test(payload)) {
-    const rawDelay = extractPayloadField(payload, 'retryDelay')
-    const parsedDelay =
-      rawDelay !== undefined ? parseDurationSeconds(rawDelay) : undefined
-    const retryAfterSeconds =
-      parsedDelay !== undefined && parsedDelay > 0 ? parsedDelay : undefined
-    const suffix =
-      rawDelay !== undefined && retryAfterSeconds !== undefined
-        ? ` (retry in ${rawDelay})`
-        : ''
+    const retry = extractRetryDelay(payload)
+    const serverStatus = !RATE_LIMIT_429_RE.test(payload)
+      ? classifyTransientServerStatus(payload)
+      : undefined
+    const details: string[] = []
+    if (serverStatus !== undefined) details.push(serverStatus)
+    if (retry !== undefined) details.push(`retry in ${retry.rawDelay}`)
+    const suffix = details.length > 0 ? ` (${details.join(', ')})` : ''
     const baseMessage = RATE_LIMIT_429_RE.test(payload)
       ? 'Antigravity rate limit exceeded (429 RESOURCE_EXHAUSTED)'
       : OVERLOAD_RE.test(payload)
@@ -495,7 +563,24 @@ export function classifyStepErrorPayload(
       kind: 'rate_limit',
       code: 'RATE_LIMIT',
       message: `${baseMessage}${suffix}`,
-      ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+      ...(retry !== undefined
+        ? { retryAfterSeconds: retry.retryAfterSeconds }
+        : {}),
+    }
+  }
+
+  const serverStatus = classifyTransientServerStatus(payload)
+  if (serverStatus !== undefined) {
+    const retry = extractRetryDelay(payload)
+    const details = [serverStatus]
+    if (retry !== undefined) details.push(`retry in ${retry.rawDelay}`)
+    return {
+      kind: 'server_unavailable',
+      code: 'SERVER',
+      message: `Antigravity upstream server error (${details.join(', ')})`,
+      ...(retry !== undefined
+        ? { retryAfterSeconds: retry.retryAfterSeconds }
+        : {}),
     }
   }
 

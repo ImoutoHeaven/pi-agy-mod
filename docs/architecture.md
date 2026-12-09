@@ -41,14 +41,15 @@ with a streamlined TypeScript ACP extension (`src/`, `index.ts`).
 7. `no-checkpoint.json`: Short-circuits `checkpoint.shouldCheckpoint` and `oneharness/internal/hooks/hooks.checkpointNeeded` to return `(false, nil)`.
 8. `no-customization-truncation.json`: Short-circuits `customizations.truncateLeavesFromBreakdownWithExempt` to return `nil` so the 20,000-token customization budget never marks MCP tools as `STATUS_TRUNCATED`.
 9. `no-dynamic-reminders.json`: Short-circuits `prehooks.newWorkEfficientlyReminderHook`, `prehooks.NewExplorationBudgetHook`, `prehooks.newDirectoryCustomizationsHook`, and `prehooks.newSteerFramingHook` to return `(nil, nil)`.
-10. `no-internal-retry.json`: NOPs the retry jump in `core.(*Machine).completeModelError` so model errors fail immediately into `failGenerate`.
-11. `no-lazy-mcp.json`: Returns `(allEnabledTools, nil)` in `mcp.SplitEnabledToolsByEagerLazy`.
-12. `no-mcp-desc-prefix.json`: Skips the `This is a tool from the %s MCP server.\n%s` prefix branch in `tools.newMcpAppTool`, `mcp.newToolCallerWithInstance`, and `tools.NewMcpToolConverter`.
-13. `no-mcp-prefix.json`: Short-circuits `mcpcore.GetMcpToolNameWithPrefix` to return the raw `toolName` directly.
-14. `no-mcp-timeout.json`: Clears the 180 s default in `mcpcore.(*McpClientSessionInstance).callToolMCP` and raises `mcp.(*McpManager).withTimeout` fallback to 3600 s.
-15. `no-retry-notices.json`: NOPs `appendErrorStep` in `core.(*Machine).completeModelError` and clears retry notice text in `core.resolveModelOutput`.
-16. `no-step-truncation.json`: Short-circuits `chatconverters.(*TrajectoryChatConverter).getMaxTokensForStep` to return `0`.
-17. `no-tool-summary.json`: Short-circuits `tooldecorators.augmentParameterSchema` to return `(rawSchema, false)` and `tooldecorators.AddIntentFieldsToSchema` to return `(schema, nil)` without injecting `toolSummary`.
+10. `no-error-chunks.json`: Converts the `ShouldShowUser` `je` branch in `server.(*Server).sendStepUpdatesForGen` into an unconditional `nop; jmp` so `step_type = 17` (`ERROR_MESSAGE`) still logs to `acp.log` and persists to SQLite without emitting `\n⚠ %s\n` into assistant text.
+11. `no-internal-retry.json`: NOPs the retry jump in `core.(*Machine).completeModelError` so model errors fail immediately into `failGenerate`.
+12. `no-lazy-mcp.json`: Returns `(allEnabledTools, nil)` in `mcp.SplitEnabledToolsByEagerLazy`.
+13. `no-mcp-desc-prefix.json`: Skips the `This is a tool from the %s MCP server.\n%s` prefix branch in `tools.newMcpAppTool`, `mcp.newToolCallerWithInstance`, and `tools.NewMcpToolConverter`.
+14. `no-mcp-prefix.json`: Short-circuits `mcpcore.GetMcpToolNameWithPrefix` to return the raw `toolName` directly.
+15. `no-mcp-timeout.json`: Clears the 180 s default in `mcpcore.(*McpClientSessionInstance).callToolMCP` and raises `mcp.(*McpManager).withTimeout` fallback to 3600 s.
+16. `no-retry-notices.json`: NOPs `appendErrorStep` in `core.(*Machine).completeModelError` and clears retry notice text in `core.resolveModelOutput`.
+17. `no-step-truncation.json`: Short-circuits `chatconverters.(*TrajectoryChatConverter).getMaxTokensForStep` to return `0`.
+18. `no-tool-summary.json`: Short-circuits `tooldecorators.augmentParameterSchema` to return `(rawSchema, false)` and `tooldecorators.AddIntentFieldsToSchema` to return `(schema, nil)` without injecting `toolSummary`.
 
 ## ACP transport, replay, and tool execution
 
@@ -72,8 +73,10 @@ with a streamlined TypeScript ACP extension (`src/`, `index.ts`).
   their SQLite state and frozen `advertisedTools` (mid-dormancy tool changes
   travel via `consumeToolDelta()`). Cross-turn incremental deltas skip the
   session's own assistant and tool messages (`issuedIds`), update `knownIds` on
-  parked tool-result delivery, and roll back `knownIds` on failed non-rebuild
-  turns so retries reuse the live session.
+  parked tool-result delivery, preserve live sessions across transient 5xx/429
+  failures (both retries and follow-up turns after persisted error assistant
+  messages, including post-tool-delivery failures), and honor upstream
+  `retryDelay` cooldowns per model before dispatching retries.
 
 ## Security boundaries and SQLite telemetry
 

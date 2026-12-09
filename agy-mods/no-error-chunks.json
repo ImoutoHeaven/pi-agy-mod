@@ -1,0 +1,9 @@
+{
+  "name": "no-error-chunks",
+  "enabled": true,
+  "symbol": "google3/third_party/jetski/cli/acp/server/server.(*Server).sendStepUpdatesForGen",
+  "match_mode": "pattern",
+  "pattern": "48 85 f6 0f 84 ?? ?? ?? ?? 80 7e ?? 00 0f 84 ?? ?? ?? ?? e8 ?? ?? ?? ??",
+  "patch_offset": 13,
+  "patch": "90 e9"
+}
