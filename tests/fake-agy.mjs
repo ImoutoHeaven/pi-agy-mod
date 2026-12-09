@@ -12,8 +12,8 @@
 //   PROMPT_ERR              fail session/prompt after recording gen_metadata
 //   STEP <type> <payload>   record a row in steps(idx, step_type, step_payload)
 //   STOP <reason>           return the given stopReason from session/prompt
-//   DENYCALL <tool> <json>  native tool whose rawInput merely embeds "mcp_pi_<tool>"
-//   SPOOFCALL <tool> <json> title fakes "mcp_pi_<tool>" but no structured metadata
+//   DENYCALL <tool> <json>  native tool whose rawInput merely embeds "mcp_host_<tool>"
+//   SPOOFCALL <tool> <json> title fakes "mcp_host_<tool>" but no structured metadata
 //   STALECALL <tool> <json> permission claims structured metadata never reported
 //   CONFLICTCALL <a> <json> ;; <b>  reported tool a but permission claims b
 //   CROSSCALL <session> <tool> <json>  permission request names another session
@@ -195,7 +195,7 @@ async function runToolCall(s, name, args, opts = {}) {
   s.lastToolCallId = toolCallId
   const toolCall = {
     toolCallId,
-    title: opts.title ?? (flatNames ? `Run mcp_pi_${name}` : `mcp_pi_${name}`),
+    title: opts.title ?? (flatNames ? `Run mcp_host_${name}` : `mcp_host_${name}`),
     kind: opts.kind ?? 'other',
     rawInput: opts.rawInput ?? args,
   }
@@ -203,7 +203,7 @@ async function runToolCall(s, name, args, opts = {}) {
     opts.reportName !== undefined
       ? opts.reportName
       : flatNames && opts.structured !== null
-        ? `mcp_pi_${name}`
+        ? `mcp_host_${name}`
         : undefined
   const claimFlatName = opts.barePermissionAsk
     ? undefined
@@ -215,7 +215,7 @@ async function runToolCall(s, name, args, opts = {}) {
       ? opts.structured
       : flatNames
         ? null
-        : { server: 'pi', tool: name }
+        : { server: 'host', tool: name }
   if (!opts.noReport) {
     update(s.id, {
       sessionUpdate: 'tool_call',
@@ -245,7 +245,7 @@ async function runToolCall(s, name, args, opts = {}) {
       sessionUpdate: 'tool_call_update',
       toolCallId,
       status: 'pending',
-      mcpServerName: 'pi',
+      mcpServerName: 'host',
       mcpToolName: opts.conflictUpdateWith,
     })
   }
@@ -425,11 +425,11 @@ async function runPrompt(s, text, steers = []) {
   let customUsage
   let inHistory = false
   for (const line of lines) {
-    if (line === '<pi_history>') {
+    if (line === '<conversation_history>') {
       inHistory = true
       continue
     }
-    if (line === '</pi_history>') {
+    if (line === '</conversation_history>') {
       inHistory = false
       continue
     }
@@ -464,7 +464,7 @@ async function runPrompt(s, text, steers = []) {
       const result = await runToolCall(s, name, JSON.parse(rest.join(' ')), {
         structured: null,
         title: name,
-        rawInput: { cmd: `mcp_pi_${name}` },
+        rawInput: { cmd: `mcp_host_${name}` },
       })
       output.push(`RESULT(${name})=${result}`)
     } else if (line.startsWith('SPOOFCALL ')) {
@@ -477,14 +477,14 @@ async function runPrompt(s, text, steers = []) {
       const [, name, ...rest] = line.split(' ')
       const result = await runToolCall(s, name, JSON.parse(rest.join(' ')), {
         noReport: true,
-        claim: { server: 'pi', tool: name },
+        claim: { server: 'host', tool: name },
       })
       output.push(`RESULT(${name})=${result}`)
     } else if (line.startsWith('CONFLICTCALL ')) {
       const [head, other] = line.slice(13).split(' ;; ')
       const [name, ...rest] = head.trim().split(' ')
       const result = await runToolCall(s, name, JSON.parse(rest.join(' ')), {
-        claim: { server: 'pi', tool: other.trim() },
+        claim: { server: 'host', tool: other.trim() },
       })
       output.push(`RESULT(${name})=${result}`)
     } else if (line.startsWith('CROSSCALL ')) {
@@ -637,10 +637,10 @@ async function runPrompt(s, text, steers = []) {
       // A follow-up ask that claims the conflicting identity must be refused too.
       const outcome = await askPermission(s, {
         toolCallId: s.lastToolCallId,
-        title: `mcp_pi_${conflicting}`,
+        title: `mcp_host_${conflicting}`,
         kind: 'other',
         rawInput: args,
-        mcpServerName: 'pi',
+        mcpServerName: 'host',
         mcpToolName: conflicting,
       })
       const selected =
@@ -654,7 +654,7 @@ async function runPrompt(s, text, steers = []) {
       const result = await runToolCall(s, name, JSON.parse(rest.join(' ')), {
         noReport: true,
         reuseId: s.lastToolCallId,
-        claim: { server: 'pi', tool: name },
+        claim: { server: 'host', tool: name },
       })
       output.push(`RESULT(${name})=${result}`)
     } else if (line.startsWith('CALL_ALWAYSONLY ')) {

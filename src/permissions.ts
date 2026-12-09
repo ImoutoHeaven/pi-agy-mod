@@ -50,7 +50,7 @@ function reconcileCandidates(values: readonly unknown[]): {
  * (`recordReportedToolCall`) or `session/request_permission` (`answerPermission`).
  * Reads top-level `mcpServerName`/`mcpToolName` or `_meta`, and reconciles flat
  * `name` (`mcp_<server>_<tool>` or unprefixed under `no-mcp-prefix`). Foreign
- * `mcp_<other>_` flat names map to a `non-pi:<name>` server sentinel, while
+ * `mcp_<other>_` flat names map to a `non-host:<name>` server sentinel, while
  * unprefixed flat names without an explicit server return `{ toolName }` so the
  * permission gate can verify `mcpSeen`, MCP `kind`, and advertised tools.
  * Contradictions across explicit fields or `name` set `conflict: true`.
@@ -97,7 +97,7 @@ export function structuredToolMeta(
     ? candidateServer
     : unprefixed
       ? explicitServer
-      : `non-pi:${flat}`
+      : `non-host:${flat}`
   const hasExplicit = explicitServer !== undefined || explicitTool !== undefined
   const conflict =
     server.conflict ||

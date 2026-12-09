@@ -21,12 +21,12 @@ import type { ToolSchema } from './protocol.ts'
 import { digest, isRecord } from './util.ts'
 import { VERSION } from './version.ts'
 
-/** Server name under which Pi tools reach the agent. */
-export const MCP_SERVER_NAME = 'pi'
-/** Legacy agent-side prefix (`mcp_pi_`) stripped defensively when present. */
+/** Server name under which host tools reach the agent. */
+export const MCP_SERVER_NAME = 'host'
+/** Legacy agent-side prefix (`mcp_host_`) stripped defensively when present. */
 export const AGENT_TOOL_PREFIX = `mcp_${MCP_SERVER_NAME}_`
-/** Fallback MCP tool name for invoking any Pi tool omitted from direct declarations. */
-export const CALL_TOOL_NAME = 'pi_call_tool'
+/** Fallback MCP tool name for invoking any host tool omitted from direct declarations. */
+export const CALL_TOOL_NAME = 'call_tool'
 
 /** One tool schema advertised over MCP. */
 export interface BridgeTool {
@@ -45,7 +45,7 @@ export const CALL_TOOL: BridgeTool = {
     properties: {
       name: {
         type: 'string',
-        description: 'Exact Pi tool name.',
+        description: 'Exact tool name.',
       },
       arguments: {
         type: 'object',
@@ -333,9 +333,9 @@ export class McpBridge {
         return reply({
           protocolVersion: version,
           capabilities: { tools: { listChanged: false } },
-          serverInfo: { name: 'pi', version: VERSION },
+          serverInfo: { name: MCP_SERVER_NAME, version: VERSION },
           instructions:
-            'Tools of the Pi session. Every call is executed by the harness under its own permission policy.',
+            'Session tools executed by the host under its own permission policy.',
         })
       }
       case 'ping':
@@ -415,7 +415,7 @@ export class McpBridge {
             params: {
               progressToken,
               progress: ticks,
-              message: 'Pi is running the tool',
+              message: 'Running tool',
             },
           })
         }

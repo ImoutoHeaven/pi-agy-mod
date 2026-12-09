@@ -3,7 +3,7 @@
  * Antigravity home that ACP sessions use.
  *
  * The isolated home keeps the user's global Antigravity rules, skills, and
- * MCP servers out of Pi sessions and installs the `pi-bridge` agent, which
+ * MCP servers out of Pi sessions and installs the `host-bridge` agent, which
  * removes every built-in tool so the agent acts only through Pi tools.
  * @module pi-agy-acp/preflight
  */
@@ -37,7 +37,7 @@ import {
 } from './util.ts'
 
 /** Agent id installed in the isolated home. */
-export const BRIDGE_AGENT = 'pi-bridge'
+export const BRIDGE_AGENT = 'host-bridge'
 /** Minimum official CLI version supported (`agy 1.5.23+`). */
 export const MIN_AGY_VERSION: readonly [number, number, number] = [1, 5, 23]
 
@@ -272,18 +272,18 @@ export function defaultAgyHomes(
 
 /**
  * Default isolated home.
- * @returns `~/.pi/agent/cache/antigravity-acp`.
+ * @returns `~/.cache/antigravity-acp`.
  */
 export function defaultHome(): string {
   return (
     process.env.PI_AGY_HOME ||
-    join(homedir(), '.pi', 'agent', 'cache', 'antigravity-acp')
+    join(homedir(), '.cache', 'antigravity-acp')
   )
 }
 
 /**
  * Whether `home` points to the default isolated Pi Antigravity home
- * (`~/.pi/agent/cache/antigravity-acp`) rather than a custom `PI_AGY_HOME`.
+ * (`~/.cache/antigravity-acp`) rather than a custom `PI_AGY_HOME`.
  */
 export function isDefaultPiAgyHome(
   home: string,
@@ -292,7 +292,7 @@ export function isDefaultPiAgyHome(
 ): boolean {
   const actual = resolve(home)
   const expected = resolve(
-    join(userHome, '.pi', 'agent', 'cache', 'antigravity-acp'),
+    join(userHome, '.cache', 'antigravity-acp'),
   )
   return platform === 'win32'
     ? actual.toLowerCase() === expected.toLowerCase()
@@ -444,11 +444,8 @@ export function prepareHome(
   onWarn?: (message: string) => void,
   options: PrepareHomeOptions = {},
 ): string {
-  const pluginDir = ensureRealDirectory(home, [
-    'config',
-    'plugins',
-    BRIDGE_AGENT,
-  ])
+  const pluginsRoot = ensureRealDirectory(home, ['config', 'plugins'])
+  const pluginDir = ensureRealDirectory(pluginsRoot, [BRIDGE_AGENT])
   const agentDir = ensureRealDirectory(pluginDir, ['agents'])
   writeIfChanged(
     join(pluginDir, 'plugin.json'),
@@ -459,7 +456,7 @@ export function prepareHome(
     [
       '---',
       `name: ${BRIDGE_AGENT}`,
-      'description: "Pi primary-model bridge: no built-in tools, harness tools only"',
+      'description: "Primary-model bridge: no built-in tools, host tools only"',
       'tools: []',
       'excludeDefaultComponents: true',
       'mainAgent: true',
@@ -468,6 +465,8 @@ export function prepareHome(
       '',
     ].join('\n'),
   )
+  // Always remove stale pi-bridge so local plugin discovery never loads it alongside host-bridge.
+  removeArtifacts(pluginsRoot, ['pi-bridge'])
   const appData = ensureRealDirectory(home, ['agy'])
   const pidsDir = ensureRealDirectory(home, ['pids'])
   registerHomePid(home)

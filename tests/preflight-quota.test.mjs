@@ -1724,7 +1724,7 @@ test('defaultAgyHomes, syncOAuthToken, and accountInfo respect ANTIGRAVITY_CLI_H
   writeFileSync(join(defaultDir, 'antigravity-oauth-token'), 'default-token')
   writeFileSync(join(agyEnvDir, 'antigravity-oauth-token'), 'agy-home-token')
   writeFileSync(join(cliEnvDir, 'antigravity-oauth-token'), 'cli-home-token')
-  const dst1 = join(userHome, '.pi', 'agent', 'cache', 'antigravity-acp')
+  const dst1 = join(userHome, '.cache', 'antigravity-acp')
   syncOAuthToken(dst1, userHome, {
     ANTIGRAVITY_CLI_HOME: cliEnvDir,
     AGY_HOME: agyEnvDir,
@@ -1738,7 +1738,7 @@ test('defaultAgyHomes, syncOAuthToken, and accountInfo respect ANTIGRAVITY_CLI_H
   const emptyCliDir = join(root, 'empty-cli-home')
   mkdirSync(emptyCliDir, { recursive: true })
   const userHome2 = join(root, 'user-2')
-  const dst2 = join(userHome2, '.pi', 'agent', 'cache', 'antigravity-acp')
+  const dst2 = join(userHome2, '.cache', 'antigravity-acp')
   syncOAuthToken(dst2, userHome2, {
     ANTIGRAVITY_CLI_HOME: emptyCliDir,
     AGY_HOME: agyEnvDir,

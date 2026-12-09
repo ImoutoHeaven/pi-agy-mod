@@ -25,7 +25,7 @@ export interface Config {
   displayName: string
   /** Absolute path of the `agy` executable; empty resolves pinned/PATH `agy`. */
   command: string
-  /** Isolated Antigravity home for ACP sessions; empty uses `~/.pi/agent/cache/antigravity-acp`. */
+  /** Isolated Antigravity home for ACP sessions; empty uses `~/.cache/antigravity-acp`. */
   home: string
   /** Effort applied when a request carries none. */
   defaultEffort: Effort

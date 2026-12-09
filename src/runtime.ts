@@ -1400,7 +1400,7 @@ export class AntigravityRuntime {
         argv,
         cwd: pre.workspace,
         spawn: this.host.spawnAcp,
-        clientName: 'pi-agy-acp',
+        clientName: 'acp-client',
         clientVersion: VERSION,
         log: (msg) => this.host.log.warn(msg),
       })

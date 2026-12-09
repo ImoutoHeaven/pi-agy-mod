@@ -53,7 +53,7 @@ function makeTempRoot(t, prefix) {
 
 test('isDefaultPiAgyHome matches normalized default path and rejects custom homes', (t) => {
   const userHome = makeTempRoot(t, 'pi-default-home-')
-  const expected = join(userHome, '.pi', 'agent', 'cache', 'antigravity-acp')
+  const expected = join(userHome, '.cache', 'antigravity-acp')
   assert.equal(isDefaultPiAgyHome(expected, userHome), true)
   assert.equal(
     isDefaultPiAgyHome(join(expected, '..', 'antigravity-acp'), userHome),
@@ -131,7 +131,7 @@ test(
 test('syncOAuthToken enforces custom PI_AGY_HOME isolation, skips symlinked/same-file sources, and rejects symlinked targets', (t) => {
   const root = makeTempRoot(t, 'pi-oauth-sync-')
   const userHome = join(root, 'user')
-  const defaultPiHome = join(userHome, '.pi', 'agent', 'cache', 'antigravity-acp')
+  const defaultPiHome = join(userHome, '.cache', 'antigravity-acp')
   const customPiHome = join(root, 'custom-pi-home')
   const cliDir = join(userHome, '.gemini', 'antigravity-cli')
   const envCliDir = join(root, 'env-cli')
@@ -180,7 +180,7 @@ test('syncOAuthToken enforces custom PI_AGY_HOME isolation, skips symlinked/same
 
   // 5. Rejects symlinked dst token file.
   const userHome2 = join(root, 'user2')
-  const defaultPiHome2 = join(userHome2, '.pi', 'agent', 'cache', 'antigravity-acp')
+  const defaultPiHome2 = join(userHome2, '.cache', 'antigravity-acp')
   mkdirSync(join(defaultPiHome2, 'agy'), { recursive: true })
   const decoyTarget = join(root, 'decoy-dst')
   writeFileSync(decoyTarget, 'untouched')
@@ -193,7 +193,7 @@ test('syncOAuthToken enforces custom PI_AGY_HOME isolation, skips symlinked/same
 
   // 6. Rejects symlinked appData (home/agy).
   const userHome3 = join(root, 'user3')
-  const defaultPiHome3 = join(userHome3, '.pi', 'agent', 'cache', 'antigravity-acp')
+  const defaultPiHome3 = join(userHome3, '.cache', 'antigravity-acp')
   mkdirSync(defaultPiHome3, { recursive: true })
   const decoyAppData = join(root, 'decoy-appdata')
   mkdirSync(decoyAppData, { recursive: true })
@@ -211,7 +211,7 @@ test(
   (t) => {
     const root = makeTempRoot(t, 'pi-oauth-mode-')
     const userHome = join(root, 'user')
-    const defaultPiHome = join(userHome, '.pi', 'agent', 'cache', 'antigravity-acp')
+    const defaultPiHome = join(userHome, '.cache', 'antigravity-acp')
     const cliDir = join(userHome, '.gemini', 'antigravity-cli')
     mkdirSync(cliDir, { recursive: true })
     const src = join(cliDir, 'antigravity-oauth-token')
@@ -226,7 +226,7 @@ test(
 test('prepareHome rejects symlinked settings.json, writes atomically, and warns instead of throwing on OAuth sync failure', (t) => {
   const root = makeTempRoot(t, 'pi-prepare-home-')
   const userHome = join(root, 'user')
-  const defaultPiHome = join(userHome, '.pi', 'agent', 'cache', 'antigravity-acp')
+  const defaultPiHome = join(userHome, '.cache', 'antigravity-acp')
   mkdirSync(join(defaultPiHome, 'agy'), { recursive: true })
 
   // 1. Symlinked OAuth token warns via onWarn and does not abort prepareHome.
@@ -293,8 +293,11 @@ test('prepareHome skips cleanArtifacts when another live sibling PID is register
   const home = join(root, 'home')
   const userHome = join(root, 'no-user-auth')
   const dbPath = join(home, 'agy', 'conversations', 'sibling.db')
+  const legacyPlugin = join(home, 'config', 'plugins', 'pi-bridge', 'agents', 'pi-bridge.md')
   mkdirSync(dirname(dbPath), { recursive: true })
+  mkdirSync(dirname(legacyPlugin), { recursive: true })
   writeFileSync(dbPath, 'live-sibling-db')
+  writeFileSync(legacyPlugin, 'legacy-agent')
   const pidsDir = join(home, 'pids')
   mkdirSync(pidsDir, { recursive: true })
   // Spawn a real short-lived sibling process so its PID is genuinely alive during prepareHome.
@@ -310,6 +313,7 @@ test('prepareHome skips cleanArtifacts when another live sibling PID is register
 
   prepareHome(home, userHome, {})
   assert.equal(existsSync(dbPath), true)
+  assert.equal(existsSync(join(home, 'config', 'plugins', 'pi-bridge')), false)
 })
 
 test('prepareHome preserves session artifacts when cleanArtifacts is false and cleans them by default', (t) => {
@@ -318,23 +322,28 @@ test('prepareHome preserves session artifacts when cleanArtifacts is false and c
   const userHome = join(root, 'no-user-auth')
   const dbPath = join(home, 'agy', 'conversations', 's1.db')
   const brainNote = join(home, 'agy', 'brain', 's1', 'note.md')
+  const legacyPlugin = join(home, 'config', 'plugins', 'pi-bridge', 'agents', 'pi-bridge.md')
   mkdirSync(join(home, 'agy', 'conversations'), { recursive: true })
   mkdirSync(join(home, 'agy', 'brain', 's1'), { recursive: true })
+  mkdirSync(dirname(legacyPlugin), { recursive: true })
   writeFileSync(dbPath, 'sqlite-db')
   writeFileSync(brainNote, 'brain-note')
+  writeFileSync(legacyPlugin, 'legacy-agent')
 
   prepareHome(home, userHome, {}, undefined, { cleanArtifacts: false })
   assert.equal(existsSync(dbPath), true)
   assert.equal(existsSync(brainNote), true)
+  assert.equal(existsSync(join(home, 'config', 'plugins', 'pi-bridge')), false)
 
   prepareHome(home, userHome, {})
   assert.equal(existsSync(dbPath), false)
   assert.equal(existsSync(brainNote), false)
+  assert.equal(existsSync(join(home, 'config', 'plugins', 'pi-bridge')), false)
 })
 
 test('runtime warns instead of failing openSession when OAuth token sync fails', async (t) => {
   const root = makeTempRoot(t, 'pi-runtime-oauth-warn-')
-  const defaultPiHome = join(root, '.pi', 'agent', 'cache', 'antigravity-acp')
+  const defaultPiHome = join(root, '.cache', 'antigravity-acp')
   mkdirSync(join(defaultPiHome, 'agy'), { recursive: true })
   const decoyToken = join(root, 'decoy-token')
   writeFileSync(decoyToken, 'untouched')

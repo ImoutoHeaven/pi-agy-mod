@@ -20,7 +20,7 @@ In TUI mode, `/agy-acp quota` and `/agy-acp refresh` show cancellable loaders
 | Variable | Purpose | Default |
 | --- | --- | --- |
 | `PI_AGY_COMMAND` | Absolute path to `agy.exe`. | `<repo>/vendor/agy/agy.exe` (Windows), then standard install paths and `PATH`. |
-| `PI_AGY_HOME` | Isolated directory for `catalog.json`, `settings.json`, logs, and `agy/` state. | `~/.pi/agent/cache/antigravity-acp` |
+| `PI_AGY_HOME` | Isolated directory for `catalog.json`, `settings.json`, logs, and `agy/` state. | `~/.cache/antigravity-acp` |
 | `PI_AGY_QUOTA_DISPLAY` | Startup quota display mode (`used` or `remaining`). | Saved `settings.json`, then `used`. |
 | `PI_AGY_DEBUG` | Set to `1` to emit runtime warnings on `stderr`. | Unset (silent). |
 | `AGY_DOORSTOP_LOG` | Set to `1` to log `[OK]`/`[SKIP]` mod status to `agy-mods/doorstop.log` (errors always log). | Unset (errors only). |

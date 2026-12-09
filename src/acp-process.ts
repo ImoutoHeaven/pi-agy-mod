@@ -429,7 +429,7 @@ export class AcpProcess {
     this.options.log?.(`acp: refused agent request ${method}`)
     throw new JsonRpcRemoteError(method, {
       code: -32601,
-      message: `${method} is not supported by Pi`,
+      message: `${method} is not supported by client`,
     })
   }
 }

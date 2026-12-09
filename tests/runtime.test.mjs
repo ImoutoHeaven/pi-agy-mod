@@ -277,7 +277,7 @@ test('idle-swept session resumes via session/resume without replaying history', 
   assert.equal(entries.length, 2)
   assert.equal(entries[1].session, entries[0].session)
   assert.equal(entries[1].text, 'after idle')
-  assert.ok(!entries[1].text.includes('<pi_history>'))
+  assert.ok(!entries[1].text.includes('<conversation_history>'))
 })
 
 test('failed turn rolls back knownIds so retrying the same prompt reuses the live session', async (t) => {
@@ -345,7 +345,7 @@ test('failed turn rolls back knownIds so retrying the same prompt reuses the liv
   assert.equal(entries.length, 3)
   assert.equal(entries[2].session, entries[0].session)
   assert.equal(entries[2].text, 'turn 2 retried')
-  assert.ok(!entries[2].text.includes('<pi_history>'))
+  assert.ok(!entries[2].text.includes('<conversation_history>'))
 })
 
 test('capacity eviction parks evicted session for session/resume and preserves frozen tool list', async (t) => {
@@ -420,7 +420,7 @@ test('capacity eviction parks evicted session for session/resume and preserves f
   assert.ok(entries[2].text.includes('<harness_tool_update>'))
   assert.ok(entries[2].text.includes('write_file'))
   assert.ok(entries[2].text.includes('main 2'))
-  assert.ok(!entries[2].text.includes('<pi_history>'))
+  assert.ok(!entries[2].text.includes('<conversation_history>'))
 })
 
 test('resetConversation isolates sibling sessions and preserves sibling prompt cache', async (t) => {
@@ -475,7 +475,7 @@ test('resetConversation isolates sibling sessions and preserves sibling prompt c
   assert.equal(entries.length, 3)
   assert.equal(entries[2].session, entries[1].session)
   assert.equal(entries[2].text, 'sub 2')
-  assert.ok(!entries[2].text.includes('<pi_history>'))
+  assert.ok(!entries[2].text.includes('<conversation_history>'))
 })
 
 test('max_tokens continuation streams live continuation output without dropping chunks', async (t) => {
@@ -828,7 +828,7 @@ test('reused session returning -32002 before output transparently rebuilds and r
     .map((line) => JSON.parse(line))
   const last = entries.at(-1)
   assert.notEqual(last.session, staleSid)
-  assert.ok(last.text.includes('<pi_history>'))
+  assert.ok(last.text.includes('<conversation_history>'))
   assert.ok(last.text.includes('turn 2 after drop'))
 })
 
@@ -941,7 +941,7 @@ test('reformatting persisted own assistant text/reasoning keeps live session pre
     .split('\n')
     .map((line) => JSON.parse(line))
   assert.equal(entries.length, 3)
-  assert.ok(!entries[2].text.includes('<pi_history>'))
+  assert.ok(!entries[2].text.includes('<conversation_history>'))
 
   // Changing a tool-call on a persisted own assistant turn still triggers a safe rebuild.
   await collect(

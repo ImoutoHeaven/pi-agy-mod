@@ -9,7 +9,7 @@ import {
   rmSync,
   writeFileSync,
 } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { CONTEXT_WINDOW_1M, DEFAULT_CONFIG } from '../src/config.ts'
@@ -18,12 +18,14 @@ import {
   renderTranscript,
   replayPrompt,
 } from '../src/history.ts'
-import { CALL_TOOL_NAME } from '../src/mcp-bridge.ts'
+import { CALL_TOOL, CALL_TOOL_NAME, MCP_SERVER_NAME } from '../src/mcp-bridge.ts'
 import { requestMessages } from '../src/pi-stream.ts'
 import { digest } from '../src/util.ts'
 import { structuredToolMeta } from '../src/permissions.ts'
 import {
   assertDoorstopAligned,
+  BRIDGE_AGENT,
+  defaultHome,
   detectDoorstopMod,
   REQUIRED_DOORSTOP_MODS,
   resolveAgyBinary,
@@ -229,22 +231,43 @@ test('OOBE vendor/agy is resolved by default on Windows and passes doorstop alig
   assert.doesNotThrow(() => assertDoorstopAligned(resolved))
 })
 
-test('bridgeSystemPrompt appends protocol after system, omits Pi identity, and gates <pi_history> note', () => {
+test('bridgeSystemPrompt and MCP descriptors neutralize Pi wording and gate <conversation_history> note', () => {
+  const piWording = /\bpi\b|pi[_-]|_pi\b/i
   const withHistory = bridgeSystemPrompt('Custom instructions.', { hasHistory: true })
   assert.ok(withHistory.startsWith('Custom instructions.\n\n'))
-  assert.ok(!withHistory.includes('primary model of a Pi'))
-  assert.ok(!withHistory.includes('mcp_pi_'))
+  assert.doesNotMatch(withHistory, piWording)
   assert.ok(!withHistory.includes('<system_instructions>'))
-  assert.ok(withHistory.includes('<pi_history>'))
+  assert.ok(withHistory.includes('<conversation_history>'))
+
+  assert.equal(MCP_SERVER_NAME, 'host')
+  assert.equal(CALL_TOOL_NAME, 'call_tool')
+  assert.equal(BRIDGE_AGENT, 'host-bridge')
+  assert.doesNotMatch(JSON.stringify(CALL_TOOL), piWording)
+  const prevPiAgyHome = process.env.PI_AGY_HOME
+  delete process.env.PI_AGY_HOME
+  try {
+    const homeSuffix = defaultHome().slice(homedir().length)
+    assert.doesNotMatch(homeSuffix, piWording)
+    assert.doesNotMatch(join(homeSuffix, 'workspace'), piWording)
+    assert.ok(!homeSuffix.toLowerCase().includes('.pi'))
+  } finally {
+    if (prevPiAgyHome !== undefined) process.env.PI_AGY_HOME = prevPiAgyHome
+  }
+  const replayed = replayPrompt(
+    [{ role: 'user', content: [{ type: 'text', text: 'earlier' }] }],
+    [{ role: 'user', content: [{ type: 'text', text: 'latest' }] }],
+  )
+  assert.ok(replayed[0].type === 'text' && replayed[0].text.includes('<conversation_history>'))
+  assert.doesNotMatch(JSON.stringify(replayed), piWording)
 
   const fresh = bridgeSystemPrompt('Custom instructions.', { hasHistory: false })
   assert.ok(fresh.startsWith('Custom instructions.\n\n'))
-  assert.ok(!fresh.includes('<pi_history>'))
+  assert.ok(!fresh.includes('<conversation_history>'))
   assert.ok(fresh.includes(CALL_TOOL_NAME))
 
   const bare = bridgeSystemPrompt()
   assert.ok(bare.includes(CALL_TOOL_NAME))
-  assert.ok(bare.includes('<pi_history>'))
+  assert.ok(bare.includes('<conversation_history>'))
 
   const transcript = renderTranscript([
     {
@@ -253,20 +276,20 @@ test('bridgeSystemPrompt appends protocol after system, omits Pi identity, and g
     },
   ])
   assert.ok(transcript.includes('name="read_file"'))
-  assert.ok(!transcript.includes('mcp_pi_'))
+  assert.ok(!transcript.includes('mcp_host_'))
 
   const meta = structuredToolMeta({
-    mcpServerName: 'pi',
+    mcpServerName: 'host',
     mcpToolName: 'read_file',
     name: 'read_file',
   })
-  assert.deepEqual(meta, { serverName: 'pi', toolName: 'read_file' })
+  assert.deepEqual(meta, { serverName: 'host', toolName: 'read_file' })
 
   const unprefixed = structuredToolMeta({ name: 'read_file' })
   assert.deepEqual(unprefixed, { toolName: 'read_file' })
 
   const foreign = structuredToolMeta({ name: 'mcp_other_tool' })
-  assert.deepEqual(foreign, { serverName: 'non-pi:mcp_other_tool', toolName: 'mcp_other_tool' })
+  assert.deepEqual(foreign, { serverName: 'non-host:mcp_other_tool', toolName: 'mcp_other_tool' })
 })
 
 test('digest canonicalizes object keys and requestMessages ignores volatile Pi metadata', () => {

@@ -32,9 +32,9 @@ When `PI_AGY_COMMAND` is unset on Windows, the extension resolves
 
 | Mod | Effect |
 | --- | --- |
-| `auto-approve-tools.json` | Auto-approves tool permissions in `server.(*Server).resolveToolPermission`, skipping `request_permission` round-trips while `pi-bridge` disables all built-in tools. |
+| `auto-approve-tools.json` | Auto-approves tool permissions in `server.(*Server).resolveToolPermission`, skipping `request_permission` round-trips while `host-bridge` disables all built-in tools. |
 | `context-1m.json` | Sets all models to a 1,000,000-token context window in `agy`. |
-| `enable-local-plugins.json` | Unlocks local customization/plugin discovery in `customizations.gateKinds`, `pluginSpecVersion`, and `agentPluginsSpec1Point1Enabled` so `pi-bridge` loads even when `listExperiments` fails. |
+| `enable-local-plugins.json` | Unlocks local customization/plugin discovery in `customizations.gateKinds`, `pluginSpecVersion`, and `agentPluginsSpec1Point1Enabled` so `host-bridge` loads even when `listExperiments` fails. |
 | `no-agent-fallback.json` | Fails closed (`ud2`) in `server.(*Server).resolveAgentCustomization` after logging if an explicit non-default `--agent` is not found, preventing silent fallback to the default agent. |
 | `no-autoupdate.json` | Disables background self-updates in `updater.triggerUpdateShared`. |
 | `no-builtin-tools.json` | Blocks force-injected fundamental built-in tools (`manage_task`) and auto-appended MCP resource tools (`list_resources`, `read_resource`) so only Pi harness tools are exposed. |
@@ -44,7 +44,7 @@ When `PI_AGY_COMMAND` is unset on Windows, the extension resolves
 | `no-internal-retry.json` | Disables the internal model-error retry loop in `core.(*Machine).completeModelError` so Pi owns retries. |
 | `no-lazy-mcp.json` | Exposes all enabled MCP tools eagerly without 1.5 KB lazy truncation. |
 | `no-mcp-desc-prefix.json` | Skips the `This is a tool from the <server> MCP server.` description prefix in MCP tool constructors. |
-| `no-mcp-prefix.json` | Returns raw MCP tool names in `mcpcore.GetMcpToolNameWithPrefix` without `mcp_pi_` prefixing. |
+| `no-mcp-prefix.json` | Returns raw MCP tool names in `mcpcore.GetMcpToolNameWithPrefix` without `mcp_host_` prefixing. |
 | `no-mcp-timeout.json` | Removes the 180 s MCP tool call deadline and raises manager fallback to 3600 s. |
 | `no-retry-notices.json` | Silences internal retry/output-cap notices from assistant text output. |
 | `no-step-truncation.json` | Disables per-step (`USER_INPUT` 192 KB) string truncation. |

@@ -2,7 +2,7 @@
  * Projection of Pi request history into Antigravity ACP prompts.
  *
  * With `no-step-truncation.json` and `no-lazy-mcp.json` active natively in
- * `agy.exe`, opening prompts send `<pi_history>` and trailing live input in a
+ * `agy.exe`, opening prompts send `<conversation_history>` and trailing live input in a
  * single shot with no prelude round-trips or 160 KB budget truncation, while
  * system instructions travel natively via `session/new` `systemPrompt.append`.
  * @module pi-agy-acp/history
@@ -67,7 +67,7 @@ export function bridgeSystemPrompt(
   ]
   if (options?.hasHistory !== false) {
     protocolLines.push(
-      'When the opening user message contains a <pi_history> block, treat it as the earlier part of this conversation; continue from the newest input after it without repeating completed actions.',
+      'When the opening user message contains a <conversation_history> block, treat it as the earlier part of this conversation; continue from the newest input after it without repeating completed actions.',
     )
   }
   const protocol = protocolLines.join('\n')
@@ -148,7 +148,7 @@ export function replayPrompt(
     if (transcript.length > 0) {
       blocks.push({
         type: 'text',
-        text: `<pi_history>\n${transcript}\n</pi_history>\n\n`,
+        text: `<conversation_history>\n${transcript}\n</conversation_history>\n\n`,
       })
     }
   }

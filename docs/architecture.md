@@ -34,7 +34,7 @@ with a streamlined TypeScript ACP extension (`src/`, `index.ts`).
 
 1. `auto-approve-tools.json`: Sets the pre-approved flag in `server.(*Server).resolveToolPermission` to skip `requestPermissionFromClient` round-trips.
 2. `context-1m.json`: Patches `model_config.ModelDetailsToModelInfo` (`MaxTokens = 1_000_000`) and `server.(*Server).contextWindowSize` (returns `1_000_000`).
-3. `enable-local-plugins.json`: Short-circuits `customizations.gateKinds` to pass through the caller's `disabled` map unchanged and bypasses the Mendel `enable-agent-plugins-spec` gate in `pluginSpecVersion` and `agentPluginsSpec1Point1Enabled` so local plugins (`pi-bridge`) load without `listExperiments`.
+3. `enable-local-plugins.json`: Short-circuits `customizations.gateKinds` to pass through the caller's `disabled` map unchanged and bypasses the Mendel `enable-agent-plugins-spec` gate in `pluginSpecVersion` and `agentPluginsSpec1Point1Enabled` so local plugins (`host-bridge`) load without `listExperiments`.
 4. `no-agent-fallback.json`: Aborts the isolated worker (`ud2`) in `server.(*Server).resolveAgentCustomization` after logging if an explicit non-default `--agent` is missing, preventing fail-open fallback to the default agent.
 5. `no-autoupdate.json`: Short-circuits `updater.triggerUpdateShared` to return `nil`.
 6. `no-builtin-tools.json`: Short-circuits `core.constructMissing[...core.Tool]` to return `(nil, nil)` and NOPs the `list_resources`/`read_resource` append jump in `tools.GetDiscoveredMcpTools`.
@@ -52,15 +52,15 @@ with a streamlined TypeScript ACP extension (`src/`, `index.ts`).
 
 ## ACP transport, replay, and tool execution
 
-- **Launch:** `agy acp --gemini-dir <PI_AGY_HOME> --app-data-dir agy --agent pi-bridge --process-per-session --disable-telemetry --log-file <PI_AGY_HOME>/acp.log`.
+- **Launch:** `agy acp --gemini-dir <PI_AGY_HOME> --app-data-dir agy --agent host-bridge --process-per-session --disable-telemetry --log-file <PI_AGY_HOME>/acp.log`.
 - **Native system prompt & single-shot replay (`src/history.ts`):** `session/new`
   delivers `bridgeSystemPrompt(system, { hasHistory })` (Pi's system prompt
-  followed by minimal tool-dispatch and optional `<pi_history>` protocol notes)
+  followed by minimal tool-dispatch and optional `<conversation_history>` protocol notes)
   through `_meta.antigravity.systemPrompt.append`. Opening prompts
-  deliver `<pi_history>` and trailing live input in a single `session/prompt`.
+  deliver `<conversation_history>` and trailing live input in a single `session/prompt`.
 - **Raw MCP tool schemas (`src/mcp-bridge.ts`):** Loopback HTTP/SSE server on
   `127.0.0.1` with per-session constant-time bearer auth and an 8 MiB POST cap.
-  Advertises raw Pi tool schemas directly alongside `pi_call_tool` (for dynamic
+  Advertises raw Pi tool schemas directly alongside `call_tool` (for dynamic
   mid-session tool deltas via `consumeToolDelta()`).
 - **Parked tool calls (`src/turn.ts`):** Parallel tool calls batch over
   `parkSettleMs` (250 ms) and stay parked until Pi returns tool results.
@@ -78,11 +78,11 @@ with a streamlined TypeScript ACP extension (`src/`, `index.ts`).
 ## Security boundaries and SQLite telemetry
 
 - **Fail-closed permissions (`src/permissions.ts`):** Isolated `settings.json`
-  sets `toolPermission: 'request-review'` and `agentMode: ''` (and `pi-bridge`
+  sets `toolPermission: 'request-review'` and `agentMode: ''` (and `host-bridge`
   declares `tools: []`). `session/request_permission` grants `allow_once` only
   during an active turn when structured metadata (`mcpServerName`/`mcpToolName`/
-  `_meta`/flat `name`) unambiguously identifies `pi` and an advertised tool (or
-  `pi_call_tool`), or when an unprefixed flat name under `no-mcp-prefix` matches
+  `_meta`/flat `name`) unambiguously identifies `host` and an advertised tool (or
+  `call_tool`), or when an unprefixed flat name under `no-mcp-prefix` matches
   an advertised tool after an MCP handshake with `kind` absent or `'other'`, plus
   the narrow identity-less empty-input `kind === 'other'` probe after an MCP
   handshake.
