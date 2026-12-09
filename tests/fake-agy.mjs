@@ -31,6 +31,7 @@ import { createInterface } from 'node:readline'
 import { DatabaseSync } from 'node:sqlite'
 
 const log = process.env.FAKE_AGY_LOG
+const cancelLog = process.env.FAKE_AGY_CANCEL_LOG
 const initLog = process.env.FAKE_AGY_INIT
 const mcpLog = process.env.FAKE_AGY_MCP
 const flatNames = process.env.FAKE_AGY_FLAT_NAMES === '1'
@@ -388,7 +389,7 @@ function recordGenMetadata(s, text) {
     .run(s.metaSeq++, blob, blob.length)
 }
 
-async function runPrompt(s, text) {
+async function runPrompt(s, text, steers = []) {
   recordGenMetadata(s, text)
   update(s.id, {
     sessionUpdate: 'agent_thought_chunk',
@@ -716,6 +717,9 @@ async function runPrompt(s, text) {
       usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 },
     }
   }
+  for (const steer of steers) {
+    output.push(`STEER=${steer}`)
+  }
   const reply =
     output.length > 0
       ? output.join(' | ')
@@ -741,6 +745,7 @@ const inFlight = new Set()
 
 function cancelSession(s) {
   s.cancelled = true
+  if (cancelLog) appendFileSync(cancelLog, `${s.id}\n`)
   const wake = s.cancelWaiter
   s.cancelWaiter = undefined
   wake?.()
@@ -1000,9 +1005,54 @@ async function handleLine(line) {
           log,
           `${JSON.stringify({ session: s.id, text, images: params.prompt.filter((b) => b.type === 'image').length, tools: s.tools, model: s.model, level: s.level, system: s.system })}\n`,
         )
+      if (s.activePrompt) {
+        if (text.includes('STEER_ERR')) {
+          return send({
+            jsonrpc: '2.0',
+            id,
+            error: {
+              code: -32603,
+              message: `Can't add this prompt to session ${s.id}: synthetic steer error`,
+            },
+          })
+        }
+        // Match live `agy` >= 1.5.0: mid-turn steer resolves the prior prompt
+        // immediately with end_turn and transfers completion to the new prompt.
+        const prevId = s.activePrompt.id
+        s.activePrompt.id = id
+        s.activePrompt.steers.push(text)
+        send({
+          jsonrpc: '2.0',
+          id: prevId,
+          result: {
+            stopReason: 'end_turn',
+            usage: {
+              inputTokens: 200,
+              outputTokens: 15,
+              cachedReadTokens: 100,
+              cachedWriteTokens: 0,
+              thoughtTokens: 5,
+              totalTokens: 315,
+            },
+          },
+        })
+        return
+      }
       s.cancelled = false
-      const result = await runPrompt(s, text)
-      return send({ jsonrpc: '2.0', id, result })
+      const active = { id, steers: [] }
+      s.activePrompt = active
+      try {
+        const result = await runPrompt(s, text, active.steers)
+        return send({ jsonrpc: '2.0', id: active.id, result })
+      } catch (error) {
+        return send({
+          jsonrpc: '2.0',
+          id: active.id,
+          error: { code: -32603, message: String(error?.message ?? error) },
+        })
+      } finally {
+        if (s.activePrompt === active) s.activePrompt = undefined
+      }
     }
     if (method === 'session/close') {
       s?.db?.close()

@@ -69,6 +69,7 @@ export class AcpTurn {
   promptSettled = deferred<void>()
 
   private readonly textFilter = new StreamTextFilter()
+  private activeSegment = 0
   private terminal:
     | { kind: 'completed' }
     | { kind: 'cancelled'; reason: string }
@@ -166,10 +167,35 @@ export class AcpTurn {
 
   /** Reset per-segment counters before starting a `max_tokens` continuation. */
   beginContinuation(): void {
+    this.continuations++
+    this.resetSegment()
+  }
+
+  /** Reset per-segment counters before superseding the active prompt with a mid-turn steer. */
+  beginSteer(): void {
+    this.resetSegment()
+  }
+
+  /** Claim ownership of the active `session/prompt` RPC and return its token. */
+  claimSegment(): number {
+    return ++this.activeSegment
+  }
+
+  /** Whether `token` still owns the active `session/prompt` RPC. */
+  isCurrentSegment(token: number): boolean {
+    return token === this.activeSegment
+  }
+
+  /** Fold raw usage from a prompt RPC superseded by a mid-turn steer. */
+  recordSupersededUsage(usage: AcpPromptResult['usage']): void {
+    this.usage = accumulateRawUsage(this.usage, usage)
+  }
+
+  private resetSegment(): void {
     this.flushText()
     this.textFilter.reset()
-    this.continuations++
     this.segmentCalls = 1
+    this.lastSegmentUsage = undefined
     this.contextTokens = undefined
     this.estimatedContextTokens = undefined
     this.lastActivityAtMs = performance.now()

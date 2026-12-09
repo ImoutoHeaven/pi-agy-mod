@@ -540,30 +540,42 @@ export class AntigravityRuntime {
           conv.knownIds = historyIds
           updatedKnownIds = true
           const toolDelta = consumeToolDelta(conv.session, tools)
-          const extraContent: BridgeContent[] = []
+          const steerBlocks: AcpPromptBlock[] =
+            delivery.trailing.length > 0 ? inputPrompt(delivery.trailing) : []
           if (toolDelta.length > 0) {
-            extraContent.push({ type: 'text', text: `\n\n${toolDelta}` })
+            steerBlocks.unshift({
+              type: 'text',
+              text: steerBlocks.length > 0 ? `${toolDelta}\n\n` : toolDelta,
+            })
           }
-          if (delivery.trailing.length > 0) {
-            for (const block of inputPrompt(delivery.trailing)) {
-              if (block.type === 'text' && block.text.length > 0) {
-                extraContent.push({ type: 'text', text: `\n\n${block.text}` })
-              } else if (block.type === 'image') {
-                extraContent.push({
-                  type: 'image',
-                  data: block.data,
-                  mimeType: block.mimeType,
-                })
-              }
-            }
+          if (steerBlocks.length > 0) {
+            const priorSettled = conv.turn.promptSettled
+            conv.turn.beginSteer()
+            this.launchPromptSegment(
+              conv,
+              conv.turn,
+              conv.session.process,
+              conv.session,
+              steerBlocks,
+            )
+            // Wait for agy to enqueue the steer (resolving the prior prompt) or
+            // reject it before releasing HTTP MCP tool results across transports.
+            await settleWithTimeout(
+              Promise.race([
+                priorSettled.promise,
+                conv.turn.promptSettled.promise,
+              ]),
+              2_000,
+              options.signal,
+            )
           }
-          for (let i = 0; i < delivery.tools.length; i++) {
-            const msg = delivery.tools[i]!
-            const result = toBridgeToolResult(msg)
-            if (i === delivery.tools.length - 1 && extraContent.length > 0) {
-              result.content.push(...extraContent)
+          if (conv.turn.isActive && !options.signal?.aborted) {
+            for (const msg of delivery.tools) {
+              conv.turn.deliverToolResult(
+                msg.toolCallId,
+                toBridgeToolResult(msg),
+              )
             }
-            conv.turn.deliverToolResult(msg.toolCallId, result)
           }
         } else {
           // Abandon any stale turn before starting a fresh prompt.
@@ -887,12 +899,19 @@ export class AntigravityRuntime {
     session: LiveSession,
     blocks: AcpPromptBlock[],
   ): void {
+    const segmentToken = turn.claimSegment()
     const settled = turn.promptSettled
-    void this.runPromptSegment(conv, turn, proc, session, blocks)
+    void this.runPromptSegment(conv, turn, proc, session, blocks, segmentToken)
       .then((result) => {
+        if (!turn.isCurrentSegment(segmentToken)) {
+          turn.recordSupersededUsage(result.usage)
+          return
+        }
         turn.segmentDone(result)
       })
       .catch((error) => {
+        if (!turn.isCurrentSegment(segmentToken)) return
+        if (segmentToken > 1 && proc.alive) proc.cancel(session.sessionId)
         if (error instanceof JsonRpcRemoteError && error.rpc.code === -32002) {
           conv.needsRebuild = true
         }
@@ -909,6 +928,7 @@ export class AntigravityRuntime {
     proc: AcpProcess,
     session: LiveSession,
     blocks: AcpPromptBlock[],
+    segmentToken: number,
   ): Promise<AcpPromptResult> {
     const cursors = readSessionCursors(this.home, session.sessionId)
     turn.metaFloorIdx =
@@ -921,6 +941,7 @@ export class AntigravityRuntime {
     turn.estimatedContextTokens = undefined
 
     const result = await proc.prompt(session.sessionId, blocks)
+    if (!turn.isCurrentSegment(segmentToken)) return result
     const checkStepsError =
       result.stopReason === 'end_turn' || result.stopReason === 'refusal'
     const hidden = this.harvestSessionTurnData(session, {

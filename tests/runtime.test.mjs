@@ -568,8 +568,11 @@ test('failed turn rolls back knownTools so retrying delivers the tool delta on t
   assert.ok(entries[2].text.includes('beta'))
 })
 
-test('parked tool call with trailing user steering preserves real tool result and emits step usage', async (t) => {
-  const { runtime } = makeRuntime(t)
+test('parked tool call with trailing user steering sends native session/prompt steer without polluting tool result', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-steer-log-'))
+  const logFile = join(logDir, 'prompts.jsonl')
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
   const tool = { name: 'bash', description: 'Run shell.', parameters: { type: 'object' } }
 
   const step1 = await collect(
@@ -630,8 +633,91 @@ test('parked tool call with trailing user steering preserves real tool result an
     .map((c) => c.text)
     .join('')
   assert.equal(step2.at(-1)?.reason.kind, 'stop')
-  assert.ok(text2.includes('REAL_TOOL_OUTPUT'))
-  assert.ok(text2.includes('STEERING_NOTE'))
+  assert.equal(text2, 'RESULT(bash)=REAL_TOOL_OUTPUT | STEER=STEERING_NOTE')
+  const entries = readFileSync(logFile, 'utf8')
+    .trim()
+    .split('\n')
+    .map((l) => JSON.parse(l))
+  assert.equal(entries.length, 2)
+  assert.equal(entries[1].session, entries[0].session)
+  assert.equal(entries[1].text, 'STEERING_NOTE')
+  // Accumulated turn usage folds both the superseded initial prompt and the steer prompt.
+  const step2Usage = step2.find((c) => c.type === 'usage')
+  assert.equal(step2Usage?.usage.outputTokens, 65)
+})
+
+test('failed mid-turn steer cancels the prior prompt, fails cleanly, and rebuilds on the next turn', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-steer-err-'))
+  const logFile = join(logDir, 'prompts.jsonl')
+  const cancelFile = join(logDir, 'cancels.log')
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const { runtime } = makeRuntime(t, {
+    env: { FAKE_AGY_LOG: logFile, FAKE_AGY_CANCEL_LOG: cancelFile },
+  })
+  const tool = { name: 'bash', description: 'Run shell.', parameters: { type: 'object' } }
+
+  const step1 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-STEER-ERR',
+      system: 'Sys.',
+      tools: [tool],
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'CALL bash {"cmd":"ls"}' }] },
+      ],
+    }),
+  )
+  const callId = step1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call').block.id
+
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-STEER-ERR',
+          system: 'Sys.',
+          tools: [tool],
+          messages: [
+            { id: 'u1', role: 'user', content: [{ type: 'text', text: 'CALL bash {"cmd":"ls"}' }] },
+            {
+              id: 'a1',
+              role: 'assistant',
+              source: { kind: 'model', provider: 'antigravity-acp' },
+              content: [{ type: 'tool-call', id: callId, name: 'bash', arguments: '{"cmd":"ls"}' }],
+            },
+            {
+              id: 't1',
+              role: 'tool',
+              toolCallId: callId,
+              content: [{ type: 'text', text: 'REAL_TOOL_OUTPUT' }],
+            },
+            { id: 'u2', role: 'user', content: [{ type: 'text', text: 'STEER_ERR' }] },
+          ],
+        }),
+      ),
+    /synthetic steer error/,
+  )
+
+  const recovered = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-STEER-ERR',
+      system: 'Sys.',
+      tools: [tool],
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'NEXT_TURN' }] },
+      ],
+    }),
+  )
+  assert.equal(recovered.at(-1)?.reason.kind, 'stop')
+  const entries = readFileSync(logFile, 'utf8')
+    .trim()
+    .split('\n')
+    .map((l) => JSON.parse(l))
+  assert.equal(entries.length, 3)
+  assert.notEqual(entries[2].session, entries[0].session)
+  const cancelled = readFileSync(cancelFile, 'utf8').trim().split('\n')
+  assert.ok(cancelled.includes(entries[0].session))
 })
 
 test('turnInactivityTimeoutMs aborts stalled prompts with TIMEOUT but pauses during parked tool execution', async (t) => {
