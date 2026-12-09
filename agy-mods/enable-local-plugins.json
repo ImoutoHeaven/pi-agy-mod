@@ -12,7 +12,7 @@
     {
       "symbol": "google3/third_party/jetski/cortex/customizations/customizations.(*Manager).pluginSpecVersion",
       "match_mode": "pattern",
-      "pattern": "80 b8 0a 01 00 00 00 75 ?? 48 8b 90 b0 00 00 00",
+      "pattern": "80 b8 ?? ?? 00 00 00 75 ?? 48 8b 90 ?? ?? 00 00 48 85 d2 75 04",
       "patch_offset": 7,
       "patch": "eb"
     },
