@@ -22,7 +22,7 @@ pi -e ./index.ts
 ```
 
 `npm run pin-agy` copies your installed `agy.exe` into `vendor/agy/agy.exe`
-(read-only), deploys `vendor/agy/dbghelp.dll` and all 18 `agy-mods/*.json` files,
+(read-only), deploys `vendor/agy/dbghelp.dll` and all 19 `agy-mods/*.json` files,
 and verifies every patch with `AGY_DOORSTOP_LOG=1 vendor/agy/agy.exe --version`.
 
 When `PI_AGY_COMMAND` is unset on Windows, the extension resolves
@@ -47,11 +47,12 @@ When `PI_AGY_COMMAND` is unset on Windows, the extension resolves
 | `no-mcp-desc-prefix.json` | Skips the `This is a tool from the <server> MCP server.` description prefix in MCP tool constructors. |
 | `no-mcp-prefix.json` | Returns raw MCP tool names in `mcpcore.GetMcpToolNameWithPrefix` without `mcp_host_` prefixing. |
 | `no-mcp-timeout.json` | Removes the 180 s MCP tool call deadline and raises manager fallback to 3600 s. |
+| `no-restart-notice.json` | Suppresses the synthetic `[Notice] All your subagents and background tasks have been stopped due to server restart...` (`step_type = 101`) step injected on `session/resume`. |
 | `no-retry-notices.json` | Silences internal retry/output-cap notices from assistant text output. |
 | `no-step-truncation.json` | Disables per-step (`USER_INPUT` 192 KB) string truncation. |
 | `no-tool-summary.json` | Short-circuits `tooldecorators.augmentParameterSchema` and `tooldecorators.AddIntentFieldsToSchema` so `toolSummary` is not injected into tool schemas. |
 
-Preflight verifies that `dbghelp.dll` and all 18 mods are enabled alongside the
+Preflight verifies that `dbghelp.dll` and all 19 mods are enabled alongside the
 resolved `agy` binary. Set `AGY_DOORSTOP_DISABLE=1` to bypass patching when
 running `agy.exe` standalone or with `requireDoorstop: false`.
 

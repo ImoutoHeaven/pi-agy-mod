@@ -7,6 +7,7 @@ import {
   readFileSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -17,10 +18,12 @@ import {
   classifyStepErrorPayload,
   extractContextWindowMetadata,
   parseDurationSeconds,
+  pruneStaleSessionArtifacts,
   readSessionCursors,
   readSessionTurnData,
   removeSessionArtifacts,
   resolveSessionDbPath,
+  truncateSessionDb,
 } from '../src/session-db.ts'
 
 function makeTempHome(t) {
@@ -365,6 +368,7 @@ test('readSessionCursors and readSessionTurnData handle missing DBs, idx=0 steps
   assert.deepEqual(readSessionCursors(home, 'missing'), {
     nextMetaIdx: 0,
     lastStepIdx: -1,
+    lastExecMetaIdx: -1,
   })
   assert.equal(
     readSessionTurnData(home, 'missing', { metaFloorIdx: 0 }),
@@ -386,10 +390,11 @@ test('readSessionCursors and readSessionTurnData handle missing DBs, idx=0 steps
     CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL, step_payload blob);
   `)
 
-  // Empty tables yield initial cursors (nextMetaIdx = 0, lastStepIdx = -1).
+  // Empty tables yield initial cursors (nextMetaIdx = 0, lastStepIdx = -1, lastExecMetaIdx = -1).
   assert.deepEqual(readSessionCursors(home, 'sess-1'), {
     nextMetaIdx: 0,
     lastStepIdx: -1,
+    lastExecMetaIdx: -1,
   })
 
   // Step at idx = 0 (TEXT payload) must be caught when lastStepIdx = -1.
@@ -439,6 +444,7 @@ test('readSessionCursors and readSessionTurnData handle missing DBs, idx=0 steps
   assert.deepEqual(readSessionCursors(home, 'sess-1'), {
     nextMetaIdx: 1,
     lastStepIdx: 0,
+    lastExecMetaIdx: -1,
   })
   db.prepare(
     'INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)',
@@ -685,4 +691,102 @@ test('classifyStepErrorPayload classifies 5xx/UNAVAILABLE server errors and shor
   )
   assert.equal(longQuota?.kind, 'quota')
   assert.equal(longQuota?.code, 'QUOTA')
+})
+
+test('truncateSessionDb truncates steps, gen_metadata, and executor_metadata atomically and fails closed on invalid input', (t) => {
+  const home = makeTempHome(t)
+  const convDir = join(home, 'agy', 'conversations')
+  mkdirSync(convDir, { recursive: true })
+  const dbPath = join(convDir, 'forked-1.db')
+  const db = new DatabaseSync(dbPath)
+  db.exec(`
+    PRAGMA journal_mode=WAL;
+    CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL, step_payload blob);
+    CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
+    CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
+  `)
+  for (let i = 0; i < 6; i++) {
+    db.prepare('INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)').run(i, 15, Buffer.from(`s${i}`))
+  }
+  for (let i = 0; i < 4; i++) {
+    db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(i, Buffer.from(`g${i}`))
+  }
+  for (let i = 0; i < 3; i++) {
+    db.prepare('INSERT INTO executor_metadata (idx, data) VALUES (?, ?)').run(i, Buffer.from(`e${i}`))
+  }
+  db.close()
+
+  assert.deepEqual(readSessionCursors(home, 'forked-1'), {
+    nextMetaIdx: 4,
+    lastStepIdx: 5,
+    lastExecMetaIdx: 2,
+  })
+
+  // Reject negative/out-of-range cursors and missing DBs fail-closed.
+  assert.equal(
+    truncateSessionDb(home, 'forked-1', { lastStepIdx: -2, lastGenMetaIdx: 1, lastExecMetaIdx: 0 }),
+    false,
+  )
+  assert.equal(
+    truncateSessionDb(home, 'missing', { lastStepIdx: 1, lastGenMetaIdx: 0, lastExecMetaIdx: 0 }),
+    false,
+  )
+  assert.equal(
+    truncateSessionDb(home, '../escape', { lastStepIdx: 1, lastGenMetaIdx: 0, lastExecMetaIdx: 0 }),
+    false,
+  )
+
+  // Truncate back to inclusive checkpoint cursors.
+  assert.equal(
+    truncateSessionDb(home, 'forked-1', { lastStepIdx: 2, lastGenMetaIdx: 1, lastExecMetaIdx: 0 }),
+    true,
+  )
+  assert.deepEqual(readSessionCursors(home, 'forked-1'), {
+    nextMetaIdx: 2,
+    lastStepIdx: 2,
+    lastExecMetaIdx: 0,
+  })
+})
+
+test('pruneStaleSessionArtifacts removes only aged session DBs and preserves recent sessions and conversation_summaries.db', (t) => {
+  const home = makeTempHome(t)
+  const convDir = join(home, 'agy', 'conversations')
+  const brainOld = join(home, 'agy', 'brain', 'old-sess')
+  const brainNew = join(home, 'agy', 'brain', 'new-sess')
+  const annDir = join(home, 'agy', 'annotations')
+  mkdirSync(convDir, { recursive: true })
+  mkdirSync(brainOld, { recursive: true })
+  mkdirSync(brainNew, { recursive: true })
+  mkdirSync(annDir, { recursive: true })
+
+  const oldDb = join(convDir, 'old-sess.db')
+  const newDb = join(convDir, 'new-sess.db')
+  const summariesDb = join(home, 'agy', 'conversation_summaries.db')
+  writeFileSync(oldDb, 'old')
+  writeFileSync(`${oldDb}-wal`, 'old-wal')
+  writeFileSync(join(brainOld, 'note.md'), 'old')
+  writeFileSync(join(annDir, 'old-sess.pbtxt'), 'old')
+  writeFileSync(newDb, 'new')
+  writeFileSync(join(brainNew, 'note.md'), 'new')
+  writeFileSync(join(annDir, 'new-sess.pbtxt'), 'new')
+  writeFileSync(summariesDb, 'summaries')
+
+  const nowMs = Date.now()
+  const tenDaysAgo = new Date(nowMs - 10 * 24 * 60 * 60 * 1000)
+  const oneHourAgo = new Date(nowMs - 60 * 60 * 1000)
+  utimesSync(oldDb, tenDaysAgo, tenDaysAgo)
+  utimesSync(`${oldDb}-wal`, tenDaysAgo, tenDaysAgo)
+  utimesSync(newDb, oneHourAgo, oneHourAgo)
+  utimesSync(summariesDb, tenDaysAgo, tenDaysAgo)
+
+  pruneStaleSessionArtifacts(home, 7 * 24 * 60 * 60 * 1000, nowMs)
+
+  assert.equal(existsSync(oldDb), false)
+  assert.equal(existsSync(`${oldDb}-wal`), false)
+  assert.equal(existsSync(brainOld), false)
+  assert.equal(existsSync(join(annDir, 'old-sess.pbtxt')), false)
+  assert.equal(existsSync(newDb), true)
+  assert.equal(existsSync(brainNew), true)
+  assert.equal(existsSync(join(annDir, 'new-sess.pbtxt')), true)
+  assert.equal(existsSync(summariesDb), true)
 })

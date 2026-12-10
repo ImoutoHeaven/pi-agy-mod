@@ -47,9 +47,10 @@ with a streamlined TypeScript ACP extension (`src/`, `index.ts`).
 13. `no-mcp-desc-prefix.json`: Skips the `This is a tool from the %s MCP server.\n%s` prefix branch in `tools.newMcpAppTool`, `mcp.newToolCallerWithInstance`, and `tools.NewMcpToolConverter`.
 14. `no-mcp-prefix.json`: Short-circuits `mcpcore.GetMcpToolNameWithPrefix` to return the raw `toolName` directly.
 15. `no-mcp-timeout.json`: Clears the 180 s default in `mcpcore.(*McpClientSessionInstance).callToolMCP` and raises `mcp.(*McpManager).withTimeout` fallback to 3600 s.
-16. `no-retry-notices.json`: NOPs `appendErrorStep` in `core.(*Machine).completeModelError` and clears retry notice text in `core.resolveModelOutput`.
-17. `no-step-truncation.json`: Short-circuits `chatconverters.(*TrajectoryChatConverter).getMaxTokensForStep` to return `0`.
-18. `no-tool-summary.json`: Short-circuits `tooldecorators.augmentParameterSchema` to return `(rawSchema, false)` and `tooldecorators.AddIntentFieldsToSchema` to return `(schema, nil)` without injecting `toolSummary`.
+16. `no-restart-notice.json`: Short-circuits `cortex.(*CascadeManager).sendRecoveryMessage` with `ret` so `session/resume` never injects a synthetic `step_type = 101` (`CORTEX_STEP_TYPE_SYSTEM_MESSAGE`) server-restart notice into the trajectory.
+17. `no-retry-notices.json`: NOPs `appendErrorStep` in `core.(*Machine).completeModelError` and clears retry notice text in `core.resolveModelOutput`.
+18. `no-step-truncation.json`: Short-circuits `chatconverters.(*TrajectoryChatConverter).getMaxTokensForStep` to return `0`.
+19. `no-tool-summary.json`: Short-circuits `tooldecorators.augmentParameterSchema` to return `(rawSchema, false)` and `tooldecorators.AddIntentFieldsToSchema` to return `(schema, nil)` without injecting `toolSummary`.
 
 ## ACP transport, replay, and tool execution
 
@@ -89,11 +90,15 @@ with a streamlined TypeScript ACP extension (`src/`, `index.ts`).
   an advertised tool after an MCP handshake with `kind` absent or `'other'`, plus
   the narrow identity-less empty-input `kind === 'other'` probe after an MCP
   handshake.
-- **Read-only SQLite inspection (`src/session-db.ts`):** On `end_turn` and
-  `refusal`, inspects the session-scoped `conversations/<id>.db` (`step_type = 17`
-  vs `15`) to surface hidden API errors (`CONTEXT_WINDOW_EXCEEDED`, `QUOTA`,
-  `RATE_LIMIT`, `AUTH`, `SERVER`, `INVALID_REQUEST`, `UNKNOWN_MODEL`, and
-  `thinking.signature` rebuilds) while rejecting symlinked DBs/sidecars.
+- **SQLite telemetry, truncation, and checkpoint-backed fork/revert/resume (`src/session-db.ts`):**
+  On `end_turn` and `refusal`, inspects the session-scoped `conversations/<id>.db`
+  (`step_type = 17` vs `15`) to surface hidden API errors (`CONTEXT_WINDOW_EXCEEDED`,
+  `QUOTA`, `RATE_LIMIT`, `AUTH`, `SERVER`, `INVALID_REQUEST`, `UNKNOWN_MODEL`,
+  and `thinking.signature` rebuilds) while rejecting symlinked DBs/sidecars.
+  For checkpoint-backed fork, revert, and resume, `truncateSessionDb` truncates
+  closed offline forked DBs back to the checkpoint's step and metadata cursors
+  before `session/resume`, and `pruneStaleSessionArtifacts` ages out orphaned
+  artifacts without touching active or checkpointed sessions.
 - **Usage normalization (`src/turn.ts`):** `toTokenUsage()` scales cumulative
   multi-step prompt buckets proportionally to single-call occupancy
   (`usage_update.used`, then `gen_metadata.estimated_tokens_used`, then

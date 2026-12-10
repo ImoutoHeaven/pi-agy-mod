@@ -1,10 +1,12 @@
 /**
  * Process, session, and conversation orchestration for the Antigravity ACP
  * provider, aligned with `agy-doorstop` native patches (`auto-approve-tools`,
- * `context-1m`, `no-autoupdate`, `no-builtin-tools`, `no-checkpoint`,
+ * `context-1m`, `enable-local-plugins`, `no-agent-fallback`, `no-autoupdate`,
+ * `no-builtin-tools`, `no-checkpoint`, `no-customization-truncation`,
  * `no-dynamic-reminders`, `no-error-chunks`, `no-internal-retry`,
- * `no-lazy-mcp`, `no-mcp-prefix`, `no-mcp-timeout`, `no-retry-notices`,
- * `no-step-truncation`).
+ * `no-lazy-mcp`, `no-mcp-desc-prefix`, `no-mcp-prefix`, `no-mcp-timeout`,
+ * `no-restart-notice`, `no-retry-notices`, `no-step-truncation`,
+ * `no-tool-summary`).
  * @module pi-agy-acp/runtime
  */
 
@@ -24,6 +26,8 @@ import {
   type AcpPermissionOutcome,
   type AcpPermissionRequest,
   type AcpPromptResult,
+  type AcpSessionListener,
+  type AcpSessionResult,
   type AcpSessionUpdate,
   type AcpSpawner,
 } from './acp-process.ts'
@@ -93,6 +97,8 @@ import {
   readSessionCursors,
   readSessionTurnData,
   removeSessionArtifacts,
+  resolveSessionDbPath,
+  truncateSessionDb,
   type HiddenTurnError,
 } from './session-db.ts'
 import {
@@ -115,6 +121,7 @@ const STARTUP_TIMEOUT_MS = 120_000
 const SESSION_TIMEOUT_MS = 120_000
 const STEER_ACK_TIMEOUT_MS = 2_000
 const MAX_RETRY_COOLDOWN_MS = 90_000
+const STALE_ARTIFACT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
 const HARNESS_BANNER_SAMPLE_LIMIT = 1_024
 const HARNESS_ERROR_BANNER_RE = /^\s*⚠\s+\S[\s\S]*$/
 
@@ -194,6 +201,108 @@ type DeltaResolution =
   | { readonly kind: 'messages'; readonly messages: readonly RequestMessage[] }
   | { readonly kind: 'continuation' }
 
+/** Serializable checkpoint captured at a clean settled turn for cached fork/revert/resume. */
+export interface SessionCheckpoint {
+  readonly version: 1
+  readonly acpSessionId: string
+  readonly lastStepIdx: number
+  readonly lastGenMetaIdx: number
+  readonly lastExecMetaIdx: number
+  readonly systemHash: string
+  readonly knownIds: readonly string[]
+  readonly issuedIds: readonly string[]
+  readonly advertisedTools: readonly BridgeTool[]
+  readonly knownTools?: Readonly<Record<string, string>>
+  readonly model?: string
+  readonly effort?: Effort
+  readonly hasHistory: boolean
+}
+
+/** Validate an untrusted persisted checkpoint payload; returns `undefined` when invalid. */
+export function parseSessionCheckpoint(
+  raw: unknown,
+): SessionCheckpoint | undefined {
+  if (!isRecord(raw) || raw.version !== 1) return undefined
+  if (typeof raw.acpSessionId !== 'string' || raw.acpSessionId.length === 0)
+    return undefined
+  if (
+    typeof raw.lastStepIdx !== 'number' ||
+    !Number.isSafeInteger(raw.lastStepIdx) ||
+    raw.lastStepIdx < 0
+  ) {
+    return undefined
+  }
+  if (
+    typeof raw.lastGenMetaIdx !== 'number' ||
+    !Number.isSafeInteger(raw.lastGenMetaIdx) ||
+    raw.lastGenMetaIdx < -1
+  ) {
+    return undefined
+  }
+  if (
+    typeof raw.lastExecMetaIdx !== 'number' ||
+    !Number.isSafeInteger(raw.lastExecMetaIdx) ||
+    raw.lastExecMetaIdx < -1
+  ) {
+    return undefined
+  }
+  if (typeof raw.systemHash !== 'string' || raw.systemHash.length === 0)
+    return undefined
+  if (
+    !Array.isArray(raw.knownIds) ||
+    !raw.knownIds.every((id) => typeof id === 'string')
+  ) {
+    return undefined
+  }
+  if (
+    !Array.isArray(raw.issuedIds) ||
+    !raw.issuedIds.every((id) => typeof id === 'string')
+  ) {
+    return undefined
+  }
+  if (
+    !Array.isArray(raw.advertisedTools) ||
+    !raw.advertisedTools.every(
+      (t) =>
+        isRecord(t) &&
+        typeof t.name === 'string' &&
+        typeof t.description === 'string' &&
+        isRecord(t.inputSchema),
+    )
+  ) {
+    return undefined
+  }
+  if (typeof raw.hasHistory !== 'boolean') return undefined
+  let knownTools: Record<string, string> | undefined
+  if (raw.knownTools !== undefined) {
+    if (!isRecord(raw.knownTools)) return undefined
+    knownTools = {}
+    for (const [k, v] of Object.entries(raw.knownTools)) {
+      if (typeof v !== 'string') return undefined
+      knownTools[k] = v
+    }
+  }
+  const model = typeof raw.model === 'string' ? raw.model : undefined
+  const effort = asEffort(
+    typeof raw.effort === 'string' ? raw.effort : undefined,
+  )
+  return {
+    version: 1,
+    acpSessionId: raw.acpSessionId,
+    lastStepIdx: raw.lastStepIdx,
+    lastGenMetaIdx: raw.lastGenMetaIdx,
+    lastExecMetaIdx: raw.lastExecMetaIdx,
+    systemHash: raw.systemHash,
+    knownIds: [...raw.knownIds],
+    issuedIds: [...raw.issuedIds],
+    advertisedTools: raw.advertisedTools as BridgeTool[],
+    ...(knownTools !== undefined ? { knownTools } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(effort !== undefined ? { effort } : {}),
+    hasHistory: raw.hasHistory,
+  }
+}
+
 interface Conversation {
   readonly key: string
   session: LiveSession | undefined
@@ -205,6 +314,8 @@ interface Conversation {
   issuedIds: Set<string>
   turn: AcpTurn | undefined
   needsRebuild: boolean
+  poisonedSignature: boolean
+  lastCleanCheckpoint: SessionCheckpoint | undefined
   lastUsedMs: number
   idleMs: number
 }
@@ -241,6 +352,8 @@ export class AntigravityRuntime {
   private warmupPromise: Promise<void> | undefined
   private readonly conversations = new Map<string, Conversation>()
   private readonly resumableSessions = new Map<string, ResumableSession>()
+  private readonly stagedCheckpoints = new Map<string, SessionCheckpoint>()
+  private readonly checkpointedAcpIds = new Set<string>()
   private readonly tenants = new Map<string, TenantBinding>()
   private readonly modelCooldownUntilMs = new Map<string, number>()
   private readonly mutex = new KeyedMutex()
@@ -415,6 +528,30 @@ export class AntigravityRuntime {
     }
   }
 
+  captureCheckpoint(sessionId: string): SessionCheckpoint | undefined {
+    const conv = this.conversations.get(sessionId)
+    if (!conv) return undefined
+    const cp = this.buildCheckpoint(conv)
+    if (cp !== undefined) {
+      conv.lastCleanCheckpoint = cp
+      this.checkpointedAcpIds.add(cp.acpSessionId)
+    }
+    return cp
+  }
+
+  stageCheckpoint(
+    sessionId: string,
+    checkpoint: SessionCheckpoint | undefined,
+  ): void {
+    if (!sessionId) return
+    if (checkpoint === undefined) {
+      this.stagedCheckpoints.delete(sessionId)
+      return
+    }
+    this.stagedCheckpoints.set(sessionId, checkpoint)
+    this.checkpointedAcpIds.add(checkpoint.acpSessionId)
+  }
+
   hasOtherConversations(sessionId: string): boolean {
     for (const key of this.conversations.keys()) {
       if (key !== sessionId) return true
@@ -425,46 +562,74 @@ export class AntigravityRuntime {
     return false
   }
 
-  async resetConversation(sessionId: string): Promise<void> {
+  async resetConversation(
+    sessionId: string,
+    options?: { preserveArtifacts?: boolean },
+  ): Promise<void> {
     if (!sessionId) {
-      await this.resetConversations()
+      await this.resetConversations(options)
       return
     }
+    const preserve = options?.preserveArtifacts === true
     const release = await this.mutex.acquire(sessionId)
     try {
-      this.dropResumableSession(sessionId)
+      this.stagedCheckpoints.delete(sessionId)
+      if (preserve) {
+        this.resumableSessions.delete(sessionId)
+      } else {
+        this.dropResumableSession(sessionId, true)
+      }
       const conv = this.conversations.get(sessionId)
       if (!conv) return
       const sid = conv.session?.sessionId
       const proc = conv.session?.process
-      if (conv.turn?.isActive && sid && proc?.alive) {
+      const staleTurn = conv.turn
+      const wasActive = staleTurn?.isActive === true
+      if (wasActive && sid && proc?.alive) {
         proc.cancel(sid)
       }
-      conv.turn?.abandon('Session reset.')
+      staleTurn?.abandon('Session reset.')
       conv.turn = undefined
+      if (wasActive && staleTurn !== undefined) {
+        await settleWithTimeout(staleTurn.promptSettled.promise, 5_000)
+      }
       this.clearSession(conv)
       this.resetConversationTracking(conv, { clearSystemHash: true })
+      conv.lastCleanCheckpoint = undefined
       this.conversations.delete(sessionId)
       if (sid && proc?.alive) await proc.closeSession(sid).catch(() => {})
-      if (sid) removeSessionArtifacts(this.home, sid)
+      if (sid && !preserve) {
+        removeSessionArtifacts(this.home, sid)
+        this.checkpointedAcpIds.delete(sid)
+      }
     } finally {
       release()
     }
   }
 
-  async resetConversations(): Promise<void> {
+  async resetConversations(options?: {
+    preserveArtifacts?: boolean
+  }): Promise<void> {
+    const preserve = options?.preserveArtifacts === true
     this.modelCooldownUntilMs.clear()
-    this.clearResumableSessions()
+    this.stagedCheckpoints.clear()
+    if (preserve) {
+      this.resumableSessions.clear()
+    } else {
+      this.clearResumableSessions(true)
+    }
     const keys = [...this.conversations.keys()]
-    await Promise.all(keys.map((key) => this.resetConversation(key)))
+    await Promise.all(keys.map((key) => this.resetConversation(key, options)))
   }
 
-  async dispose(): Promise<void> {
+  async dispose(options?: { preserveArtifacts?: boolean }): Promise<void> {
     if (this.disposal !== undefined) return this.disposal
+    const preserve = options?.preserveArtifacts === true
     this.lifecycle = 'disposing'
     this.shutdown.abort()
     this.stopSweeper()
     this.modelCooldownUntilMs.clear()
+    this.stagedCheckpoints.clear()
     const work = (async () => {
       const sidsToClean: string[] = []
       for (const conv of this.conversations.values()) {
@@ -484,8 +649,13 @@ export class AntigravityRuntime {
       if (proc) await proc.stopAndWait()
       if (startingProc && startingProc !== proc) await startingProc.stopAndWait()
       await this.bridge.close()
-      this.clearResumableSessions()
-      for (const sid of sidsToClean) removeSessionArtifacts(this.home, sid)
+      if (preserve) {
+        this.resumableSessions.clear()
+      } else {
+        this.clearResumableSessions(true)
+        for (const sid of sidsToClean) removeSessionArtifacts(this.home, sid)
+      }
+      this.checkpointedAcpIds.clear()
       unregisterHomePid(this.home)
       this.state = 'idle'
       this.lifecycle = 'disposed'
@@ -507,6 +677,7 @@ export class AntigravityRuntime {
     let turnRef: AcpTurn | undefined
     let chosenEffort: Effort = this.host.config.defaultEffort
     let currentHistoryIds: string[] | undefined
+    let handedOffToolCalls = false
     const attempt = {
       priorKnownIds: undefined as string[] | undefined,
       priorKnownTools: undefined as Map<string, string> | undefined,
@@ -698,7 +869,7 @@ export class AntigravityRuntime {
                   )
               if (resumeDelta === undefined) {
                 this.resumableSessions.delete(key)
-                removeSessionArtifacts(this.home, resumable.sessionId)
+                this.removeUncheckpointedArtifacts(resumable.sessionId)
               } else {
                 await this.ensureCapacity(key)
                 try {
@@ -718,16 +889,43 @@ export class AntigravityRuntime {
             }
           }
 
+          let activeProc = proc
           let blocks: AcpPromptBlock[]
           if (delta === undefined) {
-            blocks = await this.openFreshSessionBlocks(
-              conv,
-              key,
-              tools,
-              proc,
-              split,
-              systemHash,
-            )
+            const staged = this.stagedCheckpoints.get(key)
+            if (staged !== undefined) this.stagedCheckpoints.delete(key)
+            const candidate =
+              staged ??
+              (!conv.poisonedSignature ? conv.lastCleanCheckpoint : undefined)
+            const restored =
+              candidate !== undefined
+                ? await this.restoreFromCheckpoint(
+                    conv,
+                    candidate,
+                    tools,
+                    proc,
+                    split,
+                    systemHash,
+                    historyIds,
+                  )
+                : undefined
+            if (restored !== undefined) {
+              attempt.usedDeltaSession = true
+              attempt.priorKnownTools = restored.priorKnownTools
+              blocks = restored.blocks
+            } else {
+              const freshProc = proc.alive ? proc : await this.ensureProcess()
+              if (freshProc !== proc) await this.bridge.start()
+              activeProc = freshProc
+              blocks = await this.openFreshSessionBlocks(
+                conv,
+                key,
+                tools,
+                freshProc,
+                split,
+                systemHash,
+              )
+            }
           } else {
             attempt.usedDeltaSession = true
             attempt.retryingParkedDelivery = delta.kind === 'continuation'
@@ -742,7 +940,7 @@ export class AntigravityRuntime {
             }
           }
 
-          pendingSegment = { proc, session: conv.session!, blocks }
+          pendingSegment = { proc: activeProc, session: conv.session!, blocks }
         }
 
         const startSegment = async (
@@ -836,7 +1034,6 @@ export class AntigravityRuntime {
           return { handedOff, outcome: stepOutcome }
         }
 
-        let handedOffToolCalls = false
         try {
           if (pendingSegment !== undefined) {
             const turn = await startSegment(
@@ -977,6 +1174,21 @@ export class AntigravityRuntime {
             }
           }
           if (conv.turn && !conv.turn.isActive) conv.turn = undefined
+          if (
+            outcome === 'completed' &&
+            !handedOffToolCalls &&
+            !ephemeral &&
+            !conv.needsRebuild &&
+            conv.failedTurn === undefined &&
+            conv.session !== undefined &&
+            conv.turn === undefined
+          ) {
+            const cp = this.buildCheckpoint(conv)
+            if (cp !== undefined) {
+              conv.lastCleanCheckpoint = cp
+              this.checkpointedAcpIds.add(cp.acpSessionId)
+            }
+          }
           if (ephemeral && conv.turn === undefined) {
             const sid = conv.session?.sessionId
             const proc = conv.session?.process
@@ -1078,6 +1290,9 @@ export class AntigravityRuntime {
     })
     if (hidden !== undefined) {
       if (hidden.needsRebuild) conv.needsRebuild = true
+      if (hidden.kind === 'invalid_thinking_signature') {
+        conv.poisonedSignature = true
+      }
       this.recordRetryCooldown(session.model, hidden)
       throw toHiddenLlmError(hidden)
     }
@@ -1170,7 +1385,7 @@ export class AntigravityRuntime {
           `runtime: session/resume failed for ${resumable.sessionId} (${error.message}); falling back to session/new`,
         )
         this.clearSession(conv)
-        removeSessionArtifacts(this.home, resumable.sessionId)
+        this.removeUncheckpointedArtifacts(resumable.sessionId)
         return false
       }
       throw error
@@ -1201,16 +1416,225 @@ export class AntigravityRuntime {
     }
     conv.systemHash = systemHash
     conv.needsRebuild = false
+    conv.poisonedSignature = false
+    conv.lastCleanCheckpoint = undefined
     return replayPrompt(history, input)
   }
 
-  private async establishSession(
+  private buildCheckpoint(conv: Conversation): SessionCheckpoint | undefined {
+    const session = conv.session
+    if (
+      session === undefined ||
+      conv.inUse ||
+      conv.turn?.isActive ||
+      conv.needsRebuild ||
+      conv.failedTurn !== undefined ||
+      conv.systemHash === undefined ||
+      conv.knownIds === undefined
+    ) {
+      return undefined
+    }
+    const cursors = readSessionCursors(this.home, session.sessionId)
+    if (cursors === null || cursors.lastStepIdx < 0) return undefined
+    return {
+      version: 1,
+      acpSessionId: session.sessionId,
+      lastStepIdx: cursors.lastStepIdx,
+      lastGenMetaIdx: cursors.nextMetaIdx - 1,
+      lastExecMetaIdx: cursors.lastExecMetaIdx,
+      systemHash: conv.systemHash,
+      knownIds: [...conv.knownIds],
+      issuedIds: [...conv.issuedIds],
+      advertisedTools: session.advertisedTools,
+      knownTools: Object.fromEntries(session.knownTools),
+      ...(session.model !== undefined ? { model: session.model } : {}),
+      ...(session.effort !== undefined ? { effort: session.effort } : {}),
+      hasHistory: session.hasHistory,
+    }
+  }
+
+  private async restoreFromCheckpoint(
     conv: Conversation,
+    checkpoint: SessionCheckpoint,
     tools: readonly BridgeTool[],
     proc: AcpProcess,
-    system?: string,
-    resumable?: ResumableSession,
-    hasHistory = resumable?.hasHistory ?? false,
+    split: ReturnType<typeof splitSystem>,
+    systemHash: string,
+    historyIds: readonly string[],
+  ): Promise<
+    { blocks: AcpPromptBlock[]; priorKnownTools: Map<string, string> } | undefined
+  > {
+    if (checkpoint.systemHash !== systemHash) return undefined
+    if (!hasPrefix(historyIds, checkpoint.knownIds)) return undefined
+    if (resolveSessionDbPath(this.home, checkpoint.acpSessionId).kind !== 'ok') {
+      return undefined
+    }
+    const cpIssued = new Set(checkpoint.issuedIds)
+    let rest = split.messages.slice(checkpoint.knownIds.length)
+    let skip = 0
+    while (
+      skip < rest.length &&
+      this.isOwn(cpIssued, rest[skip] as RequestMessage)
+    ) {
+      const msg = rest[skip] as RequestMessage
+      skip++
+      if (
+        this.isOwnAssistant(msg) &&
+        !msg.content.some((b) => b.type === 'tool-call')
+      ) {
+        break
+      }
+    }
+    rest = rest.slice(skip)
+    if (rest.length === 0) return undefined
+
+    let blocks: AcpPromptBlock[]
+    if (rest.every((m) => m.role === 'user' || m.role === 'system')) {
+      blocks = inputPrompt(rest)
+    } else {
+      const { history: tailHistory, input: tailInput } =
+        splitTrailingInput(rest)
+      blocks = replayPrompt(tailHistory, tailInput)
+      if (!checkpoint.hasHistory) {
+        blocks.unshift({
+          type: 'text',
+          text: 'The <conversation_history> block below summarizes the interrupted attempt after your last completed turn; continue from the latest user input.\n\n',
+        })
+      }
+    }
+
+    await this.ensureCapacity(conv.key)
+    let forkedSid: string | undefined
+    try {
+      this.resumableSessions.delete(conv.key)
+      const advertisedTools = checkpoint.advertisedTools
+      const advertisedToolDigests = new Map(
+        advertisedTools.map((t) => [t.name, digest(t)]),
+      )
+      const knownTools =
+        checkpoint.knownTools !== undefined
+          ? new Map(Object.entries(checkpoint.knownTools))
+          : new Map(advertisedToolDigests)
+
+      await this.openSessionWithTenant(conv, proc, {
+        system: split.system,
+        hasHistory: checkpoint.hasHistory,
+        advertisedTools,
+        advertisedToolDigests,
+        knownTools,
+        excludeSid: checkpoint.acpSessionId,
+        fallbackModel: checkpoint.model,
+        fallbackEffort: checkpoint.effort,
+        metaFloorIdx: checkpoint.lastGenMetaIdx + 1,
+        open: async ({ cwd, mcpServers, _meta, listener }) => {
+          const forked = await proc.forkSession(
+            {
+              sessionId: checkpoint.acpSessionId,
+              cwd,
+              mcpServers,
+              _meta,
+            },
+            listener,
+            SESSION_TIMEOUT_MS,
+          )
+          if (
+            !forked.sessionId ||
+            forked.sessionId === checkpoint.acpSessionId
+          ) {
+            throw new Error(
+              'session/fork returned invalid or unchanged sessionId',
+            )
+          }
+          forkedSid = forked.sessionId
+          const forkedCursors = readSessionCursors(this.home, forkedSid)
+          if (
+            forkedCursors === null ||
+            forkedCursors.lastStepIdx < checkpoint.lastStepIdx
+          ) {
+            throw new Error('Forked session DB is missing or incomplete')
+          }
+          const needsTruncate =
+            forkedCursors.lastStepIdx > checkpoint.lastStepIdx ||
+            forkedCursors.nextMetaIdx - 1 > checkpoint.lastGenMetaIdx ||
+            forkedCursors.lastExecMetaIdx > checkpoint.lastExecMetaIdx
+          if (!needsTruncate) return forked
+          const closed = await proc.closeSession(forkedSid)
+          if (!closed) {
+            throw new Error('Failed to close forked session before truncation')
+          }
+          if (!truncateSessionDb(this.home, forkedSid, checkpoint)) {
+            throw new Error(`Failed to truncate forked session DB ${forkedSid}`)
+          }
+          return proc.resumeSession(
+            {
+              sessionId: forkedSid,
+              cwd,
+              mcpServers,
+              _meta,
+            },
+            listener,
+            SESSION_TIMEOUT_MS,
+          )
+        },
+      })
+
+      conv.systemHash = checkpoint.systemHash
+      conv.knownIds = [...checkpoint.knownIds]
+      conv.failedTurn = undefined
+      conv.issuedIds = new Set(checkpoint.issuedIds)
+      conv.needsRebuild = false
+      conv.poisonedSignature = false
+      conv.lastCleanCheckpoint = checkpoint
+
+      const priorKnownTools = new Map(conv.session!.knownTools)
+      const toolDelta = consumeToolDelta(conv.session!, tools)
+      if (toolDelta.length > 0) {
+        blocks.unshift({ type: 'text', text: `${toolDelta}\n\n` })
+      }
+      return { blocks, priorKnownTools }
+    } catch (error) {
+      if (forkedSid !== undefined && forkedSid !== checkpoint.acpSessionId) {
+        if (proc.alive) await proc.closeSession(forkedSid).catch(() => {})
+        removeSessionArtifacts(this.home, forkedSid)
+      }
+      this.host.log.warn(
+        `runtime: checkpoint restore failed for ${checkpoint.acpSessionId} (${error instanceof Error ? error.message : String(error)}); falling back to session/new`,
+      )
+      return undefined
+    } finally {
+      this.pendingSessionSlots.delete(conv.key)
+    }
+  }
+
+  private async openSessionWithTenant(
+    conv: Conversation,
+    proc: AcpProcess,
+    options: {
+      system?: string
+      hasHistory: boolean
+      advertisedTools: readonly BridgeTool[]
+      advertisedToolDigests: Map<string, string>
+      knownTools: Map<string, string>
+      excludeSid?: string
+      fallbackModel?: string
+      fallbackEffort?: Effort
+      metaFloorIdx: number | null
+      open: (ctx: {
+        cwd: string
+        mcpServers: {
+          type: 'http'
+          name: string
+          url: string
+          headers: { name: string; value: string }[]
+        }[]
+        _meta: {
+          antigravity: {
+            systemPrompt: { append: string }
+          }
+        }
+        listener: AcpSessionListener
+      }) => Promise<AcpSessionResult>
+    },
   ): Promise<void> {
     try {
       syncOAuthToken(this.home)
@@ -1219,54 +1643,43 @@ export class AntigravityRuntime {
         `runtime: OAuth token sync skipped: ${error instanceof Error ? error.message : String(error)}`,
       )
     }
-    if (resumable === undefined) this.dropResumableSession(conv.key)
     const oldSid = conv.session?.sessionId
     const oldProc = conv.session?.process
     this.clearSession(conv)
     if (oldSid !== undefined) {
       if (oldProc?.alive) await oldProc.closeSession(oldSid).catch(() => {})
-      removeSessionArtifacts(this.home, oldSid)
+      if (oldSid !== options.excludeSid) {
+        this.removeUncheckpointedArtifacts(oldSid)
+      }
     }
-    // On session/resume, keep the original frozen tool list so tools/list never
-    // mutates the cached prefix; dormant tool changes travel via consumeToolDelta().
-    const advertisedTools =
-      resumable !== undefined ? resumable.advertisedTools : tools
-    const advertisedToolDigests =
-      resumable !== undefined
-        ? new Map(resumable.advertisedToolDigests)
-        : new Map(tools.map((t) => [t.name, digest(t)]))
-    const knownTools =
-      resumable !== undefined
-        ? new Map(resumable.knownTools)
-        : new Map(advertisedToolDigests)
+
     const tenantKey = randomBytes(16).toString('hex')
     const tenantSecret = randomBytes(24).toString('hex')
     this.tenants.set(tenantKey, {
       conv,
       secret: tenantSecret,
-      advertisedTools,
+      advertisedTools: options.advertisedTools,
       mcpSeen: false,
     })
-    const params = {
-      ...(resumable !== undefined ? { sessionId: resumable.sessionId } : {}),
-      cwd: this.preflight?.workspace ?? this.home,
-      mcpServers: [
-        {
-          type: 'http',
-          name: MCP_SERVER_NAME,
-          url: `${this.bridge.url}/${tenantKey}`,
-          headers: [{ name: 'Authorization', value: `Bearer ${tenantSecret}` }],
-        },
-      ],
-      _meta: {
-        antigravity: {
-          systemPrompt: {
-            append: bridgeSystemPrompt(system, { hasHistory }),
-          },
+    const cwd = this.preflight?.workspace ?? this.home
+    const mcpServers = [
+      {
+        type: 'http' as const,
+        name: MCP_SERVER_NAME,
+        url: `${this.bridge.url}/${tenantKey}`,
+        headers: [{ name: 'Authorization', value: `Bearer ${tenantSecret}` }],
+      },
+    ]
+    const _meta = {
+      antigravity: {
+        systemPrompt: {
+          append: bridgeSystemPrompt(options.system, {
+            hasHistory: options.hasHistory,
+          }),
         },
       },
     }
-    const listener = {
+    const listener: AcpSessionListener = {
       onUpdate: (update: AcpSessionUpdate) => {
         const session = conv.session
         if (!session || session.tenantKey !== tenantKey) return
@@ -1286,41 +1699,87 @@ export class AntigravityRuntime {
           ? this.answerPermission(conv, request)
           : ({ outcome: 'cancelled' } as const),
     }
-    let created
+
+    let active: AcpSessionResult
     try {
-      created =
-        resumable !== undefined
-          ? await proc.resumeSession(params, listener, SESSION_TIMEOUT_MS)
-          : await proc.newSession(params, listener, SESSION_TIMEOUT_MS)
+      active = await options.open({ cwd, mcpServers, _meta, listener })
     } catch (error) {
       this.tenants.delete(tenantKey)
+      this.bridge.forgetTenant(tenantKey)
       throw error
     }
+
     if (
       this.catalog.observe(
-        created.configOptions,
-        created.models?.availableModels,
-        created._meta?.antigravity?.tier,
+        active.configOptions,
+        active.models?.availableModels,
+        active._meta?.antigravity?.tier,
       )
     ) {
       this.host.onModelsChanged()
     }
-    const modelOption = findConfigOption(created.configOptions, 'model')
-    const levelOption = findConfigOption(created.configOptions, 'thought_level')
+    const modelOption = findConfigOption(active.configOptions, 'model')
+    const levelOption = findConfigOption(active.configOptions, 'thought_level')
     conv.session = {
-      sessionId: created.sessionId,
+      sessionId: active.sessionId,
       process: proc,
       tenantKey,
-      configOptions: created.configOptions ?? [],
+      configOptions: active.configOptions ?? [],
+      advertisedTools: options.advertisedTools,
+      advertisedToolDigests: options.advertisedToolDigests,
+      knownTools: options.knownTools,
+      reportedToolCalls: new Map(),
+      model: modelOption?.currentValue ?? options.fallbackModel,
+      effort: asEffort(levelOption?.currentValue) ?? options.fallbackEffort,
+      metaFloorIdx: options.metaFloorIdx,
+      hasHistory: options.hasHistory,
+    }
+  }
+
+  private async establishSession(
+    conv: Conversation,
+    tools: readonly BridgeTool[],
+    proc: AcpProcess,
+    system?: string,
+    resumable?: ResumableSession,
+    hasHistory = resumable?.hasHistory ?? false,
+  ): Promise<void> {
+    if (resumable === undefined) this.dropResumableSession(conv.key)
+    // On session/resume, keep the original frozen tool list so tools/list never
+    // mutates the cached prefix; dormant tool changes travel via consumeToolDelta().
+    const advertisedTools =
+      resumable !== undefined ? resumable.advertisedTools : tools
+    const advertisedToolDigests =
+      resumable !== undefined
+        ? new Map(resumable.advertisedToolDigests)
+        : new Map(tools.map((t) => [t.name, digest(t)]))
+    const knownTools =
+      resumable !== undefined
+        ? new Map(resumable.knownTools)
+        : new Map(advertisedToolDigests)
+    await this.openSessionWithTenant(conv, proc, {
+      system,
+      hasHistory,
       advertisedTools,
       advertisedToolDigests,
       knownTools,
-      reportedToolCalls: new Map(),
-      model: modelOption?.currentValue ?? resumable?.model,
-      effort: asEffort(levelOption?.currentValue) ?? resumable?.effort,
+      fallbackModel: resumable?.model,
+      fallbackEffort: resumable?.effort,
       metaFloorIdx: resumable?.metaFloorIdx ?? 0,
-      hasHistory,
-    }
+      open: ({ cwd, mcpServers, _meta, listener }) => {
+        const params = {
+          ...(resumable !== undefined
+            ? { sessionId: resumable.sessionId }
+            : {}),
+          cwd,
+          mcpServers,
+          _meta,
+        }
+        return resumable !== undefined
+          ? proc.resumeSession(params, listener, SESSION_TIMEOUT_MS)
+          : proc.newSession(params, listener, SESSION_TIMEOUT_MS)
+      },
+    })
     if (resumable !== undefined) {
       conv.systemHash = resumable.systemHash
       conv.knownIds = [...resumable.knownIds]
@@ -1478,7 +1937,9 @@ export class AntigravityRuntime {
             this.process === undefined &&
             this.resumableSessions.size === 0 &&
             this.parkingCount === 0 &&
-            this.conversations.size === 0,
+            this.conversations.size === 0
+              ? { maxAgeMs: STALE_ARTIFACT_MAX_AGE_MS }
+              : false,
         },
       )
       const result: PreflightResult = {
@@ -1800,9 +2261,19 @@ export class AntigravityRuntime {
     issuedIds: ReadonlySet<string>,
     message: RequestMessage,
   ): boolean {
-    if (this.isOwnAssistant(message)) return true
+    if (this.isOwnAssistant(message)) {
+      return message.content.every(
+        (b) => b.type !== 'tool-call' || issuedIds.has(b.id),
+      )
+    }
     if (message.role === 'tool') return issuedIds.has(message.toolCallId)
     return false
+  }
+
+  private removeUncheckpointedArtifacts(sessionId: string): void {
+    if (!this.checkpointedAcpIds.has(sessionId)) {
+      removeSessionArtifacts(this.home, sessionId)
+    }
   }
 
   private snapshotResumable(conv: Conversation): ResumableSession | undefined {
@@ -1855,7 +2326,7 @@ export class AntigravityRuntime {
       ) {
         this.parkResumableSession(conv.key, resumable)
       } else if (sid) {
-        removeSessionArtifacts(this.home, sid)
+        this.removeUncheckpointedArtifacts(sid)
       }
     } finally {
       this.parkingCount--
@@ -1873,16 +2344,26 @@ export class AntigravityRuntime {
     }
   }
 
-  private dropResumableSession(key: string): void {
+  private dropResumableSession(key: string, force = false): void {
     const existing = this.resumableSessions.get(key)
     if (existing === undefined) return
     this.resumableSessions.delete(key)
-    removeSessionArtifacts(this.home, existing.sessionId)
+    if (force) {
+      removeSessionArtifacts(this.home, existing.sessionId)
+      this.checkpointedAcpIds.delete(existing.sessionId)
+    } else {
+      this.removeUncheckpointedArtifacts(existing.sessionId)
+    }
   }
 
-  private clearResumableSessions(): void {
+  private clearResumableSessions(force = false): void {
     for (const entry of this.resumableSessions.values()) {
-      removeSessionArtifacts(this.home, entry.sessionId)
+      if (force) {
+        removeSessionArtifacts(this.home, entry.sessionId)
+        this.checkpointedAcpIds.delete(entry.sessionId)
+      } else {
+        this.removeUncheckpointedArtifacts(entry.sessionId)
+      }
     }
     this.resumableSessions.clear()
   }
@@ -1895,6 +2376,7 @@ export class AntigravityRuntime {
     conv.failedTurn = undefined
     conv.issuedIds.clear()
     conv.needsRebuild = false
+    conv.poisonedSignature = false
     if (options?.clearSystemHash) conv.systemHash = undefined
   }
 
@@ -1912,6 +2394,8 @@ export class AntigravityRuntime {
         issuedIds: new Set(),
         turn: undefined,
         needsRebuild: false,
+        poisonedSignature: false,
+        lastCleanCheckpoint: undefined,
         lastUsedMs: this.monotonicNow(),
         idleMs: 0,
       }

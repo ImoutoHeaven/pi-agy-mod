@@ -629,6 +629,7 @@ test('provider registration is lazy, refresh respects context, and catalog chang
     assert.equal(warmups, 2)
     assert.equal(handlers.has('session_before_switch'), false)
     assert.equal(handlers.has('session_before_fork'), false)
+    assert.equal(handlers.has('session_before_tree'), false)
     const disposed = t.mock.method(
       AntigravityRuntime.prototype,
       'dispose',
@@ -1480,6 +1481,7 @@ test('readSessionContextMetadata reads WAL SQLite metadata safely and rejects sy
   assert.deepEqual(readSessionCursors(home, 'sess-1'), {
     nextMetaIdx: 4,
     lastStepIdx: -1,
+    lastExecMetaIdx: -1,
   })
   db.close()
 
@@ -1490,6 +1492,7 @@ test('readSessionContextMetadata reads WAL SQLite metadata safely and rejects sy
   assert.deepEqual(readSessionCursors(home, 'missing'), {
     nextMetaIdx: 0,
     lastStepIdx: -1,
+    lastExecMetaIdx: -1,
   })
   assert.equal(readSessionTurnData(home, '', { metaFloorIdx: 0 }), undefined)
   assert.equal(readSessionTurnData(home, '.', { metaFloorIdx: 0 }), undefined)

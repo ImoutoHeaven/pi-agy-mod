@@ -1,0 +1,9 @@
+{
+  "name": "no-restart-notice",
+  "enabled": true,
+  "symbol": "google3/third_party/jetski/cortex/cortex.(*CascadeManager).sendRecoveryMessage",
+  "match_mode": "offset",
+  "offset": 0,
+  "expected": "4c 8d 64 24 f0 4d 3b 66 10 0f 86",
+  "patch": "c3"
+}

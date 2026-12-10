@@ -323,6 +323,28 @@ export class AcpProcess {
   }
 
   /**
+   * Fork one persisted ACP session into a new independent session.
+   * @param params - `session/fork` parameters (must include source `sessionId`).
+   * @param listener - observer bound to the forked session id.
+   * @param timeoutMs - setup deadline.
+   * @returns the forked session result.
+   */
+  async forkSession(
+    params: Record<string, unknown>,
+    listener: AcpSessionListener,
+    timeoutMs: number,
+  ): Promise<AcpSessionResult> {
+    const result = await this.link().request<AcpSessionResult>(
+      'session/fork',
+      params,
+      { timeoutMs },
+    )
+    // JsonRpcPeer can resolve a buffered reply before stop; leave its rollback to the owner.
+    if (this.alive) this.listeners.set(result.sessionId, listener)
+    return result
+  }
+
+  /**
    * Select one configuration option value.
    * @param sessionId - ACP session.
    * @param configId - option id (`model`, `thought_level`).
@@ -371,18 +393,22 @@ export class AcpProcess {
   /**
    * Close one session and detach its listener.
    * @param sessionId - ACP session.
+   * @returns `true` if `session/close` succeeded, `false` otherwise.
    */
-  async closeSession(sessionId: string): Promise<void> {
-    this.listeners.delete(sessionId)
-    if (!this.alive) return
+  async closeSession(sessionId: string): Promise<boolean> {
     try {
+      if (!this.alive) return false
       await this.link().request(
         'session/close',
         { sessionId },
         { timeoutMs: 15_000 },
       )
+      return true
     } catch (_closeFailure) {
       // A session that cannot close cleanly is released with its worker on process exit.
+      return false
+    } finally {
+      this.listeners.delete(sessionId)
     }
   }
 

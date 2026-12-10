@@ -1,10 +1,12 @@
 /**
- * Read-only SQLite session database access, protobuf context-window decoding,
- * hidden upstream API error classification, and scoped artifact cleanup.
+ * SQLite session database access for read-only telemetry and hidden upstream
+ * error classification, protobuf context-window decoding, offline forked DB
+ * truncation (`truncateSessionDb`) for checkpoint-backed fork/revert/resume,
+ * stale artifact pruning (`pruneStaleSessionArtifacts`), and scoped cleanup.
  * @module pi-agy-acp/session-db
  */
 
-import { realpathSync, rmSync, type BigIntStats } from 'node:fs'
+import { readdirSync, realpathSync, rmSync, type BigIntStats } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { LlmErrorCode } from './protocol.ts'
@@ -30,10 +32,18 @@ export type ResolvedSessionDb =
   | { kind: 'missing' }
   | { kind: 'invalid' }
 
-/** Per-table high-water marks read before a prompt segment begins. */
+/** Per-table high-water marks read before a prompt segment begins or at a clean turn boundary. */
 export interface SessionCursors {
   nextMetaIdx: number
   lastStepIdx: number
+  lastExecMetaIdx: number
+}
+
+/** Inclusive high-water marks used to truncate a cloned offline session DB back to a checkpoint. */
+export interface TruncateSessionCursors {
+  readonly lastStepIdx: number
+  readonly lastGenMetaIdx: number
+  readonly lastExecMetaIdx: number
 }
 
 /** Classified failure hidden inside a session's `steps` table after `end_turn` or `refusal`. */
@@ -124,7 +134,10 @@ export function removeArtifacts(
   }
 }
 
-/** Remove only one closed ACP session's files; session ids come from the agent. */
+/**
+ * Remove the per-session database, sidecars, brain, and annotation files left
+ * behind by a single ACP session inside the isolated home.
+ */
 export function removeSessionArtifacts(home: string, sessionId: string): void {
   if (!isValidSessionId(sessionId)) return
   const appData = join(home, 'agy')
@@ -137,6 +150,50 @@ export function removeSessionArtifacts(home: string, sessionId: string): void {
   ])
   removeArtifacts(join(appData, 'brain'), [sessionId])
   removeArtifacts(join(appData, 'annotations'), [`${sessionId}.pbtxt`])
+}
+
+/**
+ * Remove stale per-session conversation DBs (plus sidecars, brain, annotations)
+ * whose last modification time is older than `maxAgeMs`, without wiping recent
+ * sessions or `conversation_summaries.db`.
+ */
+export function pruneStaleSessionArtifacts(
+  home: string,
+  maxAgeMs: number,
+  nowMs: number = Date.now(),
+): void {
+  if (!Number.isFinite(maxAgeMs) || maxAgeMs < 0) return
+  const appData = join(home, 'agy')
+  if (!isRealDirectory(appData)) return
+  const convDir = join(appData, 'conversations')
+  if (!isRealDirectory(convDir)) return
+  const cutoffMs = nowMs - maxAgeMs
+  let entries: string[]
+  try {
+    entries = readdirSync(convDir)
+  } catch {
+    return
+  }
+  for (const name of entries) {
+    if (!name.endsWith('.db')) continue
+    const sessionId = name.slice(0, -3)
+    if (!isValidSessionId(sessionId)) continue
+    const dbPath = join(convDir, name)
+    const dbStat = lstatOrMissing(dbPath)
+    if (dbStat === undefined || dbStat.isSymbolicLink() || !dbStat.isFile()) {
+      continue
+    }
+    let newestMtimeMs = dbStat.mtimeMs
+    for (const suffix of ['-wal', '-shm', '-journal'] as const) {
+      const sidecar = lstatOrMissing(`${dbPath}${suffix}`)
+      if (sidecar !== undefined && !sidecar.isSymbolicLink() && sidecar.isFile()) {
+        if (sidecar.mtimeMs > newestMtimeMs) newestMtimeMs = sidecar.mtimeMs
+      }
+    }
+    if (newestMtimeMs < cutoffMs) {
+      removeSessionArtifacts(home, sessionId)
+    }
+  }
 }
 
 function readVarint(
@@ -629,7 +686,7 @@ export function classifyStepErrorPayload(
 function presentTables(db: DatabaseSync): Set<string> {
   const rows = db
     .prepare(
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('gen_metadata', 'steps')",
+      "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('gen_metadata', 'steps', 'executor_metadata')",
     )
     .all() as Array<{ name?: unknown }>
   const tables = new Set<string>()
@@ -640,16 +697,19 @@ function presentTables(db: DatabaseSync): Set<string> {
 }
 
 /**
- * Read both `gen_metadata` (`MAX(idx) + 1`, or `0`) and `steps` (`MAX(idx)`, or `-1`)
- * cursors in a single read-only SQLite open before starting a prompt segment.
- * Returns `null` when the session database path is invalid, symlinked, corrupt, or unreadable.
+ * Read `gen_metadata` (`MAX(idx) + 1`, or `0`), `steps` (`MAX(idx)`, or `-1`),
+ * and `executor_metadata` (`MAX(idx)`, or `-1`) cursors in a single read-only
+ * SQLite open. Returns `null` when the session database path is invalid,
+ * symlinked, corrupt, or unreadable.
  */
 export function readSessionCursors(
   home: string,
   sessionId: string,
 ): SessionCursors | null {
   const resolved = resolveSessionDbPath(home, sessionId)
-  if (resolved.kind === 'missing') return { nextMetaIdx: 0, lastStepIdx: -1 }
+  if (resolved.kind === 'missing') {
+    return { nextMetaIdx: 0, lastStepIdx: -1, lastExecMetaIdx: -1 }
+  }
   if (resolved.kind === 'invalid') return null
   let db: DatabaseSync | undefined
   try {
@@ -679,9 +739,87 @@ export function readSessionCursors(
         lastStepIdx = row.maxIdx
       }
     }
-    return { nextMetaIdx, lastStepIdx }
+    let lastExecMetaIdx = -1
+    if (tables.has('executor_metadata')) {
+      const row = db
+        .prepare('SELECT MAX(idx) AS maxIdx FROM executor_metadata')
+        .get() as { maxIdx?: unknown } | undefined
+      if (row?.maxIdx !== null && row?.maxIdx !== undefined) {
+        if (typeof row.maxIdx !== 'number' || !Number.isSafeInteger(row.maxIdx))
+          return null
+        lastExecMetaIdx = row.maxIdx
+      }
+    }
+    return { nextMetaIdx, lastStepIdx, lastExecMetaIdx }
   } catch {
     return null
+  } finally {
+    db?.close()
+  }
+}
+
+/**
+ * Truncate an offline, closed forked session's SQLite database back to the
+ * inclusive cursor bounds of a clean checkpoint. Runs inside `BEGIN IMMEDIATE`
+ * and performs a best-effort `PRAGMA wal_checkpoint(TRUNCATE)`. Strictly
+ * fail-closed: returns `false` on any path validation or SQLite error.
+ */
+export function truncateSessionDb(
+  home: string,
+  sessionId: string,
+  cursors: TruncateSessionCursors,
+): boolean {
+  if (
+    !Number.isSafeInteger(cursors.lastStepIdx) ||
+    cursors.lastStepIdx < -1 ||
+    !Number.isSafeInteger(cursors.lastGenMetaIdx) ||
+    cursors.lastGenMetaIdx < -1 ||
+    !Number.isSafeInteger(cursors.lastExecMetaIdx) ||
+    cursors.lastExecMetaIdx < -1
+  ) {
+    return false
+  }
+  const resolved = resolveSessionDbPath(home, sessionId)
+  if (resolved.kind !== 'ok') return false
+  let db: DatabaseSync | undefined
+  let inTx = false
+  try {
+    db = new DatabaseSync(resolved.dbPath, { timeout: 5_000 })
+    const tables = presentTables(db)
+    db.exec('BEGIN IMMEDIATE')
+    inTx = true
+    if (tables.has('steps')) {
+      db.prepare('DELETE FROM steps WHERE idx > ?').run(cursors.lastStepIdx)
+    }
+    if (tables.has('gen_metadata')) {
+      db.prepare('DELETE FROM gen_metadata WHERE idx > ?').run(
+        cursors.lastGenMetaIdx,
+      )
+    }
+    if (tables.has('executor_metadata')) {
+      db.prepare('DELETE FROM executor_metadata WHERE idx > ?').run(
+        cursors.lastExecMetaIdx,
+      )
+    }
+    db.exec('COMMIT')
+    inTx = false
+    try {
+      // Best-effort WAL compaction; a transient `busy: 1` from a read-only
+      // summarystore reconciler is harmless once COMMIT has succeeded.
+      db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get()
+    } catch {
+      // Non-fatal.
+    }
+    return true
+  } catch {
+    if (inTx && db !== undefined) {
+      try {
+        db.exec('ROLLBACK')
+      } catch {
+        // Ignore rollback failure on closed/errored DB.
+      }
+    }
+    return false
   } finally {
     db?.close()
   }

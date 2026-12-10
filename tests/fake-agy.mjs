@@ -25,7 +25,13 @@
 //   CALL_ALWAYSONLY <tool> <json>  reported call whose options only offer allow_always
 // Setting FAKE_AGY_NO_HANDSHAKE skips the MCP initialize handshake at session/new.
 // Every received prompt is appended to $FAKE_AGY_LOG as one JSON line.
-import { appendFileSync, existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import {
+  appendFileSync,
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  writeFileSync,
+} from 'node:fs'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { DatabaseSync } from 'node:sqlite'
@@ -741,6 +747,14 @@ async function runPrompt(s, text, steers = []) {
     output.length > 0
       ? output.join(' | ')
       : `echo:${s.model}:${s.level}:${text.slice(-40)}`
+  s.db
+    ?.prepare(
+      'INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)',
+    )
+    .run(s.stepSeq++, 15, Buffer.from(reply, 'utf8'))
+  s.db
+    ?.prepare('INSERT INTO executor_metadata (idx, data) VALUES (?, ?)')
+    .run(s.execSeq++, Buffer.from('ok', 'utf8'))
   update(s.id, {
     sessionUpdate: 'agent_message_chunk',
     content: { type: 'text', text: reply },
@@ -817,6 +831,7 @@ async function handleLine(line) {
         tools: [],
         metaSeq: 0,
         stepSeq: 0,
+        execSeq: 0,
         db: undefined,
       }
       sessions.set(s.id, s)
@@ -827,7 +842,7 @@ async function handleLine(line) {
         mkdirSync(brain, { recursive: true })
         const db = new DatabaseSync(join(conversations, `${s.id}.db`))
         db.exec(
-          'PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS gen_metadata (idx integer PRIMARY KEY, data blob, size integer NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS steps (idx integer PRIMARY KEY, step_type integer NOT NULL, step_payload blob);',
+          'PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS gen_metadata (idx integer PRIMARY KEY, data blob, size integer NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS steps (idx integer PRIMARY KEY, step_type integer NOT NULL, step_payload blob); CREATE TABLE IF NOT EXISTS executor_metadata (idx integer PRIMARY KEY, data blob);',
         )
         s.db = db
         writeFileSync(join(brain, 'note.md'), 'fake session')
@@ -856,6 +871,119 @@ async function handleLine(line) {
         appendFileSync(
           mcpLog,
           `${JSON.stringify({ session: s.id, url: s.mcp?.url, authorization: s.mcp?.headers?.find((h) => h.name.toLowerCase() === 'authorization')?.value })}\n`,
+        )
+      }
+      return send({
+        jsonrpc: '2.0',
+        id,
+        result: {
+          sessionId: s.id,
+          _meta: {
+            antigravity: {
+              tier: { id: 'test-ultra', name: 'Google AI Ultra' },
+            },
+          },
+          configOptions: configOptions(s),
+          models: {
+            availableModels: availableModels(),
+            currentModelId: `${s.model}-${s.level}`,
+          },
+        },
+      })
+    }
+    if (method === 'session/fork') {
+      const targetId = params?.sessionId
+      if (process.env.FAKE_AGY_FORK_ERROR) {
+        return send({
+          jsonrpc: '2.0',
+          id,
+          error: {
+            code: Number(process.env.FAKE_AGY_FORK_ERROR),
+            message: `Failed to fork session ${targetId}`,
+          },
+        })
+      }
+      const conversations = home ? join(home, 'agy', 'conversations') : undefined
+      const srcPath =
+        conversations && typeof targetId === 'string'
+          ? join(conversations, `${targetId}.db`)
+          : undefined
+      if (!srcPath || !existsSync(srcPath)) {
+        return send({
+          jsonrpc: '2.0',
+          id,
+          error: {
+            code: -32603,
+            message: `Failed to fork missing session ${targetId}`,
+          },
+        })
+      }
+      const liveSrc = sessions.get(targetId)
+      if (liveSrc?.db) {
+        try {
+          liveSrc.db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get()
+        } catch {}
+      }
+      const newId = `s${process.pid}-${nextSession++}`
+      const dstPath = join(conversations, `${newId}.db`)
+      copyFileSync(srcPath, dstPath)
+      for (const suffix of ['-wal', '-shm']) {
+        if (existsSync(`${srcPath}${suffix}`)) {
+          copyFileSync(`${srcPath}${suffix}`, `${dstPath}${suffix}`)
+        }
+      }
+      const db = new DatabaseSync(dstPath)
+      db.exec(
+        'CREATE TABLE IF NOT EXISTS executor_metadata (idx integer PRIMARY KEY, data blob);',
+      )
+      const nextMetaRow = db
+        .prepare('SELECT COALESCE(MAX(idx) + 1, 0) AS nextIdx FROM gen_metadata')
+        .get()
+      const nextStepRow = db
+        .prepare('SELECT COALESCE(MAX(idx) + 1, 0) AS nextIdx FROM steps')
+        .get()
+      const nextExecRow = db
+        .prepare(
+          'SELECT COALESCE(MAX(idx) + 1, 0) AS nextIdx FROM executor_metadata',
+        )
+        .get()
+      const s = {
+        id: newId,
+        model: 'gemini-4-argon',
+        level: 'medium',
+        mcp: params.mcpServers?.[0],
+        system: params._meta?.antigravity?.systemPrompt?.append ?? '',
+        tools: [],
+        metaSeq: Number(nextMetaRow?.nextIdx ?? 0),
+        stepSeq: Number(nextStepRow?.nextIdx ?? 0),
+        execSeq: Number(nextExecRow?.nextIdx ?? 0),
+        db,
+      }
+      sessions.set(s.id, s)
+      if (s.mcp && !process.env.FAKE_AGY_NO_HANDSHAKE) {
+        await mcp(s.mcp, {
+          jsonrpc: '2.0',
+          id: ++rpcId,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-06-18',
+            capabilities: {},
+            clientInfo: { name: 'fake', version: '0' },
+          },
+        })
+        s.tools = (
+          await mcp(s.mcp, {
+            jsonrpc: '2.0',
+            id: ++rpcId,
+            method: 'tools/list',
+            params: {},
+          })
+        ).result.tools.map((t) => t.name)
+      }
+      if (mcpLog) {
+        appendFileSync(
+          mcpLog,
+          `${JSON.stringify({ session: s.id, forkedFrom: targetId, url: s.mcp?.url, authorization: s.mcp?.headers?.find((h) => h.name.toLowerCase() === 'authorization')?.value })}\n`,
         )
       }
       return send({
@@ -909,6 +1037,14 @@ async function handleLine(line) {
       const nextStepRow = db
         .prepare('SELECT COALESCE(MAX(idx) + 1, 0) AS nextIdx FROM steps')
         .get()
+      db.exec(
+        'CREATE TABLE IF NOT EXISTS executor_metadata (idx integer PRIMARY KEY, data blob);',
+      )
+      const nextExecRow = db
+        .prepare(
+          'SELECT COALESCE(MAX(idx) + 1, 0) AS nextIdx FROM executor_metadata',
+        )
+        .get()
       // Match live `agy`: configOptions reset to defaults on session/resume.
       const s = {
         id: targetId,
@@ -919,6 +1055,7 @@ async function handleLine(line) {
         tools: [],
         metaSeq: Number(nextMetaRow?.nextIdx ?? 0),
         stepSeq: Number(nextStepRow?.nextIdx ?? 0),
+        execSeq: Number(nextExecRow?.nextIdx ?? 0),
         db,
       }
       sessions.set(s.id, s)

@@ -268,7 +268,11 @@ test('lifecycle uses session-scoped light resets, cache warming stops only for t
   assert.equal(scoped.mock.callCount(), 3)
   assert.deepEqual(
     scoped.mock.calls.map((c) => c.arguments),
-    [['events-session'], ['events-session'], ['events-session']],
+    [
+      ['events-session', { preserveArtifacts: true }],
+      ['events-session', { preserveArtifacts: true }],
+      ['events-session'],
+    ],
   )
   assert.equal(resetAll.mock.callCount(), 0)
   assert.equal(dispose.mock.callCount(), 0)
@@ -2113,4 +2117,98 @@ test('/agy-acp status, quota, and refresh waiting on reset honor TUI loader canc
   ])
   assert.equal(usageCalls.length, 0)
   assert.equal(spawns, 0)
+})
+
+test('extension persists deduplicated checkpoints on clean settle, stages on tree/fork/resume/startup, and preserves artifacts on non-new shutdowns', async (t) => {
+  isolateHome(t)
+  const appended = []
+  const handlers = new Map()
+  const stagedCalls = []
+  const disposeCalls = []
+  const cp1 = {
+    version: 1,
+    acpSessionId: 'acp-1',
+    lastStepIdx: 3,
+    lastGenMetaIdx: 1,
+    lastExecMetaIdx: 0,
+    systemHash: 'hash-1',
+    knownIds: ['u1'],
+    issuedIds: [],
+    advertisedTools: [],
+    hasHistory: false,
+  }
+  const fakeRuntime = {
+    catalog: {
+      list: () => [],
+      effortsFor: () => [],
+      inputModalities: () => ['text'],
+    },
+    quota: { peek: () => undefined, read: async () => ({ status: 'error', updatedAt: '', groups: [] }) },
+    status: () => ({ home: process.env.PI_AGY_HOME }),
+    contextWindowFor: () => 1_000_000,
+    settleConversation: () => {},
+    captureCheckpoint: () => cp1,
+    stageCheckpoint: (sid, cp) => stagedCalls.push([sid, cp]),
+    resetConversation: async () => {},
+    resetConversations: async () => {},
+    hasOtherConversations: () => false,
+    dispose: async (opts) => disposeCalls.push(opts),
+  }
+  extension(
+    {
+      registerProvider() {},
+      registerCommand() {},
+      on(event, handler) {
+        handlers.set(event, handler)
+      },
+      appendEntry(customType, data) {
+        appended.push({ customType, data })
+      },
+    },
+    {
+      requireDoorstop: false,
+      createRuntime: () => fakeRuntime,
+    },
+  )
+
+  const branchEntries = [
+    { id: 'e1', parentId: null, type: 'message' },
+    { id: 'e2', parentId: 'e1', type: 'message' },
+    { id: 'e3', parentId: 'e2', type: 'custom', customType: 'pi-agy-checkpoint', data: cp1 },
+  ]
+  const makeCtx = (leafId, branch) => ({
+    sessionManager: {
+      getSessionId: () => 'pi-sess-1',
+      getLeafId: () => leafId,
+      getEntries: () => branchEntries,
+      getBranch: () => branch,
+    },
+    hasUI: false,
+    model: { provider, id: 'gemini-4-argon', name: 'Gemini 4 Argon' },
+    ui: { setStatus() {}, notify() {} },
+  })
+
+  // Aborted settle does not persist checkpoint; clean settle persists once and deduplicates.
+  handlers.get('agent_settled')({ aborted: true }, makeCtx('e2', branchEntries.slice(0, 2)))
+  assert.equal(appended.length, 0)
+  handlers.get('agent_settled')({ aborted: false }, makeCtx('e2', branchEntries.slice(0, 2)))
+  handlers.get('agent_settled')({ aborted: false }, makeCtx('e2', branchEntries.slice(0, 2)))
+  assert.equal(appended.length, 1)
+  assert.equal(appended[0].customType, 'pi-agy-checkpoint')
+  assert.equal(appended[0].data.acpSessionId, 'acp-1')
+
+  // session_tree selecting assistant entry e2 finds its direct child checkpoint e3.
+  await handlers.get('session_tree')({}, makeCtx('e2', branchEntries.slice(0, 2)))
+  assert.equal(stagedCalls.length, 1)
+  assert.equal(stagedCalls[0][1].acpSessionId, 'acp-1')
+
+  // session_start on fork, startup, and reload also stages branch checkpoint.
+  await handlers.get('session_start')({ reason: 'fork' }, makeCtx('e3', branchEntries))
+  await handlers.get('session_start')({ reason: 'startup' }, makeCtx('e3', branchEntries))
+  await handlers.get('session_start')({ reason: 'reload' }, makeCtx('e3', branchEntries))
+  assert.equal(stagedCalls.length, 4)
+
+  // session_shutdown with reason: 'new' preserves SQLite artifacts on disk.
+  await handlers.get('session_shutdown')({ reason: 'new' }, makeCtx('e3', branchEntries))
+  assert.deepEqual(disposeCalls, [{ preserveArtifacts: true }])
 })

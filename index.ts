@@ -4,7 +4,12 @@ import {
   type ProviderModelConfig,
   type ExtensionContext,
 } from '@earendil-works/pi-coding-agent'
-import { AntigravityRuntime, type RuntimeHost } from './src/runtime.ts'
+import {
+  AntigravityRuntime,
+  parseSessionCheckpoint,
+  type RuntimeHost,
+  type SessionCheckpoint,
+} from './src/runtime.ts'
 import {
   asQuotaDisplay,
   DEFAULT_CONFIG,
@@ -197,9 +202,12 @@ export default function (
           : undefined,
       )
   }
+  const CHECKPOINT_ENTRY_TYPE = 'pi-agy-checkpoint'
+  const lastPersistedCheckpoint = new Map<string, string>()
   const reset = (): Promise<void> => {
     invalidatePendingUi()
     warned.clear()
+    lastPersistedCheckpoint.clear()
     const current = currentState()
     if (current.kind === 'disposed') return Promise.resolve()
     if (current.kind === 'resetting') return current.promise
@@ -212,7 +220,7 @@ export default function (
         state = { kind: 'active', runtime: createRuntime() }
     }
     try {
-      void Promise.resolve(previous.dispose()).then(
+      void Promise.resolve(previous.dispose({ preserveArtifacts: true })).then(
         () => {
           finish()
           done.resolve()
@@ -228,14 +236,66 @@ export default function (
     }
     return done.promise
   }
-  pi.on('session_tree', (_event, ctx) => {
+  const findBranchCheckpoint = (
+    sessionManager?: ExtensionContext['sessionManager'],
+  ): SessionCheckpoint | undefined => {
+    if (!sessionManager) return undefined
+    const extract = (entry: unknown): SessionCheckpoint | undefined => {
+      if (
+        entry !== null &&
+        typeof entry === 'object' &&
+        (entry as { type?: unknown }).type === 'custom' &&
+        (entry as { customType?: unknown }).customType === CHECKPOINT_ENTRY_TYPE
+      ) {
+        return parseSessionCheckpoint((entry as { data?: unknown }).data)
+      }
+      return undefined
+    }
+    if (
+      typeof sessionManager.getLeafId === 'function' &&
+      typeof sessionManager.getEntries === 'function'
+    ) {
+      const leafId = sessionManager.getLeafId()
+      if (leafId) {
+        const entries = sessionManager.getEntries()
+        for (let i = entries.length - 1; i >= 0; i--) {
+          const entry = entries[i]
+          if (entry?.parentId !== leafId) continue
+          const cp = extract(entry)
+          if (cp !== undefined) return cp
+        }
+      }
+    }
+    if (typeof sessionManager.getBranch === 'function') {
+      const branch = sessionManager.getBranch()
+      for (let i = branch.length - 1; i >= 0; i--) {
+        const cp = extract(branch[i])
+        if (cp !== undefined) return cp
+      }
+    }
+    return undefined
+  }
+  pi.on('session_tree', async (_event, ctx) => {
     const sid = ctx?.sessionManager?.getSessionId?.()
-    if (sid) return activeRuntime()?.resetConversation(sid)
-    if (activeSessions.size <= 1) return activeRuntime()?.resetConversations()
+    if (sid) lastPersistedCheckpoint.delete(sid)
+    const current = activeRuntime()
+    if (!current) return
+    if (sid) {
+      await current.resetConversation(sid, { preserveArtifacts: true })
+      const cp = findBranchCheckpoint(ctx?.sessionManager)
+      if (cp !== undefined) current.stageCheckpoint(sid, cp)
+      return
+    }
+    if (activeSessions.size <= 1) {
+      await current.resetConversations({ preserveArtifacts: true })
+    }
   })
   pi.on('session_compact', (_event, ctx) => {
     const sid = ctx?.sessionManager?.getSessionId?.()
-    if (sid) return activeRuntime()?.resetConversation(sid)
+    if (sid) {
+      lastPersistedCheckpoint.delete(sid)
+      return activeRuntime()?.resetConversation(sid)
+    }
     if (activeSessions.size <= 1) return activeRuntime()?.resetConversations()
   })
   pi.on('session_start', async (event, ctx) => {
@@ -252,19 +312,48 @@ export default function (
       return
     }
     const sid = ctx?.sessionManager?.getSessionId?.()
+    const preserve = event.reason === 'resume' || event.reason === 'fork'
     if (['new', 'resume', 'fork'].includes(event.reason)) {
-      if (sid) await current.resetConversation(sid)
-      else if (activeSessions.size <= 1) await current.resetConversations()
+      if (sid) {
+        if (preserve) {
+          await current.resetConversation(sid, { preserveArtifacts: true })
+        } else {
+          await current.resetConversation(sid)
+        }
+      } else if (activeSessions.size <= 1) {
+        if (preserve) {
+          await current.resetConversations({ preserveArtifacts: true })
+        } else {
+          await current.resetConversations()
+        }
+      }
+    }
+    if (
+      sid &&
+      (event.reason === 'resume' ||
+        event.reason === 'fork' ||
+        event.reason === 'startup' ||
+        event.reason === 'reload')
+    ) {
+      const cp = findBranchCheckpoint(ctx?.sessionManager)
+      if (cp !== undefined) current.stageCheckpoint(sid, cp)
     }
     if (ctx?.hasUI && activeRuntime() === current && epoch === uiEpoch)
       updateStatus(ctx, current.quota.peek())
   })
-  pi.on('session_shutdown', async (_event, ctx) => {
+  pi.on('session_shutdown', async (event, ctx) => {
     const sid = ctx?.sessionManager?.getSessionId?.()
     if (sid) {
       activeSessions.delete(sid)
       uiSessions.delete(sid)
+      lastPersistedCheckpoint.delete(sid)
     }
+    const preserve =
+      event?.reason === 'fork' ||
+      event?.reason === 'resume' ||
+      event?.reason === 'quit' ||
+      event?.reason === 'reload' ||
+      event?.reason === 'new'
     if (ctx?.hasUI === false) {
       const current = activeRuntime()
       if (
@@ -272,7 +361,13 @@ export default function (
         activeSessions.size > 0 ||
         (current && current.hasOtherConversations(sid ?? ''))
       ) {
-        if (current && sid) await current.resetConversation(sid)
+        if (current && sid) {
+          if (preserve) {
+            await current.resetConversation(sid, { preserveArtifacts: true })
+          } else {
+            await current.resetConversation(sid)
+          }
+        }
         return
       }
     }
@@ -281,7 +376,13 @@ export default function (
     const previous = currentState()
     state = { kind: 'disposed' }
     if (previous.kind === 'resetting') await previous.promise.catch(() => {})
-    else if (previous.kind === 'active') await previous.runtime.dispose()
+    else if (previous.kind === 'active') {
+      if (preserve) {
+        await previous.runtime.dispose({ preserveArtifacts: true })
+      } else {
+        await previous.runtime.dispose()
+      }
+    }
   })
   pi.on('cache_warming_decision', (_event, ctx) =>
     ctx.model?.provider === config.provider ? { action: 'stop' } : undefined,
@@ -306,12 +407,27 @@ export default function (
     }
     updateStatus(ctx, current?.quota.peek(), event.model)
   })
-  pi.on('agent_settled', (_event, ctx) => {
+  pi.on('agent_settled', (event, ctx) => {
     trackSession(ctx)
     // Pi 1.5.2 AgentSession._emitAgentSettled runs after tools and the run finish.
     const current = activeRuntime()
     if (!current) return
-    current.settleConversation(ctx.sessionManager.getSessionId())
+    const sid = ctx.sessionManager.getSessionId()
+    current.settleConversation(sid)
+    if (
+      event?.aborted !== true &&
+      ctx.model?.provider === config.provider &&
+      typeof pi.appendEntry === 'function'
+    ) {
+      const cp = current.captureCheckpoint(sid)
+      if (cp !== undefined) {
+        const marker = `${cp.acpSessionId}:${cp.lastStepIdx}:${cp.lastGenMetaIdx}:${cp.lastExecMetaIdx}`
+        if (lastPersistedCheckpoint.get(sid) !== marker) {
+          lastPersistedCheckpoint.set(sid, marker)
+          pi.appendEntry(CHECKPOINT_ENTRY_TYPE, cp)
+        }
+      }
+    }
     if (!ctx.hasUI || ctx.model?.provider !== config.provider) return
     if (pendingSettle?.runtime === current) {
       pendingSettle.ctx = ctx

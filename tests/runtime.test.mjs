@@ -6,9 +6,12 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { DatabaseSync } from 'node:sqlite'
+import { AcpProcess } from '../src/acp-process.ts'
 import { CONTEXT_WINDOW_1M, DEFAULT_CONFIG } from '../src/config.ts'
 import { CALL_TOOL_NAME, consumeToolDelta, toBridgeTools } from '../src/mcp-bridge.ts'
-import { AntigravityRuntime } from '../src/runtime.ts'
+import { AntigravityRuntime, parseSessionCheckpoint } from '../src/runtime.ts'
+import { readSessionCursors } from '../src/session-db.ts'
 import { digest } from '../src/util.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -1617,4 +1620,436 @@ test('hidden 429 and 503 retryDelay enforce per-model abortable cooldown without
     }),
   )
   assert.ok(performance.now() - t503 >= 50, 'expected 503 cooldown wait before retry')
+})
+
+test('cached fork and revert restore from SessionCheckpoint via session/fork + SQLite truncate without replaying history', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-fork-log-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logFile = join(logDir, 'prompts.jsonl')
+  const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+  const readLog = () =>
+    existsSync(logFile)
+      ? readFileSync(logFile, 'utf8')
+          .trim()
+          .split('\n')
+          .filter(Boolean)
+          .map((l) => JSON.parse(l))
+      : []
+
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] }
+  const a1 = {
+    id: 'a1',
+    role: 'assistant',
+    source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-argon' },
+    content: [{ type: 'text', text: 'echo:turn 1' }],
+  }
+  const u2 = { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2' }] }
+  const a2 = {
+    id: 'a2',
+    role: 'assistant',
+    source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-argon' },
+    content: [{ type: 'text', text: 'echo:turn 2' }],
+  }
+
+  // Turn 1 -> capture checkpoint C1.
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-FORK',
+      system: 'Sys.',
+      messages: [u1],
+    }),
+  )
+  const cp1 = runtime.captureCheckpoint('S-FORK')
+  assert.ok(cp1, 'expected checkpoint after clean turn 1')
+  assert.equal(cp1.lastStepIdx, 0)
+  assert.ok(parseSessionCheckpoint(JSON.parse(JSON.stringify(cp1))))
+
+  // Turn 2 advances the SQLite DB beyond C1.
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-FORK',
+      system: 'Sys.',
+      messages: [u1, a1, u2],
+    }),
+  )
+  assert.equal(readSessionCursors(home, cp1.acpSessionId)?.lastStepIdx, 1)
+
+  // Simulate /tree revert to turn 1: detach with preserveArtifacts and stage C1.
+  await runtime.resetConversation('S-FORK', { preserveArtifacts: true })
+  assert.equal(
+    existsSync(join(home, 'agy', 'conversations', `${cp1.acpSessionId}.db`)),
+    true,
+  )
+  runtime.stageCheckpoint('S-FORK', cp1)
+
+  const u2Branch = {
+    id: 'u2-branch',
+    role: 'user',
+    content: [{ type: 'text', text: 'branched turn 2' }],
+  }
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-FORK',
+      system: 'Sys.',
+      messages: [u1, a1, u2Branch],
+    }),
+  )
+  const entries = readLog()
+  const branchPrompt = entries.at(-1)
+  assert.notEqual(branchPrompt.session, cp1.acpSessionId, 'must fork to a new ACP session')
+  assert.equal(
+    branchPrompt.text.includes('<conversation_history>'),
+    false,
+    'cached fork/revert must not replay history as transcript',
+  )
+  assert.match(branchPrompt.text, /branched turn 2/)
+  // Ancestor DB remains intact at turn 2 while forked DB was truncated to turn 1 + new branch turn 2.
+  assert.equal(readSessionCursors(home, cp1.acpSessionId)?.lastStepIdx, 1)
+  assert.equal(readSessionCursors(home, branchPrompt.session)?.lastStepIdx, 1)
+  assert.ok(a2)
+})
+
+test('cancelled parked tool call recovers via lastCleanCheckpoint with aborted tail instead of full rebuild', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-esc-log-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logFile = join(logDir, 'prompts.jsonl')
+  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+  const readLog = () =>
+    existsSync(logFile)
+      ? readFileSync(logFile, 'utf8')
+          .trim()
+          .split('\n')
+          .filter(Boolean)
+          .map((l) => JSON.parse(l))
+      : []
+
+  const tools = [
+    {
+      name: 'run',
+      description: 'Run tool',
+      parameters: { type: 'object', properties: { cmd: { type: 'string' } } },
+    },
+  ]
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'setup turn' }] }
+  const a1 = {
+    id: 'a1',
+    role: 'assistant',
+    source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-argon' },
+    content: [{ type: 'text', text: 'setup ok' }],
+  }
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-ESC',
+      system: 'Sys.',
+      tools,
+      messages: [u1],
+    }),
+  )
+  const cp1 = runtime.captureCheckpoint('S-ESC')
+  assert.ok(cp1)
+
+  // Turn 2 parks on a tool call.
+  const u2 = {
+    id: 'u2',
+    role: 'user',
+    content: [{ type: 'text', text: 'CALL run {"cmd":"sleep"}' }],
+  }
+  const parkedChunks = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-ESC',
+      system: 'Sys.',
+      tools,
+      messages: [u1, a1, u2],
+    }),
+  )
+  const toolCall = parkedChunks.find(
+    (c) => c.type === 'block-end' && c.block.type === 'tool-call',
+  )?.block
+  assert.ok(toolCall)
+
+  // Case A (Hot steer): Pi delivers the aborted tool result + trailing user prompt while parked.
+  // Runtime keeps the SAME live session via native mid-turn steer without forking or rebuilding.
+  const a2 = {
+    id: 'a2',
+    role: 'assistant',
+    source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-argon' },
+    content: [{ type: 'tool-call', id: toolCall.id, name: 'run', arguments: '{"cmd":"sleep"}' }],
+  }
+  const t2Aborted = {
+    id: 't2',
+    role: 'tool',
+    toolCallId: toolCall.id,
+    toolName: 'run',
+    isError: true,
+    content: [{ type: 'text', text: 'Aborted by user' }],
+  }
+  const u3 = { id: 'u3', role: 'user', content: [{ type: 'text', text: 'try another way' }] }
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-ESC',
+      system: 'Sys.',
+      tools,
+      messages: [u1, a1, u2, a2, t2Aborted, u3],
+    }),
+  )
+  assert.equal(readLog().at(-1).session, cp1.acpSessionId, 'hot steer reuses live session')
+
+  // Case B (Cold recovery): Turn 3 parks on a tool call, then user abandons without delivering
+  // the parked tool result (e.g., Esc + new prompt without matching parked delivery).
+  // Runtime cancels the parked turn and forks from lastCleanCheckpoint instead of full rebuild.
+  const a3 = {
+    id: 'a3',
+    role: 'assistant',
+    source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-argon' },
+    content: [{ type: 'text', text: 'ok another way' }],
+  }
+  const u4 = {
+    id: 'u4',
+    role: 'user',
+    content: [{ type: 'text', text: 'CALL run {"cmd":"hang"}' }],
+  }
+  const parked3 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-ESC',
+      system: 'Sys.',
+      tools,
+      messages: [u1, a1, u2, a2, t2Aborted, u3, a3, u4],
+    }),
+  )
+  const tc3 = parked3.find(
+    (c) => c.type === 'block-end' && c.block.type === 'tool-call',
+  )?.block
+  assert.ok(tc3)
+
+  // Simulate parked turn cancelled/abandoned (e.g., Pi recorded an unmatched/aborted tail
+  // without the parked toolCallId matching) -> cold recovery forks from lastCleanCheckpoint.
+  const a4 = {
+    id: 'a4',
+    role: 'assistant',
+    source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-argon' },
+    content: [{ type: 'tool-call', id: 'other-call-id', name: 'run', arguments: '{"cmd":"hang"}' }],
+  }
+  const t4 = {
+    id: 't4',
+    role: 'tool',
+    toolCallId: 'other-call-id',
+    toolName: 'run',
+    isError: true,
+    content: [{ type: 'text', text: 'Aborted by user' }],
+  }
+  const u5 = { id: 'u5', role: 'user', content: [{ type: 'text', text: 'skip that tool' }] }
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-ESC',
+      system: 'Sys.',
+      tools,
+      messages: [u1, a1, u2, a2, t2Aborted, u3, a3, u4, a4, t4, u5],
+    }),
+  )
+
+  const lastEntry = readLog().at(-1)
+  assert.notEqual(lastEntry.session, cp1.acpSessionId, 'cold recovery forks from clean checkpoint')
+  assert.equal(
+    lastEntry.text.includes('setup turn'),
+    false,
+    'clean prefix before checkpoint must stay in SQLite, not replayed in text',
+  )
+  assert.match(lastEntry.text, /skip that tool/)
+})
+
+test('checkpoint restore fails closed to session/new on fork error without deleting source DB', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-fail-log-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logFile = join(logDir, 'prompts.jsonl')
+  const { runtime, home } = makeRuntime(t, {
+    env: { FAKE_AGY_FORK_ERROR: '-32603', FAKE_AGY_LOG: logFile },
+  })
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'hello' }] }
+  const a1 = {
+    id: 'a1',
+    role: 'assistant',
+    source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-argon' },
+    content: [{ type: 'text', text: 'hi' }],
+  }
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-FAIL',
+      system: 'Sys.',
+      messages: [u1],
+    }),
+  )
+  const cp1 = runtime.captureCheckpoint('S-FAIL')
+  assert.ok(cp1)
+
+  await runtime.resetConversation('S-FAIL', { preserveArtifacts: true })
+  runtime.stageCheckpoint('S-FAIL', cp1)
+
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-FAIL',
+      system: 'Sys.',
+      messages: [
+        u1,
+        a1,
+        { id: 'u2', role: 'user', content: [{ type: 'text', text: 'after fork error' }] },
+      ],
+    }),
+  )
+  const entries = readFileSync(logFile, 'utf8')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => JSON.parse(l))
+  assert.match(entries.at(-1).text, /<conversation_history>/)
+  assert.equal(
+    existsSync(join(home, 'agy', 'conversations', `${cp1.acpSessionId}.db`)),
+    true,
+    'failed fork must never delete original checkpoint DB',
+  )
+})
+
+test('restoreFromCheckpoint fails closed when forkSession returns same sessionId or under-populated DB without deleting original DB', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-guard-log-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logFile = join(logDir, 'prompts.jsonl')
+  const { runtime, home } = makeRuntime(t, {
+    env: { FAKE_AGY_LOG: logFile },
+  })
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn one' }] }
+  const a1 = {
+    id: 'a1',
+    role: 'assistant',
+    source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-argon' },
+    content: [{ type: 'text', text: 'reply one' }],
+  }
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-GUARD',
+      system: 'Sys.',
+      messages: [u1],
+    }),
+  )
+  const cp1 = runtime.captureCheckpoint('S-GUARD')
+  assert.ok(cp1)
+  const origDb = join(home, 'agy', 'conversations', `${cp1.acpSessionId}.db`)
+  assert.equal(existsSync(origDb), true)
+
+  // Case 1: forkSession returns the same sessionId as the checkpoint.
+  await runtime.resetConversation('S-GUARD', { preserveArtifacts: true })
+  runtime.stageCheckpoint('S-GUARD', cp1)
+  const sameIdMock = t.mock.method(
+    AcpProcess.prototype,
+    'forkSession',
+    async () => ({ sessionId: cp1.acpSessionId, configOptions: [] }),
+  )
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-GUARD',
+      system: 'Sys.',
+      messages: [
+        u1,
+        a1,
+        { id: 'u2', role: 'user', content: [{ type: 'text', text: 'same id fallback' }] },
+      ],
+    }),
+  )
+  sameIdMock.mock.restore()
+  assert.equal(existsSync(origDb), true, 'same-id fork must never delete original DB')
+  const entries1 = readFileSync(logFile, 'utf8')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => JSON.parse(l))
+  assert.match(entries1.at(-1).text, /<conversation_history>/)
+
+  // Case 2: forkSession returns a new sessionId whose DB is under-populated (0 steps).
+  await runtime.resetConversation('S-GUARD', { preserveArtifacts: true })
+  runtime.stageCheckpoint('S-GUARD', cp1)
+  const underPopSid = 'fork-underpopulated'
+  const underPopDb = join(home, 'agy', 'conversations', `${underPopSid}.db`)
+  const underPopMock = t.mock.method(
+    AcpProcess.prototype,
+    'forkSession',
+    async () => {
+      const db = new DatabaseSync(underPopDb)
+      try {
+        db.exec(
+          'CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, data blob);' +
+            'CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);' +
+            'CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);',
+        )
+      } finally {
+        db.close()
+      }
+      return { sessionId: underPopSid, configOptions: [] }
+    },
+  )
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-GUARD',
+      system: 'Sys.',
+      messages: [
+        u1,
+        a1,
+        { id: 'u3', role: 'user', content: [{ type: 'text', text: 'underpopulated fallback' }] },
+      ],
+    }),
+  )
+  underPopMock.mock.restore()
+  assert.equal(existsSync(origDb), true, 'under-populated fork must never delete original DB')
+  assert.equal(existsSync(underPopDb), false, 'under-populated forked DB must be cleaned up')
+  const entries2 = readFileSync(logFile, 'utf8')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => JSON.parse(l))
+  assert.match(entries2.at(-1).text, /<conversation_history>/)
+})
+
+test('parkOrCloseIdleSession and idle sweep preserve checkpointed DB even when conv.needsRebuild is true', async (t) => {
+  let now = 1_000
+  const { runtime, home } = makeRuntime(t, {
+    config: { idleSessionTtlMs: 10_000 },
+    monotonicNow: () => now,
+  })
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'hello sweep' }] }
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-SWEEP',
+      system: 'Sys.',
+      messages: [u1],
+    }),
+  )
+  const cp1 = runtime.captureCheckpoint('S-SWEEP')
+  assert.ok(cp1)
+  const dbPath = join(home, 'agy', 'conversations', `${cp1.acpSessionId}.db`)
+  assert.equal(existsSync(dbPath), true)
+
+  const conv = runtime.conversations.get('S-SWEEP')
+  assert.ok(conv)
+  conv.needsRebuild = true
+
+  now += 20_000
+  await runtime.sweep()
+
+  assert.equal(conv.session, undefined)
+  assert.equal(
+    existsSync(dbPath),
+    true,
+    'idle sweep must preserve checkpointed DB even when needsRebuild is true',
+  )
 })

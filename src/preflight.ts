@@ -28,7 +28,7 @@ import { homedir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { readJson } from './config.ts'
-import { removeArtifacts } from './session-db.ts'
+import { pruneStaleSessionArtifacts, removeArtifacts } from './session-db.ts'
 import {
   atomicWriteFile,
   isRecord,
@@ -424,8 +424,15 @@ export function syncOAuthToken(
 
 /** Optional controls for isolated home preparation. */
 export interface PrepareHomeOptions {
-  /** Remove stale ACP conversation/brain/annotation artifacts and rotated logs. Defaults to `true`. */
-  cleanArtifacts?: boolean
+  /**
+   * Controls startup cleanup of ACP conversation artifacts and rotated logs.
+   * - `true` (default): wipe stale ACP artifacts when no sibling PID is active.
+   * - `false`: skip artifact cleanup.
+   * - `{ maxAgeMs }`: prune only per-session conversation DBs older than `maxAgeMs`
+   *   plus rotated `acp.log.<pid>` files, preserving recent sessions and
+   *   `conversation_summaries.db` for cached `/fork` and `/resume`.
+   */
+  cleanArtifacts?: boolean | { readonly maxAgeMs: number }
 }
 
 /**
@@ -470,18 +477,23 @@ export function prepareHome(
   const appData = ensureRealDirectory(home, ['agy'])
   const pidsDir = ensureRealDirectory(home, ['pids'])
   registerHomePid(home)
-  if (options.cleanArtifacts !== false && !hasOtherLiveHomePids(pidsDir)) {
-    // Pi owns conversation history; cold startup cleans stale ACP artifacts when no sibling process is active.
-    removeArtifacts(appData, [
-      'conversations',
-      'brain',
-      'annotations',
-      'conversation_summaries.db',
-      'conversation_summaries.db-wal',
-      'conversation_summaries.db-shm',
-      'conversation_summaries.db-journal',
-      'jetbox_summaries_proto.pb',
-    ])
+  const cleanMode = options.cleanArtifacts ?? true
+  if (cleanMode !== false && !hasOtherLiveHomePids(pidsDir)) {
+    if (typeof cleanMode === 'object') {
+      pruneStaleSessionArtifacts(home, cleanMode.maxAgeMs)
+    } else {
+      // Cold startup cleans stale ACP artifacts when no sibling process is active.
+      removeArtifacts(appData, [
+        'conversations',
+        'brain',
+        'annotations',
+        'conversation_summaries.db',
+        'conversation_summaries.db-wal',
+        'conversation_summaries.db-shm',
+        'conversation_summaries.db-journal',
+        'jetbox_summaries_proto.pb',
+      ])
+    }
     try {
       removeArtifacts(
         home,
@@ -546,6 +558,7 @@ export const REQUIRED_DOORSTOP_MODS = [
   'no-mcp-desc-prefix.json',
   'no-mcp-prefix.json',
   'no-mcp-timeout.json',
+  'no-restart-notice.json',
   'no-retry-notices.json',
   'no-step-truncation.json',
   'no-tool-summary.json',
