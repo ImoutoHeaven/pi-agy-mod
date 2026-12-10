@@ -32,8 +32,24 @@ import { DatabaseSync } from 'node:sqlite'
 
 const log = process.env.FAKE_AGY_LOG
 const cancelLog = process.env.FAKE_AGY_CANCEL_LOG
+const eventLog = process.env.FAKE_AGY_EVENT_LOG
 const initLog = process.env.FAKE_AGY_INIT
 const mcpLog = process.env.FAKE_AGY_MCP
+const pendingTimers = new Set()
+const recordEvent = (entry) => {
+  if (eventLog) appendFileSync(eventLog, `${JSON.stringify(entry)}\n`)
+}
+const delayMs = (ms) =>
+  new Promise((resolve) => {
+    const entry = {
+      resolve,
+      timer: setTimeout(() => {
+        pendingTimers.delete(entry)
+        resolve()
+      }, ms),
+    }
+    pendingTimers.add(entry)
+  })
 const flatNames = process.env.FAKE_AGY_FLAT_NAMES === '1'
 const homeIndex = process.argv.indexOf('--gemini-dir')
 const home = homeIndex >= 0 ? process.argv[homeIndex + 1] : undefined
@@ -296,6 +312,7 @@ async function runToolCall(s, name, args, opts = {}) {
     },
   })
   let text = res.result.content.map((c) => c.text ?? `[${c.type}]`).join('')
+  recordEvent({ event: 'mcp_result', session: s.id, tool: name, text })
   // Follow still-running notices the way the instructed agent does.
   if (!opts.noAwaitRelay) {
     for (let hop = 0; hop < 20; hop++) {
@@ -1006,7 +1023,12 @@ async function handleLine(line) {
           `${JSON.stringify({ session: s.id, text, images: params.prompt.filter((b) => b.type === 'image').length, tools: s.tools, model: s.model, level: s.level, system: s.system })}\n`,
         )
       if (s.activePrompt) {
+        const steerDelayMatch = /\bSTEER_DELAY\s+(\d+)/.exec(text)
+        if (steerDelayMatch !== null) {
+          await delayMs(Number(steerDelayMatch[1]))
+        }
         if (text.includes('STEER_ERR')) {
+          recordEvent({ event: 'steer_err', session: s.id, text })
           return send({
             jsonrpc: '2.0',
             id,
@@ -1016,11 +1038,30 @@ async function handleLine(line) {
             },
           })
         }
+        if (!s.activePrompt || s.cancelled) {
+          recordEvent({ event: 'steer_late', session: s.id, text })
+          if (text.includes('STEER_LATE_32002')) {
+            return send({
+              jsonrpc: '2.0',
+              id,
+              error: {
+                code: -32002,
+                message: `session "${s.id}" not found`,
+              },
+            })
+          }
+          return send({
+            jsonrpc: '2.0',
+            id,
+            result: { stopReason: 'cancelled' },
+          })
+        }
         // Match live `agy` >= 1.5.0: mid-turn steer resolves the prior prompt
         // immediately with end_turn and transfers completion to the new prompt.
         const prevId = s.activePrompt.id
         s.activePrompt.id = id
         s.activePrompt.steers.push(text)
+        recordEvent({ event: 'steer_ack', session: s.id, text })
         send({
           jsonrpc: '2.0',
           id: prevId,
@@ -1079,6 +1120,11 @@ rl.on('line', (line) => {
 })
 
 async function shutdown() {
+  for (const entry of pendingTimers) {
+    clearTimeout(entry.timer)
+    entry.resolve()
+  }
+  pendingTimers.clear()
   for (const s of sessions.values()) cancelSession(s)
   await Promise.allSettled([...inFlight])
   for (const s of sessions.values()) {

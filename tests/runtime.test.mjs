@@ -2,7 +2,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -646,28 +646,82 @@ test('parked tool call with trailing user steering sends native session/prompt s
   assert.equal(step2Usage?.usage.outputTokens, 65)
 })
 
-test('failed mid-turn steer cancels the prior prompt, fails cleanly, and rebuilds on the next turn', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-steer-err-'))
-  const logFile = join(logDir, 'prompts.jsonl')
-  const cancelFile = join(logDir, 'cancels.log')
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
-  const { runtime } = makeRuntime(t, {
-    env: { FAKE_AGY_LOG: logFile, FAKE_AGY_CANCEL_LOG: cancelFile },
-  })
-  const tool = { name: 'bash', description: 'Run shell.', parameters: { type: 'object' } }
+const BASH_TOOL = {
+  name: 'bash',
+  description: 'Run shell.',
+  parameters: { type: 'object' },
+}
 
+function readJsonl(filePath) {
+  if (!existsSync(filePath)) return []
+  return readFileSync(filePath, 'utf8')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => JSON.parse(line))
+}
+
+async function parkBashCall(runtime, sessionId) {
   const step1 = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
-      sessionId: 'S-STEER-ERR',
+      sessionId,
       system: 'Sys.',
-      tools: [tool],
+      tools: [BASH_TOOL],
       messages: [
         { id: 'u1', role: 'user', content: [{ type: 'text', text: 'CALL bash {"cmd":"ls"}' }] },
       ],
     }),
   )
-  const callId = step1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call').block.id
+  return step1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call').block.id
+}
+
+function steerDeliveryMessages(callId, steerText) {
+  return [
+    { id: 'u1', role: 'user', content: [{ type: 'text', text: 'CALL bash {"cmd":"ls"}' }] },
+    {
+      id: 'a1',
+      role: 'assistant',
+      source: { kind: 'model', provider: 'antigravity-acp' },
+      content: [{ type: 'tool-call', id: callId, name: 'bash', arguments: '{"cmd":"ls"}' }],
+    },
+    {
+      id: 't1',
+      role: 'tool',
+      toolCallId: callId,
+      content: [{ type: 'text', text: 'REAL_TOOL_OUTPUT' }],
+    },
+    { id: 'u2', role: 'user', content: [{ type: 'text', text: steerText }] },
+  ]
+}
+
+async function waitForEvent(eventFile, marker, timeoutMs = 2_000) {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (existsSync(eventFile) && readFileSync(eventFile, 'utf8').includes(marker)) {
+      await new Promise((r) => setTimeout(r, 100))
+      return true
+    }
+    await new Promise((r) => setTimeout(r, 50))
+  }
+  return false
+}
+
+test('failed mid-turn steer cancels the prior prompt, fails cleanly, and rebuilds on the next turn', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-steer-err-'))
+  const logFile = join(logDir, 'prompts.jsonl')
+  const cancelFile = join(logDir, 'cancels.log')
+  const eventFile = join(logDir, 'events.jsonl')
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const { runtime } = makeRuntime(t, {
+    env: {
+      FAKE_AGY_LOG: logFile,
+      FAKE_AGY_CANCEL_LOG: cancelFile,
+      FAKE_AGY_EVENT_LOG: eventFile,
+    },
+  })
+
+  const callId = await parkBashCall(runtime, 'S-STEER-ERR')
 
   await assert.rejects(
     () =>
@@ -676,26 +730,18 @@ test('failed mid-turn steer cancels the prior prompt, fails cleanly, and rebuild
           model: 'gemini-4-argon',
           sessionId: 'S-STEER-ERR',
           system: 'Sys.',
-          tools: [tool],
-          messages: [
-            { id: 'u1', role: 'user', content: [{ type: 'text', text: 'CALL bash {"cmd":"ls"}' }] },
-            {
-              id: 'a1',
-              role: 'assistant',
-              source: { kind: 'model', provider: 'antigravity-acp' },
-              content: [{ type: 'tool-call', id: callId, name: 'bash', arguments: '{"cmd":"ls"}' }],
-            },
-            {
-              id: 't1',
-              role: 'tool',
-              toolCallId: callId,
-              content: [{ type: 'text', text: 'REAL_TOOL_OUTPUT' }],
-            },
-            { id: 'u2', role: 'user', content: [{ type: 'text', text: 'STEER_ERR' }] },
-          ],
+          tools: [BASH_TOOL],
+          messages: steerDeliveryMessages(callId, 'STEER_ERR'),
         }),
       ),
     /synthetic steer error/,
+  )
+
+  assert.equal(
+    readJsonl(eventFile).some(
+      (e) => e.event === 'mcp_result' && e.text === 'REAL_TOOL_OUTPUT',
+    ),
+    false,
   )
 
   const recovered = await collect(
@@ -703,19 +749,229 @@ test('failed mid-turn steer cancels the prior prompt, fails cleanly, and rebuild
       model: 'gemini-4-argon',
       sessionId: 'S-STEER-ERR',
       system: 'Sys.',
-      tools: [tool],
+      tools: [BASH_TOOL],
       messages: [
         { id: 'u1', role: 'user', content: [{ type: 'text', text: 'NEXT_TURN' }] },
       ],
     }),
   )
   assert.equal(recovered.at(-1)?.reason.kind, 'stop')
-  const entries = readFileSync(logFile, 'utf8')
-    .trim()
-    .split('\n')
-    .map((l) => JSON.parse(l))
+  const entries = readJsonl(logFile)
   assert.equal(entries.length, 3)
   assert.notEqual(entries[2].session, entries[0].session)
+  const cancelled = readFileSync(cancelFile, 'utf8').trim().split('\n')
+  assert.ok(cancelled.includes(entries[0].session))
+})
+
+test('delayed mid-turn steer within timeout acknowledges before releasing MCP tool results', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-steer-delay-ok-'))
+  const eventFile = join(logDir, 'events.jsonl')
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_EVENT_LOG: eventFile } })
+
+  const callId = await parkBashCall(runtime, 'S-STEER-DELAY-OK')
+  const step2 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-STEER-DELAY-OK',
+      system: 'Sys.',
+      tools: [BASH_TOOL],
+      messages: steerDeliveryMessages(callId, 'STEER_DELAY 100'),
+    }),
+  )
+  const text2 = step2
+    .filter((c) => c.type === 'text-delta')
+    .map((c) => c.text)
+    .join('')
+  assert.equal(step2.at(-1)?.reason.kind, 'stop')
+  assert.equal(text2, 'RESULT(bash)=REAL_TOOL_OUTPUT | STEER=STEER_DELAY 100')
+  assert.equal(step2.find((c) => c.type === 'usage')?.usage.outputTokens, 65)
+
+  const events = readJsonl(eventFile)
+  const ackIdx = events.findIndex((e) => e.event === 'steer_ack')
+  const mcpIdx = events.findIndex(
+    (e) => e.event === 'mcp_result' && e.text === 'REAL_TOOL_OUTPUT',
+  )
+  assert.ok(ackIdx >= 0 && mcpIdx > ackIdx)
+})
+
+test('mid-turn steer timeout (>2s) withholds MCP tool results, fails with TIMEOUT, and isolates late RPC responses', async (t) => {
+  for (const variant of [
+    { sessionId: 'S-STEER-TIMEOUT-32002', steerText: 'STEER_DELAY 2300 STEER_LATE_32002' },
+    { sessionId: 'S-STEER-TIMEOUT-RESULT', steerText: 'STEER_DELAY 2300' },
+  ]) {
+    const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-steer-timeout-'))
+    const logFile = join(logDir, 'prompts.jsonl')
+    const cancelFile = join(logDir, 'cancels.log')
+    const eventFile = join(logDir, 'events.jsonl')
+    t.after(() => rmSync(logDir, { recursive: true, force: true }))
+    const { runtime } = makeRuntime(t, {
+      env: {
+        FAKE_AGY_LOG: logFile,
+        FAKE_AGY_CANCEL_LOG: cancelFile,
+        FAKE_AGY_EVENT_LOG: eventFile,
+      },
+    })
+
+    const callId = await parkBashCall(runtime, variant.sessionId)
+
+    await assert.rejects(
+      () =>
+        collect(
+          runtime.stream({
+            model: 'gemini-4-argon',
+            sessionId: variant.sessionId,
+            system: 'Sys.',
+            tools: [BASH_TOOL],
+            messages: steerDeliveryMessages(callId, variant.steerText),
+          }),
+        ),
+      (err) => err?.code === 'TIMEOUT' && /mid-turn steer timed out/i.test(err.message),
+    )
+
+    assert.equal(
+      readJsonl(eventFile).some(
+        (e) => e.event === 'mcp_result' && e.text === 'REAL_TOOL_OUTPUT',
+      ),
+      false,
+    )
+
+    const nextTurn = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: variant.sessionId,
+        system: 'Sys.',
+        tools: [BASH_TOOL],
+        messages: [
+          { id: 'u-next', role: 'user', content: [{ type: 'text', text: 'NEXT_TURN' }] },
+        ],
+      }),
+    )
+    assert.equal(nextTurn.at(-1)?.reason.kind, 'stop')
+    assert.equal(await waitForEvent(eventFile, '"steer_late"'), true)
+    assert.equal(
+      readJsonl(eventFile).some(
+        (e) => e.event === 'mcp_result' && e.text === 'REAL_TOOL_OUTPUT',
+      ),
+      false,
+    )
+
+    // Follow-up must reuse the rebuilt session (late RPC must not poison needsRebuild).
+    const followUp = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: variant.sessionId,
+        system: 'Sys.',
+        tools: [BASH_TOOL],
+        messages: [
+          { id: 'u-next', role: 'user', content: [{ type: 'text', text: 'NEXT_TURN' }] },
+          {
+            id: 'a-next',
+            role: 'assistant',
+            source: { kind: 'model', provider: 'antigravity-acp' },
+            content: [{ type: 'text', text: 'ok' }],
+          },
+          { id: 'u-follow', role: 'user', content: [{ type: 'text', text: 'FOLLOW_UP' }] },
+        ],
+      }),
+    )
+    assert.equal(followUp.at(-1)?.reason.kind, 'stop')
+
+    const entries = readJsonl(logFile)
+    assert.equal(entries.length, 4)
+    assert.notEqual(entries[2].session, entries[0].session)
+    assert.equal(entries[3].session, entries[2].session)
+    const cancelled = readFileSync(cancelFile, 'utf8').trim().split('\n')
+    assert.ok(cancelled.includes(entries[0].session))
+  }
+})
+
+test('user abort while waiting for delayed mid-turn steer aborts cleanly without releasing MCP tool results', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-steer-abort-'))
+  const logFile = join(logDir, 'prompts.jsonl')
+  const cancelFile = join(logDir, 'cancels.log')
+  const eventFile = join(logDir, 'events.jsonl')
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const { runtime } = makeRuntime(t, {
+    env: {
+      FAKE_AGY_LOG: logFile,
+      FAKE_AGY_CANCEL_LOG: cancelFile,
+      FAKE_AGY_EVENT_LOG: eventFile,
+    },
+  })
+
+  const callId = await parkBashCall(runtime, 'S-STEER-ABORT')
+
+  const ac = new AbortController()
+  const timer = setTimeout(() => ac.abort(), 150)
+  let step2
+  try {
+    step2 = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-STEER-ABORT',
+        system: 'Sys.',
+        tools: [BASH_TOOL],
+        signal: ac.signal,
+        messages: steerDeliveryMessages(callId, 'STEER_DELAY 600'),
+      }),
+    )
+  } finally {
+    clearTimeout(timer)
+  }
+  assert.equal(step2.at(-1)?.reason.kind, 'aborted')
+
+  assert.equal(
+    readJsonl(eventFile).some(
+      (e) => e.event === 'mcp_result' && e.text === 'REAL_TOOL_OUTPUT',
+    ),
+    false,
+  )
+
+  const recovered = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-STEER-ABORT',
+      system: 'Sys.',
+      tools: [BASH_TOOL],
+      messages: [
+        { id: 'u-next', role: 'user', content: [{ type: 'text', text: 'NEXT_TURN' }] },
+      ],
+    }),
+  )
+  assert.equal(recovered.at(-1)?.reason.kind, 'stop')
+  assert.equal(await waitForEvent(eventFile, '"steer_late"'), true)
+  assert.equal(
+    readJsonl(eventFile).some(
+      (e) => e.event === 'mcp_result' && e.text === 'REAL_TOOL_OUTPUT',
+    ),
+    false,
+  )
+
+  const followUp = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-STEER-ABORT',
+      system: 'Sys.',
+      tools: [BASH_TOOL],
+      messages: [
+        { id: 'u-next', role: 'user', content: [{ type: 'text', text: 'NEXT_TURN' }] },
+        {
+          id: 'a-next',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'antigravity-acp' },
+          content: [{ type: 'text', text: 'ok' }],
+        },
+        { id: 'u-follow', role: 'user', content: [{ type: 'text', text: 'FOLLOW_UP' }] },
+      ],
+    }),
+  )
+  assert.equal(followUp.at(-1)?.reason.kind, 'stop')
+
+  const entries = readJsonl(logFile)
+  assert.equal(entries.length, 4)
+  assert.notEqual(entries[2].session, entries[0].session)
+  assert.equal(entries[3].session, entries[2].session)
   const cancelled = readFileSync(cancelFile, 'utf8').trim().split('\n')
   assert.ok(cancelled.includes(entries[0].session))
 })

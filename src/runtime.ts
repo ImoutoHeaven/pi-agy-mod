@@ -113,6 +113,7 @@ const SWEEP_INTERVAL_MS = 60_000
 const EMAIL_CACHE_TTL_MS = 10_000
 const STARTUP_TIMEOUT_MS = 120_000
 const SESSION_TIMEOUT_MS = 120_000
+const STEER_ACK_TIMEOUT_MS = 2_000
 const MAX_RETRY_COOLDOWN_MS = 90_000
 const HARNESS_BANNER_SAMPLE_LIMIT = 1_024
 const HARNESS_ERROR_BANNER_RE = /^\s*⚠\s+\S[\s\S]*$/
@@ -603,15 +604,37 @@ export class AntigravityRuntime {
               steerBlocks,
             )
             // Wait for agy to enqueue the steer (resolving the prior prompt) or
-            // reject it before releasing HTTP MCP tool results across transports.
-            await settleWithTimeout(
+            // reject it before releasing HTTP MCP tool results; on timeout or
+            // prior-prompt failure, cancel and fail closed rather than racing.
+            let priorFailed = false
+            const steerSettled = await settleWithTimeout(
               Promise.race([
-                priorSettled.promise,
+                priorSettled.promise.then((ok) => {
+                  if (!ok) priorFailed = true
+                }),
                 conv.turn.promptSettled.promise,
               ]),
-              2_000,
+              STEER_ACK_TIMEOUT_MS,
               options.signal,
             )
+            if (
+              (!steerSettled || priorFailed) &&
+              conv.turn.isActive &&
+              !options.signal?.aborted
+            ) {
+              if (conv.session.process.alive) {
+                conv.session.process.cancel(conv.session.sessionId)
+              }
+              conv.needsRebuild = true
+              conv.turn.fail(
+                new LlmError(
+                  priorFailed
+                    ? 'Antigravity ACP prior prompt failed before acknowledging mid-turn steer.'
+                    : 'Antigravity ACP mid-turn steer timed out before acknowledgement.',
+                  priorFailed ? 'PROVIDER_ERROR' : 'TIMEOUT',
+                ),
+              )
+            }
           }
           if (conv.turn.isActive && !options.signal?.aborted) {
             for (const msg of delivery.tools) {
@@ -896,7 +919,8 @@ export class AntigravityRuntime {
           let promptSettled = turnRef === undefined
           if (
             (outcome === 'aborted' || outcome === 'error') &&
-            turnRef !== undefined
+            turnRef !== undefined &&
+            !conv.needsRebuild
           ) {
             promptSettled = await settleWithTimeout(
               turnRef.promptSettled.promise,
@@ -996,24 +1020,32 @@ export class AntigravityRuntime {
   ): void {
     const segmentToken = turn.claimSegment()
     const settled = turn.promptSettled
+    let settledOk = false
     void this.runPromptSegment(conv, turn, proc, session, blocks, segmentToken)
       .then((result) => {
+        settledOk = true
         if (!turn.isCurrentSegment(segmentToken)) {
-          turn.recordSupersededUsage(result.usage)
+          if (turn.isActive) turn.recordSupersededUsage(result.usage)
           return
         }
+        if (!turn.isActive) return
         turn.segmentDone(result)
       })
       .catch((error) => {
         if (!turn.isCurrentSegment(segmentToken)) return
-        if (segmentToken > 1 && proc.alive) proc.cancel(session.sessionId)
-        if (error instanceof JsonRpcRemoteError && error.rpc.code === -32002) {
+        if (
+          error instanceof JsonRpcRemoteError &&
+          error.rpc.code === -32002 &&
+          conv.session === session
+        ) {
           conv.needsRebuild = true
         }
+        if (!turn.isActive) return
+        if (segmentToken > 1 && proc.alive) proc.cancel(session.sessionId)
         turn.fail(mapError(error))
       })
       .finally(() => {
-        settled.resolve()
+        settled.resolve(settledOk)
       })
   }
 
@@ -1036,7 +1068,7 @@ export class AntigravityRuntime {
     turn.estimatedContextTokens = undefined
 
     const result = await proc.prompt(session.sessionId, blocks)
-    if (!turn.isCurrentSegment(segmentToken)) return result
+    if (!turn.isCurrentSegment(segmentToken) || !turn.isActive) return result
     const checkStepsError =
       result.stopReason === 'end_turn' || result.stopReason === 'refusal'
     const hidden = this.harvestSessionTurnData(session, {
@@ -2036,7 +2068,7 @@ async function sleepAbortable(
 }
 
 async function settleWithTimeout(
-  promise: Promise<void>,
+  promise: Promise<unknown>,
   timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<boolean> {

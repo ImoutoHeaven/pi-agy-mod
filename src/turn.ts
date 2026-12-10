@@ -65,8 +65,8 @@ export class AcpTurn {
   steps = 0
   /** Monotonic timestamp (ms) of the most recent agent activity (refreshes inactivity guard). */
   lastActivityAtMs = performance.now()
-  /** Resolves when the underlying `session/prompt` RPC settles. */
-  promptSettled = deferred<void>()
+  /** Resolves when the underlying `session/prompt` RPC settles (`true` on resolve, `false` on error). */
+  promptSettled = deferred<boolean>()
 
   private readonly textFilter = new StreamTextFilter()
   private activeSegment = 0
@@ -199,7 +199,7 @@ export class AcpTurn {
     this.contextTokens = undefined
     this.estimatedContextTokens = undefined
     this.lastActivityAtMs = performance.now()
-    this.promptSettled = deferred<void>()
+    this.promptSettled = deferred<boolean>()
   }
 
   /** Record one `session/prompt` segment result without terminating the turn (may continue on `max_tokens`). */
