@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { spawnSync } from 'node:child_process'
 import {
   existsSync,
   mkdirSync,
@@ -16,16 +17,24 @@ import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { prepareHome } from '../src/preflight.ts'
 import {
+  claimLiveSession,
   classifyStepErrorPayload,
   extractContextWindowMetadata,
+  hasAnyLiveSessionOwner,
+  isSessionLiveInOtherOwner,
+  MAX_TOOLS_SIDECAR_BYTES,
   parseDurationSeconds,
+  pruneDeadLiveMarkers,
   pruneStaleSessionArtifacts,
   readSessionCursors,
+  readSessionToolsSidecar,
   readSessionTurnData,
+  releaseLiveSession,
   removeSessionArtifacts,
   resolveSessionDbPath,
   touchSessionDb,
   truncateSessionDb,
+  writeSessionToolsSidecar,
 } from '../src/session-db.ts'
 
 function makeTempHome(t) {
@@ -863,4 +872,174 @@ test('touchSessionDb refreshes mtime, pruneStaleSessionArtifacts honors preserve
     externalMtimeBefore,
     'symlinked target mtime must stay untouched',
   )
+})
+
+test('writeSessionToolsSidecar and readSessionToolsSidecar validate schema, size limit, containment, and symlinks', (t) => {
+  const home = makeTempHome(t)
+  const validTools = [
+    { name: 'read', description: 'Read file', inputSchema: { type: 'object', properties: {} } },
+  ]
+  assert.equal(writeSessionToolsSidecar(home, 'sess-tools', validTools), true)
+  assert.deepEqual(readSessionToolsSidecar(home, 'sess-tools'), validTools)
+
+  // ifChanged avoids rewriting identical content.
+  const sidecarPath = join(home, 'agy', 'conversations', 'sess-tools.tools.json')
+  const inoBefore = statSync(sidecarPath, { bigint: true }).ino
+  assert.equal(writeSessionToolsSidecar(home, 'sess-tools', validTools), true)
+  assert.equal(statSync(sidecarPath, { bigint: true }).ino, inoBefore)
+
+  // Invalid sessionIds and invalid tool arrays fail closed.
+  assert.equal(writeSessionToolsSidecar(home, '../bad', validTools), false)
+  assert.equal(readSessionToolsSidecar(home, '../bad'), undefined)
+  assert.equal(
+    writeSessionToolsSidecar(home, 'bad-tools', [{ name: '', description: 'x', inputSchema: {} }]),
+    false,
+  )
+  writeFileSync(
+    join(home, 'agy', 'conversations', 'corrupt-item.tools.json'),
+    JSON.stringify([{ name: '', description: 'empty', inputSchema: {} }]),
+  )
+  assert.equal(readSessionToolsSidecar(home, 'corrupt-item'), undefined)
+
+  // > 8 MiB sidecar is rejected.
+  writeFileSync(
+    join(home, 'agy', 'conversations', 'huge.tools.json'),
+    ' '.repeat(MAX_TOOLS_SIDECAR_BYTES + 1),
+  )
+  assert.equal(readSessionToolsSidecar(home, 'huge'), undefined)
+
+  // Junctioned conversations dir fails closed on write and read.
+  const jHome = makeTempHome(t)
+  const outsideDir = makeTempHome(t)
+  writeFileSync(join(outsideDir, 'ext.tools.json'), JSON.stringify(validTools))
+  mkdirSync(join(jHome, 'agy'), { recursive: true })
+  symlinkSync(
+    outsideDir,
+    join(jHome, 'agy', 'conversations'),
+    process.platform === 'win32' ? 'junction' : 'dir',
+  )
+  assert.equal(writeSessionToolsSidecar(jHome, 'ext', validTools), false)
+  assert.equal(readSessionToolsSidecar(jHome, 'ext'), undefined)
+
+  // Direct file symlink fails closed when host allows file symlinks.
+  const externalFile = join(home, 'external.tools.json')
+  writeFileSync(externalFile, JSON.stringify(validTools))
+  const linkedFile = join(home, 'agy', 'conversations', 'linked-sidecar.tools.json')
+  try {
+    symlinkSync(externalFile, linkedFile)
+  } catch (err) {
+    if (process.platform === 'win32' && err?.code === 'EPERM') return
+    throw err
+  }
+  assert.equal(readSessionToolsSidecar(home, 'linked-sidecar'), undefined)
+  assert.equal(writeSessionToolsSidecar(home, 'linked-sidecar', validTools), false)
+})
+
+test('live ownership markers handle dotted IDs, sibling owners, dead-PID reaping, and artifact protection', (t) => {
+  const home = makeTempHome(t)
+  const instA = '0123456789abcdef'
+  const instB = 'fedcba9876543210'
+
+  // Dotted session IDs s1 vs s1.2 must NOT collide.
+  assert.equal(claimLiveSession(home, 's1.2', instA), true)
+  assert.equal(isSessionLiveInOtherOwner(home, 's1', instB), false)
+  assert.equal(hasAnyLiveSessionOwner(home, 's1'), false)
+  assert.equal(isSessionLiveInOtherOwner(home, 's1.2', instB), true)
+  assert.equal(isSessionLiveInOtherOwner(home, 's1.2', instA), false)
+  assert.equal(hasAnyLiveSessionOwner(home, 's1.2'), true)
+
+  // Ambiguous / corrupt marker matching s1 fails closed.
+  writeFileSync(join(home, 'live', 's1.corrupt'), 'bad')
+  assert.equal(isSessionLiveInOtherOwner(home, 's1', instB), true)
+  assert.equal(hasAnyLiveSessionOwner(home, 's1'), true)
+  rmSync(join(home, 'live', 's1.corrupt'))
+
+  // Dead PID marker is reaped cleanly without touching live sibling markers.
+  const dead = spawnSync(process.execPath, ['-e', ''])
+  const deadPid = dead.pid
+  assert.ok(deadPid && deadPid > 0)
+  const deadMarker = join(home, 'live', `s1.${deadPid}.${instB}`)
+  writeFileSync(deadMarker, `${deadPid}\n`)
+  assert.equal(isSessionLiveInOtherOwner(home, 's1', instA), false)
+  assert.equal(existsSync(deadMarker), false, 'dead-PID marker should be reaped')
+  assert.equal(hasAnyLiveSessionOwner(home, 's1.2'), true, 'live sibling marker remains')
+
+  // Live parent PID marker blocks reuse and deletion.
+  const liveMarker = join(home, 'live', `s1.${process.ppid}.${instB}`)
+  writeFileSync(liveMarker, `${process.ppid}\n`)
+  assert.equal(isSessionLiveInOtherOwner(home, 's1', instA), true)
+  pruneDeadLiveMarkers(home)
+  assert.equal(existsSync(liveMarker), true, 'live parent PID marker survives pruneDeadLiveMarkers')
+
+  // removeSessionArtifacts refuses deletion while live owner holds marker, and deletes .tools.json once released.
+  const convDir = join(home, 'agy', 'conversations')
+  mkdirSync(convDir, { recursive: true })
+  writeFileSync(join(convDir, 's1.db'), 'db')
+  writeFileSync(join(convDir, 's1.tools.json'), '[]')
+  removeSessionArtifacts(home, 's1')
+  assert.equal(existsSync(join(convDir, 's1.db')), true)
+  assert.equal(existsSync(join(convDir, 's1.tools.json')), true)
+  rmSync(liveMarker)
+  removeSessionArtifacts(home, 's1')
+  assert.equal(existsSync(join(convDir, 's1.db')), false)
+  assert.equal(existsSync(join(convDir, 's1.tools.json')), false)
+
+  // Orphaned .tools.json sweeping in pruneStaleSessionArtifacts respects preserveIds and live ownership.
+  const nowMs = Date.now()
+  const tenDaysAgo = new Date(nowMs - 10 * 24 * 60 * 60 * 1000)
+  writeFileSync(join(convDir, 'orphan-aged.tools.json'), '[]')
+  writeFileSync(join(convDir, 'orphan-preserved.tools.json'), '[]')
+  writeFileSync(join(convDir, 'orphan-live.tools.json'), '[]')
+  writeFileSync(join(convDir, 'orphan-fresh.tools.json'), '[]')
+  utimesSync(join(convDir, 'orphan-aged.tools.json'), tenDaysAgo, tenDaysAgo)
+  utimesSync(join(convDir, 'orphan-preserved.tools.json'), tenDaysAgo, tenDaysAgo)
+  utimesSync(join(convDir, 'orphan-live.tools.json'), tenDaysAgo, tenDaysAgo)
+  assert.equal(claimLiveSession(home, 'orphan-live', instA), true)
+
+  pruneStaleSessionArtifacts(
+    home,
+    7 * 24 * 60 * 60 * 1000,
+    nowMs,
+    new Set(['orphan-preserved']),
+  )
+  assert.equal(existsSync(join(convDir, 'orphan-aged.tools.json')), false)
+  assert.equal(existsSync(join(convDir, 'orphan-preserved.tools.json')), true)
+  assert.equal(existsSync(join(convDir, 'orphan-live.tools.json')), true)
+  assert.equal(existsSync(join(convDir, 'orphan-fresh.tools.json')), true)
+  releaseLiveSession(home, 'orphan-live', instA)
+  releaseLiveSession(home, 's1.2', instA)
+
+  // Junctioned live/ fails closed.
+  const jHome = makeTempHome(t)
+  const outsideLive = makeTempHome(t)
+  symlinkSync(
+    outsideLive,
+    join(jHome, 'live'),
+    process.platform === 'win32' ? 'junction' : 'dir',
+  )
+  assert.equal(hasAnyLiveSessionOwner(jHome, 'any'), true)
+  assert.equal(isSessionLiveInOtherOwner(jHome, 'any', instA), true)
+  assert.equal(claimLiveSession(jHome, 'any', instA), false)
+
+  // Malformed PIDs (0, leading-zero, huge) fail closed instead of skipping.
+  const malHome = makeTempHome(t)
+  mkdirSync(join(malHome, 'live'), { recursive: true })
+  for (const badName of [
+    `bad.0.${instB}`,
+    `bad.0123.${instB}`,
+    `bad.99999999999999999999.${instB}`,
+  ]) {
+    writeFileSync(join(malHome, 'live', badName), 'x')
+    assert.equal(hasAnyLiveSessionOwner(malHome, 'bad'), true, badName)
+    assert.equal(isSessionLiveInOtherOwner(malHome, 'bad', instA), true, badName)
+    rmSync(join(malHome, 'live', badName))
+  }
+
+  // Case-insensitive matching on Windows prevents bypassing markers via case variation.
+  if (process.platform === 'win32') {
+    assert.equal(claimLiveSession(malHome, 'CaseSess', instB), true)
+    assert.equal(isSessionLiveInOtherOwner(malHome, 'casesess', instA), true)
+    assert.equal(hasAnyLiveSessionOwner(malHome, 'CASESESS'), true)
+    releaseLiveSession(malHome, 'CaseSess', instB)
+  }
 })

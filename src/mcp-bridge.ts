@@ -35,6 +35,21 @@ export interface BridgeTool {
   inputSchema: Record<string, unknown>
 }
 
+/** Validate an untrusted array of {@link BridgeTool} descriptors. */
+export function isValidBridgeTools(raw: unknown): raw is BridgeTool[] {
+  return (
+    Array.isArray(raw) &&
+    raw.every(
+      (t) =>
+        isRecord(t) &&
+        typeof t.name === 'string' &&
+        t.name.length > 0 &&
+        typeof t.description === 'string' &&
+        isRecord(t.inputSchema),
+    )
+  )
+}
+
 /** MCP descriptor of {@link CALL_TOOL_NAME}. */
 export const CALL_TOOL: BridgeTool = {
   name: CALL_TOOL_NAME,

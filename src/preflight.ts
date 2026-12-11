@@ -15,7 +15,6 @@ import {
   existsSync,
   fstatSync,
   lstatSync,
-  mkdirSync,
   openSync,
   readdirSync,
   readFileSync,
@@ -28,9 +27,15 @@ import { homedir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { readJson } from './config.ts'
-import { pruneStaleSessionArtifacts, removeArtifacts } from './session-db.ts'
+import {
+  pruneDeadLiveMarkers,
+  pruneStaleSessionArtifacts,
+  removeArtifacts,
+} from './session-db.ts'
 import {
   atomicWriteFile,
+  ensureRealDirectory,
+  isProcessAlive,
   isRecord,
   lstatBigIntOrMissing,
   lstatOrMissing,
@@ -299,31 +304,6 @@ export function isDefaultPiAgyHome(
     : actual === expected
 }
 
-function ensureRealDirectory(
-  root: string,
-  segments: readonly string[],
-): string {
-  const rootStat = lstatOrMissing(root)
-  if (rootStat === undefined) {
-    mkdirSync(root, { recursive: true })
-  } else if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
-    throw new Error(`Refusing to use symlink or non-directory path: ${root}`)
-  }
-  let current = root
-  for (const segment of segments) {
-    current = join(current, segment)
-    const st = lstatOrMissing(current)
-    if (st === undefined) {
-      mkdirSync(current)
-    } else if (st.isSymbolicLink() || !st.isDirectory()) {
-      throw new Error(
-        `Refusing to use symlink or non-directory path: ${current}`,
-      )
-    }
-  }
-  return current
-}
-
 /**
  * Seed or refresh the isolated `antigravity-oauth-token` file from the user's
  * Antigravity CLI home (`ANTIGRAVITY_CLI_HOME`, `AGY_HOME`, or
@@ -425,13 +405,10 @@ export function syncOAuthToken(
 /** Optional controls for isolated home preparation. */
 export interface PrepareHomeOptions {
   /**
-   * Controls startup cleanup of ACP conversation artifacts and rotated logs.
-   * - `true` (default): wipe stale ACP artifacts when no sibling PID is active.
-   * - `false`: skip artifact cleanup.
-   * - `{ maxAgeMs, preserveIds? }`: prune only per-session conversation DBs older
-   *   than `maxAgeMs` (skipping any session id in `preserveIds`) plus rotated
-   *   `acp.log.<pid>` files, preserving recent or checkpointed sessions and
-   *   `conversation_summaries.db` for cached `/fork` and `/resume`.
+   * Controls startup cleanup of ACP conversation artifacts, dead-PID logs, and dead live markers.
+   * - `true` (default): wipe stale ACP artifacts when no sibling PID is active, and reap dead-PID `acp.<pid>.log(.n)` / `acp.log.<pid>` and `<home>/live/*` markers.
+   * - `false`: skip artifact, log, and live-marker cleanup.
+   * - `{ maxAgeMs, preserveIds? }`: prune only per-session conversation DBs and orphaned `.tools.json` sidecars older than `maxAgeMs` (skipping `preserveIds` and live owners) when no sibling PID is active, plus dead-PID logs and live markers, preserving recent or checkpointed sessions and `conversation_summaries.db`.
    */
   cleanArtifacts?:
     | boolean
@@ -505,11 +482,33 @@ export function prepareHome(
         'jetbox_summaries_proto.pb',
       ])
     }
+  }
+  if (cleanMode !== false) {
+    pruneDeadLiveMarkers(home)
     try {
-      removeArtifacts(
-        home,
-        readdirSync(home).filter((name) => /^acp\.log\.\d+$/.test(name)),
-      )
+      const realHome = realpathSync(home)
+      for (const name of readdirSync(realHome)) {
+        const match = /^acp\.(?:log\.(\d+)|(\d+)\.log(?:\.\d+)?)$/.exec(name)
+        if (!match) continue
+        const pid = Number(match[1] ?? match[2])
+        if (
+          !Number.isSafeInteger(pid) ||
+          pid <= 0 ||
+          pid === process.pid ||
+          isProcessAlive(pid)
+        ) {
+          continue
+        }
+        try {
+          const target = join(realHome, name)
+          const st = lstatOrMissing(target)
+          if (st !== undefined && !st.isSymbolicLink() && st.isFile()) {
+            rmSync(target, { force: true })
+          }
+        } catch {
+          // Locked or unreadable log can be retried on the next startup.
+        }
+      }
     } catch {
       // Log cleanup is best-effort when the home cannot be listed.
     }
@@ -577,16 +576,6 @@ export const REQUIRED_DOORSTOP_MODS = [
   'no-tool-summary.json',
 ] as const
 
-function isProcessAlive(pid: number): boolean {
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (error) {
-    return (error as NodeJS.ErrnoException)?.code === 'EPERM'
-  }
-}
-
 /** Register the current process under `<home>/pids/<pid>` so sibling processes do not wipe live artifacts. */
 export function registerHomePid(home: string): void {
   try {
@@ -600,7 +589,24 @@ export function registerHomePid(home: string): void {
 /** Remove the current process's PID marker from `<home>/pids/<pid>`. */
 export function unregisterHomePid(home: string): void {
   try {
-    rmSync(join(home, 'pids', String(process.pid)), { force: true })
+    const homeStat = lstatOrMissing(home)
+    if (
+      homeStat === undefined ||
+      homeStat.isSymbolicLink() ||
+      !homeStat.isDirectory()
+    ) {
+      return
+    }
+    const pidsDir = join(home, 'pids')
+    const pidsStat = lstatOrMissing(pidsDir)
+    if (
+      pidsStat === undefined ||
+      pidsStat.isSymbolicLink() ||
+      !pidsStat.isDirectory()
+    ) {
+      return
+    }
+    rmSync(join(pidsDir, String(process.pid)), { force: true })
   } catch {
     // Best-effort cleanup.
   }

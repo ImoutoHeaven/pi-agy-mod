@@ -16,7 +16,7 @@ import {
 } from 'node:fs'
 import { join } from 'node:path'
 import type { CommandRunner } from './preflight.ts'
-import { isPathContained, isRecord } from './util.ts'
+import { isPathContained, isRecord, lstatOrMissing } from './util.ts'
 
 /** Best-effort identity from local logs and ACP subscription metadata. */
 export interface AccountInfo {
@@ -123,6 +123,96 @@ function collectDirectoryLogs(dir: string): string[] {
     unique.push(item.realPath)
   }
   return unique
+}
+
+const MAX_HOME_PID_LOGS = 4
+const HOME_PID_LOG_FILE = /^acp\.(\d+)\.log$/
+
+/**
+ * Build symlink-safe, `isPathContained`-verified log candidates under `home`:
+ * current `acp.<pid>.log`, up to 4 newest `acp.<otherPid>.log`, legacy `acp.log`,
+ * then `<home>/agy`.
+ */
+export function collectHomeLogCandidates(
+  home: string,
+  currentPid: number = process.pid,
+): string[] {
+  let homeStat
+  try {
+    homeStat = lstatOrMissing(home)
+  } catch {
+    return []
+  }
+  if (
+    homeStat === undefined ||
+    homeStat.isSymbolicLink() ||
+    !homeStat.isDirectory()
+  ) {
+    return []
+  }
+  let realHome: string
+  try {
+    realHome = realpathSync(home)
+  } catch {
+    return []
+  }
+  const resolveHomeLog = (name: string): LogCandidate | undefined => {
+    try {
+      const candidatePath = join(realHome, name)
+      const st = lstatOrMissing(candidatePath)
+      if (st === undefined || st.isSymbolicLink() || !st.isFile()) {
+        return undefined
+      }
+      return resolveContainedLog(realHome, candidatePath, name)
+    } catch {
+      return undefined
+    }
+  }
+  const results: string[] = []
+  const seen = new Set<string>()
+  const addCandidate = (entry: LogCandidate | undefined): void => {
+    if (entry === undefined || seen.has(entry.realPath)) return
+    seen.add(entry.realPath)
+    results.push(entry.realPath)
+  }
+
+  addCandidate(resolveHomeLog(`acp.${currentPid}.log`))
+
+  const others: LogCandidate[] = []
+  try {
+    for (const name of readdirSync(realHome)) {
+      const match = HOME_PID_LOG_FILE.exec(name)
+      if (!match) continue
+      const pid = Number(match[1])
+      if (pid === currentPid) continue
+      const entry = resolveHomeLog(name)
+      if (entry !== undefined) others.push(entry)
+    }
+  } catch {
+    // Missing or unreadable home directory entries.
+  }
+  others.sort(compareLogCandidates)
+  for (const item of others.slice(0, MAX_HOME_PID_LOGS)) {
+    addCandidate(item)
+  }
+
+  addCandidate(resolveHomeLog('acp.log'))
+
+  try {
+    const agyDir = join(realHome, 'agy')
+    const agyStat = lstatOrMissing(agyDir)
+    if (
+      agyStat !== undefined &&
+      !agyStat.isSymbolicLink() &&
+      agyStat.isDirectory()
+    ) {
+      const realAgy = realpathSync(agyDir)
+      if (isPathContained(realHome, realAgy)) results.push(realAgy)
+    }
+  } catch {
+    // Ignore unreadable agy directory.
+  }
+  return results
 }
 
 /**

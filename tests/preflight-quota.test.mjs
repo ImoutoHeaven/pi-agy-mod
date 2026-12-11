@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { spawnSync } from 'node:child_process'
 import { test } from 'node:test'
 import {
   mkdtempSync,
@@ -26,6 +27,7 @@ import {
   syncOAuthToken,
 } from '../src/preflight.ts'
 import {
+  claimLiveSession,
   removeSessionArtifacts,
   extractContextWindowMetadata,
   readSessionCursors,
@@ -41,7 +43,12 @@ import {
 import extension from '../index.ts'
 import { formatQuota, formatStatus } from '../src/format.ts'
 import { runCommand, spawnAcp } from '../src/host.ts'
-import { parseUsage, QuotaReader, readLoggedEmail } from '../src/quota.ts'
+import {
+  collectHomeLogCandidates,
+  parseUsage,
+  QuotaReader,
+  readLoggedEmail,
+} from '../src/quota.ts'
 
 function tryFileSymlink(target, path) {
   try {
@@ -83,6 +90,9 @@ function isolateHome(t) {
 
 test('startup removes stale ACP data and numeric log backups while preserving persistent files', (t) => {
   const home = isolateHome(t)
+  const dead1 = spawnSync(process.execPath, ['-e', '']).pid
+  const dead2 = spawnSync(process.execPath, ['-e', '']).pid
+  assert.ok(dead1 && dead1 > 0 && dead2 && dead2 > 0)
   const stale = [
     'agy/conversations/session.db',
     'agy/conversations/session.db-wal',
@@ -92,8 +102,8 @@ test('startup removes stale ACP data and numeric log backups while preserving pe
     'agy/conversation_summaries.db-wal',
     'agy/conversation_summaries.db-shm',
     'agy/jetbox_summaries_proto.pb',
-    'acp.log.123',
-    'acp.log.456',
+    `acp.log.${dead1}`,
+    `acp.log.${dead2}`,
   ]
   const retained = [
     'acp.log',
@@ -101,7 +111,7 @@ test('startup removes stale ACP data and numeric log backups while preserving pe
     'agy/antigravity-oauth-token',
     'agy/other-data',
     'acp.log.backup',
-    'acp.log.123.old',
+    `acp.log.${dead1}.old`,
   ]
   for (const name of [...stale, ...retained]) {
     const path = join(home, name)
@@ -1126,7 +1136,11 @@ test('commands route formatted notices and reject unknown arguments without quer
   let command,
     notice,
     snapshot = quotaSnapshot([0.2])
-  t.mock.method(AntigravityRuntime.prototype, 'status', () => statusSnapshot)
+  const statusMock = t.mock.method(
+    AntigravityRuntime.prototype,
+    'status',
+    () => statusSnapshot,
+  )
   const read = t.mock.method(
     QuotaReader.prototype,
     'read',
@@ -1175,6 +1189,7 @@ test('commands route formatted notices and reject unknown arguments without quer
     await command.handler('quota', ctx)
     assert.match(notice.text, /Not logged in/)
     assert.equal(notice.level, 'error')
+    statusMock.mock.restore()
     t.mock.method(AntigravityRuntime.prototype, 'status', () => ({
       ...statusSnapshot,
       state: 'error',
@@ -2268,4 +2283,133 @@ test('parseUsage rejects non-object JSON roots and filters malformed group entri
       ],
     },
   ])
+})
+
+test('prepareHome reaps dead-PID logs and live markers even with live sibling PIDs while retaining legacy acp.log and live sibling logs', (t) => {
+  const home = isolateHome(t)
+  const dead = spawnSync(process.execPath, ['-e', ''])
+  const deadPid = dead.pid
+  assert.ok(deadPid && deadPid > 0)
+  const liveSiblingPid = process.ppid
+
+  mkdirSync(join(home, 'pids'), { recursive: true })
+  writeFileSync(join(home, 'pids', String(liveSiblingPid)), `${liveSiblingPid}\n`)
+  mkdirSync(join(home, 'agy', 'conversations'), { recursive: true })
+  writeFileSync(join(home, 'agy', 'conversations', 'sibling.db'), 'keep-sibling-db')
+
+  // Dead-PID logs (both acp.log.<pid> and acp.<pid>.log(.n)) and dead live marker.
+  const deadFiles = [
+    `acp.log.${deadPid}`,
+    `acp.${deadPid}.log`,
+    `acp.${deadPid}.log.1`,
+    `live/dead-sess.${deadPid}.0123456789abcdef`,
+  ]
+  const keptFiles = [
+    'acp.log',
+    `acp.${process.pid}.log`,
+    `acp.${liveSiblingPid}.log`,
+    `acp.${liveSiblingPid}.log.1`,
+    `live/live-sess.${liveSiblingPid}.0123456789abcdef`,
+    'agy/conversations/sibling.db',
+  ]
+  for (const rel of [...deadFiles, ...keptFiles]) {
+    const full = join(home, rel)
+    mkdirSync(join(full, '..'), { recursive: true })
+    writeFileSync(full, rel)
+  }
+
+  prepareHome(home, join(home, 'no-user-auth'), undefined, undefined, {
+    cleanArtifacts: true,
+  })
+  for (const rel of deadFiles) {
+    assert.equal(existsSync(join(home, rel)), false, `expected dead file removed: ${rel}`)
+  }
+  for (const rel of keptFiles) {
+    assert.equal(existsSync(join(home, rel)), true, `expected live/legacy file retained: ${rel}`)
+  }
+
+  // cleanArtifacts: false skips dead-PID log/marker reaping too.
+  writeFileSync(join(home, `acp.${deadPid}.log`), 'keep')
+  const deadKeepMarker = join(
+    home,
+    'live',
+    `keep-dead.${deadPid}.0123456789abcdef`,
+  )
+  mkdirSync(join(home, 'live'), { recursive: true })
+  writeFileSync(deadKeepMarker, `${deadPid}\n`)
+  prepareHome(home, join(home, 'no-user-auth'), undefined, undefined, {
+    cleanArtifacts: false,
+  })
+  assert.equal(existsSync(join(home, `acp.${deadPid}.log`)), true)
+  assert.equal(existsSync(deadKeepMarker), true)
+})
+
+test('collectHomeLogCandidates and accountInfo discover per-PID logs safely without following symlinks', (t) => {
+  const home = isolateHome(t)
+  const outside = mkdtempSync(join(tmpdir(), 'pi-log-outside-'))
+  t.after(() => rmSync(outside, { recursive: true, force: true }))
+  const outsideAgy = join(outside, 'agy')
+  mkdirSync(outsideAgy, { recursive: true })
+  writeFileSync(
+    join(outsideAgy, 'cli.log'),
+    'applyAuthResult: email=escaped@example.com\n',
+  )
+  symlinkSync(
+    outsideAgy,
+    join(home, 'agy'),
+    process.platform === 'win32' ? 'junction' : 'dir',
+  )
+
+  // Current PID log absent; create 5 other-PID logs + legacy acp.log -> only 4 newest other-PID + legacy included.
+  const now = Date.now()
+  for (let i = 1; i <= 5; i++) {
+    const p = join(home, `acp.${100000 + i}.log`)
+    writeFileSync(p, `applyAuthResult: email=other-${i}@example.com\n`)
+    const ts = new Date(now - (6 - i) * 1000)
+    utimesSync(p, ts, ts)
+  }
+  const legacy = join(home, 'acp.log')
+  writeFileSync(legacy, 'applyAuthResult: email=legacy@example.com\n')
+
+  const candidates = collectHomeLogCandidates(home, process.pid)
+  assert.equal(candidates.length, 5)
+  assert.equal(candidates.some((p) => p.endsWith('acp.100001.log')), false, 'oldest 5th sibling log trimmed')
+  assert.equal(candidates[0].endsWith('acp.100005.log'), true)
+  assert.equal(candidates[4].endsWith('acp.log'), true)
+
+  // Current PID log takes top priority over other-PID and legacy logs.
+  writeFileSync(
+    join(home, `acp.${process.pid}.log`),
+    'applyAuthResult: email=current-pid@example.com\n',
+  )
+  const rt = new AntigravityRuntime({
+    config: { ...DEFAULT_CONFIG, home, requireDoorstop: false },
+    spawnAcp() {
+      throw new Error('unexpected')
+    },
+    runCommand() {
+      throw new Error('unexpected')
+    },
+    log: { info() {}, warn() {} },
+    onModelsChanged() {},
+  })
+  t.after(() => rt.dispose())
+  assert.equal(rt.status().account?.email, 'current-pid@example.com')
+
+  // Remove current PID log -> newest sibling wins, and escaped agy/ junction is never read.
+  rmSync(join(home, `acp.${process.pid}.log`))
+  rt.emailCache = undefined
+  assert.equal(rt.status().account?.email, 'other-5@example.com')
+
+  // Remove all acp logs -> escaped agy/ junction is still ignored.
+  for (let i = 1; i <= 5; i++) rmSync(join(home, `acp.${100000 + i}.log`))
+  rmSync(legacy)
+  rt.emailCache = undefined
+  assert.equal(rt.status().account?.email, undefined)
+
+  // Missing or non-directory home fails closed to [] without throwing.
+  assert.deepEqual(collectHomeLogCandidates(join(home, 'missing-home')), [])
+  const fileAsHome = join(home, 'not-a-dir')
+  writeFileSync(fileAsHome, 'file')
+  assert.deepEqual(collectHomeLogCandidates(fileAsHome), [])
 })

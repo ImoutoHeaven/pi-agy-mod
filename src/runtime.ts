@@ -58,6 +58,7 @@ import {
   MCP_SERVER_NAME,
   McpBridge,
   consumeToolDelta,
+  isValidBridgeTools,
   toBridgeTools,
   type BridgeCallRequest,
   type BridgeContent,
@@ -94,16 +95,22 @@ import {
   isTransientServerError,
   PERMISSION_DENIED_RE,
   RATE_LIMIT_RE,
+  claimLiveSession,
+  isSessionLiveInOtherOwner,
   readSessionCursors,
+  readSessionToolsSidecar,
   readSessionTurnData,
+  releaseLiveSession,
   removeSessionArtifacts,
   resolveSessionDbPath,
   touchSessionDb,
   truncateSessionDb,
+  writeSessionToolsSidecar,
   type HiddenTurnError,
 } from './session-db.ts'
 import {
   QuotaReader,
+  collectHomeLogCandidates,
   readLoggedEmail,
   type AccountInfo,
   type QuotaSnapshot,
@@ -183,6 +190,7 @@ interface LiveSession {
   effort: Effort | undefined
   metaFloorIdx: number | null
   readonly hasHistory: boolean
+  toolsSidecarWritten: boolean
 }
 
 interface TenantBinding {
@@ -201,6 +209,12 @@ type DeltaResolution =
   | { readonly kind: 'messages'; readonly messages: readonly RequestMessage[] }
   | { readonly kind: 'continuation' }
 
+class SessionBlockedError extends Error {
+  constructor(sessionId: string) {
+    super(`Session ${sessionId} is claimed by another live owner`)
+  }
+}
+
 /** Serializable checkpoint captured at a clean settled turn for cached fork/revert/resume. */
 export interface SessionCheckpoint {
   readonly version: 1
@@ -211,7 +225,8 @@ export interface SessionCheckpoint {
   readonly systemHash: string
   readonly knownIds: readonly string[]
   readonly issuedIds: readonly string[]
-  readonly advertisedTools: readonly BridgeTool[]
+  readonly advertisedTools?: readonly BridgeTool[]
+  readonly toolsDigest?: string
   readonly knownTools?: Readonly<Record<string, string>>
   readonly model?: string
   readonly effort?: Effort
@@ -260,16 +275,19 @@ export function parseSessionCheckpoint(
   ) {
     return undefined
   }
-  if (
-    !Array.isArray(raw.advertisedTools) ||
-    !raw.advertisedTools.every(
-      (t) =>
-        isRecord(t) &&
-        typeof t.name === 'string' &&
-        typeof t.description === 'string' &&
-        isRecord(t.inputSchema),
-    )
-  ) {
+  let advertisedTools: BridgeTool[] | undefined
+  if (raw.advertisedTools !== undefined) {
+    if (!isValidBridgeTools(raw.advertisedTools)) return undefined
+    advertisedTools = raw.advertisedTools
+  }
+  let toolsDigest: string | undefined
+  if (raw.toolsDigest !== undefined) {
+    if (typeof raw.toolsDigest !== 'string' || raw.toolsDigest.length === 0) {
+      return undefined
+    }
+    toolsDigest = raw.toolsDigest
+  }
+  if (advertisedTools === undefined && toolsDigest === undefined) {
     return undefined
   }
   if (typeof raw.hasHistory !== 'boolean') return undefined
@@ -295,7 +313,8 @@ export function parseSessionCheckpoint(
     systemHash: raw.systemHash,
     knownIds: [...raw.knownIds],
     issuedIds: [...raw.issuedIds],
-    advertisedTools: raw.advertisedTools as BridgeTool[],
+    ...(advertisedTools !== undefined ? { advertisedTools } : {}),
+    ...(toolsDigest !== undefined ? { toolsDigest } : {}),
     ...(knownTools !== undefined ? { knownTools } : {}),
     ...(model !== undefined ? { model } : {}),
     ...(effort !== undefined ? { effort } : {}),
@@ -342,6 +361,7 @@ export class AntigravityRuntime {
   readonly catalog: ModelCatalog
   readonly quota: QuotaReader
   private readonly home: string
+  private readonly instanceId = randomBytes(8).toString('hex')
   private process: AcpProcess | undefined
   private starting: Promise<AcpProcess> | undefined
   private startingProc: AcpProcess | undefined
@@ -355,6 +375,7 @@ export class AntigravityRuntime {
   private readonly resumableSessions = new Map<string, ResumableSession>()
   private readonly stagedCheckpoints = new Map<string, SessionCheckpoint>()
   private readonly checkpointedAcpIds = new Set<string>()
+  private readonly claimedByProc = new Map<AcpProcess, Set<string>>()
   private readonly deferredCleanupByProc = new Map<AcpProcess, Set<string>>()
   private readonly tenants = new Map<string, TenantBinding>()
   private readonly modelCooldownUntilMs = new Map<string, number>()
@@ -497,6 +518,7 @@ export class AntigravityRuntime {
         },
         SESSION_TIMEOUT_MS,
       )
+      this.claimSession(proc, created.sessionId)
       try {
         if (
           this.catalog.observe(
@@ -508,8 +530,15 @@ export class AntigravityRuntime {
           this.host.onModelsChanged()
         }
       } finally {
-        await proc.closeSession(created.sessionId).catch(() => {})
-        removeSessionArtifacts(this.home, created.sessionId)
+        const closed = proc.hasExited
+          ? true
+          : await proc.closeSession(created.sessionId).catch(() => false)
+        if (closed || proc.hasExited) {
+          this.releaseClaimedSession(proc, created.sessionId)
+          removeSessionArtifacts(this.home, created.sessionId)
+        } else {
+          this.deferSessionCleanup(proc, created.sessionId)
+        }
         if (wasIdle && this.activeStreams === 0 && this.conversations.size === 0) {
           this.detachProcess(proc)
           await this.bridge.close()
@@ -615,10 +644,21 @@ export class AntigravityRuntime {
       this.resetConversationTracking(conv, { clearSystemHash: true })
       conv.lastCleanCheckpoint = undefined
       this.conversations.delete(sessionId)
-      if (sid && proc?.alive) await proc.closeSession(sid).catch(() => {})
-      if (sid && !preserve) {
-        removeSessionArtifacts(this.home, sid)
-        this.checkpointedAcpIds.delete(sid)
+      if (sid) {
+        const closed =
+          proc === undefined || proc.hasExited
+            ? true
+            : await proc.closeSession(sid).catch(() => false)
+        if (closed || proc === undefined || proc.hasExited) {
+          this.releaseClaimedSession(proc, sid)
+          if (!preserve) {
+            removeSessionArtifacts(this.home, sid)
+            this.checkpointedAcpIds.delete(sid)
+          }
+        } else if (!preserve) {
+          this.checkpointedAcpIds.delete(sid)
+          this.deferSessionCleanup(proc, sid)
+        }
       }
     } finally {
       release()
@@ -687,10 +727,11 @@ export class AntigravityRuntime {
       const procs = new Set<AcpProcess>()
       if (proc) procs.add(proc)
       if (startingProc) procs.add(startingProc)
+      for (const p of this.claimedByProc.keys()) procs.add(p)
       for (const p of this.deferredCleanupByProc.keys()) procs.add(p)
+      await Promise.all([...procs].map((p) => p.stopAndWait()))
       for (const p of procs) {
-        await p.stopAndWait()
-        if (p.hasExited) this.drainDeferredCleanup(p)
+        if (p.hasExited) this.releaseClaimedForProc(p)
       }
       await this.bridge.close()
       if (!preserve || this.deferredCleanupByProc.size === 0) {
@@ -1156,141 +1197,145 @@ export class AntigravityRuntime {
           turnRef.abandon('Stream closed before completion.')
         }
       } finally {
-        const conv = this.conversations.get(key) ?? activeConv
-        if (conv) {
-          conv.inUse = false
-          conv.lastUsedMs = this.monotonicNow()
-          if (conv.ephemeral) {
-            if (conv.turn !== undefined) {
-              const wasActive = conv.turn.isActive
-              if (wasActive && conv.session?.process.alive) {
-                conv.session.process.cancel(conv.session.sessionId)
+        try {
+          const conv = this.conversations.get(key) ?? activeConv
+          if (conv) {
+            conv.inUse = false
+            conv.lastUsedMs = this.monotonicNow()
+            if (conv.ephemeral) {
+              if (conv.turn !== undefined) {
+                const wasActive = conv.turn.isActive
+                if (wasActive && conv.session?.process.alive) {
+                  conv.session.process.cancel(conv.session.sessionId)
+                }
+                conv.turn.abandon('Ephemeral stream ended.')
+                if (wasActive || !conv.turn.promptSettled.settled) {
+                  await settleWithTimeout(conv.turn.promptSettled.promise, 2_000)
+                }
+                conv.turn = undefined
               }
-              conv.turn.abandon('Ephemeral stream ended.')
-              if (wasActive || !conv.turn.promptSettled.settled) {
-                await settleWithTimeout(conv.turn.promptSettled.promise, 2_000)
+              const sid = conv.session?.sessionId
+              const proc = conv.session?.process
+              this.clearSession(conv)
+              this.conversations.delete(key)
+              if (sid) {
+                let closed = false
+                if (proc === undefined || proc.hasExited) {
+                  closed = true
+                } else if (options.signal?.aborted) {
+                  await settleWithTimeout(
+                    proc.closeSession(sid).then(
+                      (ok) => {
+                        closed = ok
+                      },
+                      () => {},
+                    ),
+                    2_000,
+                  )
+                } else {
+                  closed = await proc.closeSession(sid).catch(() => false)
+                }
+                if (closed || proc === undefined || proc.hasExited) {
+                  this.releaseClaimedSession(proc, sid)
+                  removeSessionArtifacts(this.home, sid)
+                } else {
+                  this.deferSessionCleanup(proc, sid)
+                }
               }
-              conv.turn = undefined
-            }
-            const sid = conv.session?.sessionId
-            const proc = conv.session?.process
-            this.clearSession(conv)
-            this.conversations.delete(key)
-            if (sid) {
-              let closed = false
-              if (proc === undefined || proc.hasExited) {
-                closed = true
-              } else if (options.signal?.aborted) {
-                await settleWithTimeout(
-                  proc.closeSession(sid).then(
-                    (ok) => {
-                      closed = ok
-                    },
-                    () => {},
-                  ),
+            } else {
+              if (conv.turn && outcome === 'error' && conv.turn.isActive) {
+                if (conv.session?.process.alive) {
+                  conv.session.process.cancel(conv.session.sessionId)
+                }
+                conv.turn.abandon('Stream terminated with error.')
+              }
+              let promptSettled = turnRef === undefined
+              if (
+                (outcome === 'aborted' || outcome === 'error') &&
+                turnRef !== undefined &&
+                !conv.needsRebuild
+              ) {
+                promptSettled = await settleWithTimeout(
+                  turnRef.promptSettled.promise,
                   2_000,
                 )
+              }
+              const hasSubstantiveOutput =
+                attempt.emittedToolCall ||
+                (attempt.emittedTextSample.length > 0 &&
+                  (attempt.emittedTextSample.length >
+                    HARNESS_BANNER_SAMPLE_LIMIT ||
+                    !HARNESS_ERROR_BANNER_RE.test(attempt.emittedTextSample)))
+              if (outcome === 'completed') {
+                conv.failedTurn = undefined
               } else {
-                closed = await proc.closeSession(sid).catch(() => false)
-              }
-              if (closed || proc === undefined || proc.hasExited) {
-                removeSessionArtifacts(this.home, sid)
-              } else {
-                this.deferSessionCleanup(proc, sid)
-              }
-            }
-          } else {
-            if (conv.turn && outcome === 'error' && conv.turn.isActive) {
-              if (conv.session?.process.alive) {
-                conv.session.process.cancel(conv.session.sessionId)
-              }
-              conv.turn.abandon('Stream terminated with error.')
-            }
-            let promptSettled = turnRef === undefined
-            if (
-              (outcome === 'aborted' || outcome === 'error') &&
-              turnRef !== undefined &&
-              !conv.needsRebuild
-            ) {
-              promptSettled = await settleWithTimeout(
-                turnRef.promptSettled.promise,
-                2_000,
-              )
-            }
-            const hasSubstantiveOutput =
-              attempt.emittedToolCall ||
-              (attempt.emittedTextSample.length > 0 &&
-                (attempt.emittedTextSample.length >
-                  HARNESS_BANNER_SAMPLE_LIMIT ||
-                  !HARNESS_ERROR_BANNER_RE.test(attempt.emittedTextSample)))
-            if (outcome === 'completed') {
-              conv.failedTurn = undefined
-            } else {
-              const canPreserveSession =
-                (!attempt.resumedParkedTurn || attempt.deliveredParkedTools) &&
-                !hasSubstantiveOutput &&
-                !conv.needsRebuild &&
-                ((outcome === 'error' &&
-                  (conv.turn === undefined ||
-                    (conv.turn.failure !== undefined && promptSettled))) ||
-                  (outcome === 'aborted' &&
-                    !attempt.emittedReasoning &&
-                    promptSettled))
-              if (canPreserveSession) {
-                if (
-                  attempt.resumedParkedTurn ||
-                  attempt.retryingParkedDelivery
-                ) {
-                  if (currentHistoryIds !== undefined) {
-                    conv.failedTurn = {
-                      committedIds: currentHistoryIds,
-                      mode: 'parked-delivery',
+                const canPreserveSession =
+                  (!attempt.resumedParkedTurn || attempt.deliveredParkedTools) &&
+                  !hasSubstantiveOutput &&
+                  !conv.needsRebuild &&
+                  ((outcome === 'error' &&
+                    (conv.turn === undefined ||
+                      (conv.turn.failure !== undefined && promptSettled))) ||
+                    (outcome === 'aborted' &&
+                      !attempt.emittedReasoning &&
+                      promptSettled))
+                if (canPreserveSession) {
+                  if (
+                    attempt.resumedParkedTurn ||
+                    attempt.retryingParkedDelivery
+                  ) {
+                    if (currentHistoryIds !== undefined) {
+                      conv.failedTurn = {
+                        committedIds: currentHistoryIds,
+                        mode: 'parked-delivery',
+                      }
+                    }
+                  } else {
+                    if (attempt.updatedKnownIds)
+                      conv.knownIds = attempt.priorKnownIds
+                    if (
+                      attempt.segmentLaunched &&
+                      currentHistoryIds !== undefined
+                    ) {
+                      conv.failedTurn = {
+                        committedIds: currentHistoryIds,
+                        mode: 'prompt',
+                      }
+                    }
+                  }
+                  if (
+                    attempt.priorKnownTools !== undefined &&
+                    conv.session !== undefined
+                  ) {
+                    conv.session.knownTools.clear()
+                    for (const [k, v] of attempt.priorKnownTools) {
+                      conv.session.knownTools.set(k, v)
                     }
                   }
                 } else {
-                  if (attempt.updatedKnownIds)
-                    conv.knownIds = attempt.priorKnownIds
-                  if (
-                    attempt.segmentLaunched &&
-                    currentHistoryIds !== undefined
-                  ) {
-                    conv.failedTurn = {
-                      committedIds: currentHistoryIds,
-                      mode: 'prompt',
-                    }
-                  }
+                  conv.needsRebuild = true
+                  conv.failedTurn = undefined
                 }
-                if (
-                  attempt.priorKnownTools !== undefined &&
-                  conv.session !== undefined
-                ) {
-                  conv.session.knownTools.clear()
-                  for (const [k, v] of attempt.priorKnownTools) {
-                    conv.session.knownTools.set(k, v)
-                  }
-                }
-              } else {
-                conv.needsRebuild = true
-                conv.failedTurn = undefined
               }
-            }
-            if (conv.turn && !conv.turn.isActive) conv.turn = undefined
-            if (
-              outcome === 'completed' &&
-              !handedOffToolCalls &&
-              !conv.needsRebuild &&
-              conv.failedTurn === undefined &&
-              conv.session !== undefined &&
-              conv.turn === undefined
-            ) {
-              const cp = this.buildCheckpoint(conv)
-              if (cp !== undefined) {
-                conv.lastCleanCheckpoint = cp
+              if (conv.turn && !conv.turn.isActive) conv.turn = undefined
+              if (
+                outcome === 'completed' &&
+                !handedOffToolCalls &&
+                !conv.needsRebuild &&
+                conv.failedTurn === undefined &&
+                conv.session !== undefined &&
+                conv.turn === undefined
+              ) {
+                const cp = this.buildCheckpoint(conv)
+                if (cp !== undefined) {
+                  conv.lastCleanCheckpoint = cp
+                }
               }
             }
           }
+        } finally {
+          release()
         }
-        release()
       }
     } catch (err) {
       outcome = 'error'
@@ -1464,10 +1509,23 @@ export class AntigravityRuntime {
     proc: AcpProcess,
     system?: string,
   ): Promise<boolean> {
+    if (this.isSessionBlockedForReuse(conv, resumable.sessionId)) {
+      this.host.log.warn(
+        `runtime: skipping session/resume for ${resumable.sessionId} (active owner exists); falling back to session/new`,
+      )
+      return false
+    }
     try {
       await this.establishSession(conv, tools, proc, system, resumable)
       return true
     } catch (error) {
+      if (error instanceof SessionBlockedError) {
+        this.host.log.warn(
+          `runtime: skipping session/resume for ${resumable.sessionId} (active owner exists); falling back to session/new`,
+        )
+        this.clearSession(conv)
+        return false
+      }
       if (error instanceof JsonRpcRemoteError) {
         this.host.log.warn(
           `runtime: session/resume failed for ${resumable.sessionId} (${error.message}); falling back to session/new`,
@@ -1535,6 +1593,18 @@ export class AntigravityRuntime {
     }
     const cursors = readSessionCursors(this.home, session.sessionId)
     if (cursors === null || cursors.lastStepIdx < 0) return undefined
+    if (!session.toolsSidecarWritten) {
+      if (
+        !writeSessionToolsSidecar(
+          this.home,
+          session.sessionId,
+          session.advertisedTools,
+        )
+      ) {
+        return undefined
+      }
+      session.toolsSidecarWritten = true
+    }
     return {
       version: 1,
       acpSessionId: session.sessionId,
@@ -1544,7 +1614,7 @@ export class AntigravityRuntime {
       systemHash: conv.systemHash,
       knownIds: [...conv.knownIds],
       issuedIds: [...conv.issuedIds],
-      advertisedTools: session.advertisedTools,
+      toolsDigest: digest(session.advertisedTools),
       knownTools: Object.fromEntries(session.knownTools),
       ...(session.model !== undefined ? { model: session.model } : {}),
       ...(session.effort !== undefined ? { effort: session.effort } : {}),
@@ -1566,6 +1636,19 @@ export class AntigravityRuntime {
     if (checkpoint.systemHash !== systemHash) return undefined
     if (!hasPrefix(historyIds, checkpoint.knownIds)) return undefined
     if (resolveSessionDbPath(this.home, checkpoint.acpSessionId).kind !== 'ok') {
+      return undefined
+    }
+    if (this.isSessionBlockedForReuse(conv, checkpoint.acpSessionId)) {
+      return undefined
+    }
+    const advertisedTools =
+      checkpoint.advertisedTools ??
+      readSessionToolsSidecar(this.home, checkpoint.acpSessionId)
+    if (advertisedTools === undefined) return undefined
+    if (
+      checkpoint.toolsDigest !== undefined &&
+      digest(advertisedTools) !== checkpoint.toolsDigest
+    ) {
       return undefined
     }
     const cpIssued = new Set(checkpoint.issuedIds)
@@ -1604,9 +1687,10 @@ export class AntigravityRuntime {
 
     await this.ensureCapacity(conv.key)
     let forkedSid: string | undefined
+    let forkedClosed = false
+    let openCompleted = false
     try {
       this.dropResumableSession(conv.key)
-      const advertisedTools = checkpoint.advertisedTools
       const advertisedToolDigests = new Map(
         advertisedTools.map((t) => [t.name, digest(t)]),
       )
@@ -1626,6 +1710,9 @@ export class AntigravityRuntime {
         fallbackEffort: checkpoint.effort,
         metaFloorIdx: checkpoint.lastGenMetaIdx + 1,
         open: async ({ cwd, mcpServers, _meta, listener }) => {
+          if (this.isSessionBlockedForReuse(conv, checkpoint.acpSessionId)) {
+            throw new SessionBlockedError(checkpoint.acpSessionId)
+          }
           const forked = await proc.forkSession(
             {
               sessionId: checkpoint.acpSessionId,
@@ -1645,6 +1732,8 @@ export class AntigravityRuntime {
             )
           }
           forkedSid = forked.sessionId
+          forkedClosed = false
+          this.claimSession(proc, forkedSid)
           const forkedCursors = readSessionCursors(this.home, forkedSid)
           if (
             forkedCursors === null ||
@@ -1656,15 +1745,20 @@ export class AntigravityRuntime {
             forkedCursors.lastStepIdx > checkpoint.lastStepIdx ||
             forkedCursors.nextMetaIdx - 1 > checkpoint.lastGenMetaIdx ||
             forkedCursors.lastExecMetaIdx > checkpoint.lastExecMetaIdx
-          if (!needsTruncate) return forked
+          if (!needsTruncate) {
+            openCompleted = true
+            return forked
+          }
           const closed = await proc.closeSession(forkedSid)
           if (!closed) {
             throw new Error('Failed to close forked session before truncation')
           }
+          forkedClosed = true
           if (!truncateSessionDb(this.home, forkedSid, checkpoint)) {
             throw new Error(`Failed to truncate forked session DB ${forkedSid}`)
           }
-          return proc.resumeSession(
+          forkedClosed = false
+          const resumed = await proc.resumeSession(
             {
               sessionId: forkedSid,
               cwd,
@@ -1674,6 +1768,8 @@ export class AntigravityRuntime {
             listener,
             SESSION_TIMEOUT_MS,
           )
+          openCompleted = true
+          return resumed
         },
       })
 
@@ -1693,9 +1789,26 @@ export class AntigravityRuntime {
       }
       return { blocks, priorKnownTools }
     } catch (error) {
-      if (forkedSid !== undefined && forkedSid !== checkpoint.acpSessionId) {
-        if (proc.alive) await proc.closeSession(forkedSid).catch(() => {})
-        removeSessionArtifacts(this.home, forkedSid)
+      if (
+        forkedSid !== undefined &&
+        forkedSid !== checkpoint.acpSessionId &&
+        !openCompleted &&
+        conv.session?.sessionId !== forkedSid
+      ) {
+        if (proc.hasExited) {
+          this.releaseClaimedSession(proc, forkedSid)
+          removeSessionArtifacts(this.home, forkedSid)
+        } else if (!this.deferredCleanupByProc.get(proc)?.has(forkedSid)) {
+          const closed = forkedClosed
+            ? true
+            : await proc.closeSession(forkedSid).catch(() => false)
+          if (closed || proc.hasExited) {
+            this.releaseClaimedSession(proc, forkedSid)
+            removeSessionArtifacts(this.home, forkedSid)
+          } else {
+            this.deferSessionCleanup(proc, forkedSid)
+          }
+        }
       }
       this.host.log.warn(
         `runtime: checkpoint restore failed for ${checkpoint.acpSessionId} (${error instanceof Error ? error.message : String(error)}); falling back to session/new`,
@@ -1747,9 +1860,22 @@ export class AntigravityRuntime {
     const oldProc = conv.session?.process
     this.clearSession(conv)
     if (oldSid !== undefined) {
-      if (oldProc?.alive) await oldProc.closeSession(oldSid).catch(() => {})
-      if (oldSid !== options.excludeSid) {
-        this.removeUncheckpointedArtifacts(oldSid)
+      const closed =
+        oldProc === undefined || oldProc.hasExited
+          ? true
+          : await oldProc.closeSession(oldSid).catch(() => false)
+      if (closed || oldProc === undefined || oldProc.hasExited) {
+        this.releaseClaimedSession(oldProc, oldSid)
+        if (oldSid !== options.excludeSid) {
+          this.removeUncheckpointedArtifacts(oldSid)
+        }
+      } else {
+        if (oldSid === options.excludeSid) {
+          throw new Error(
+            `Failed to close live session ${oldSid} before checkpoint fork`,
+          )
+        }
+        this.deferSessionCleanup(oldProc, oldSid)
       }
     }
 
@@ -1835,7 +1961,7 @@ export class AntigravityRuntime {
       throw error
     }
 
-    if (this.lifecycle !== 'active') {
+    if (this.lifecycle !== 'active' || proc.hasExited || !proc.alive) {
       if (exposeMcp) {
         this.tenants.delete(tenantKey)
         this.bridge.forgetTenant(tenantKey)
@@ -1843,19 +1969,32 @@ export class AntigravityRuntime {
       const closed = proc.hasExited
         ? true
         : await proc.closeSession(active.sessionId).catch(() => false)
-      if (conv.ephemeral || !this.preserveOnDispose) {
-        if (closed || proc.hasExited) {
+      const canDelete =
+        active.sessionId !== options.excludeSid &&
+        (conv.ephemeral ||
+          this.lifecycle === 'active' ||
+          !this.preserveOnDispose)
+      if (closed || proc.hasExited) {
+        this.releaseClaimedSession(proc, active.sessionId)
+        if (canDelete) {
           if (conv.ephemeral) removeSessionArtifacts(this.home, active.sessionId)
           else this.removeUncheckpointedArtifacts(active.sessionId)
-        } else {
+        }
+      } else {
+        this.claimSession(proc, active.sessionId)
+        if (canDelete) {
           this.deferSessionCleanup(proc, active.sessionId)
         }
       }
       throw new LlmError(
-        'Antigravity ACP runtime is disposed.',
+        this.lifecycle !== 'active'
+          ? 'Antigravity ACP runtime is disposed.'
+          : 'ACP process exited while opening session.',
         'PROVIDER_ERROR',
       )
     }
+
+    this.claimSession(proc, active.sessionId)
 
     if (
       this.catalog.observe(
@@ -1881,6 +2020,7 @@ export class AntigravityRuntime {
       effort: asEffort(levelOption?.currentValue) ?? options.fallbackEffort,
       metaFloorIdx: options.metaFloorIdx,
       hasHistory: options.hasHistory,
+      toolsSidecarWritten: false,
     }
   }
 
@@ -1915,6 +2055,12 @@ export class AntigravityRuntime {
       fallbackEffort: resumable?.effort,
       metaFloorIdx: resumable?.metaFloorIdx ?? 0,
       open: ({ cwd, mcpServers, _meta, listener }) => {
+        if (
+          resumable !== undefined &&
+          this.isSessionBlockedForReuse(conv, resumable.sessionId)
+        ) {
+          throw new SessionBlockedError(resumable.sessionId)
+        }
         const params = {
           ...(resumable !== undefined
             ? { sessionId: resumable.sessionId }
@@ -2098,7 +2244,7 @@ export class AntigravityRuntime {
         version,
         home: this.home,
         workspace,
-        logFile: join(this.home, 'acp.log'),
+        logFile: join(this.home, `acp.${process.pid}.log`),
       }
       this.preflight = result
       this.preflightFingerprint = fp
@@ -2144,6 +2290,7 @@ export class AntigravityRuntime {
         clientVersion: VERSION,
         log: (msg) => this.host.log.warn(msg),
       })
+      void proc.exited.then(() => this.releaseClaimedForProc(proc))
       this.startingProc = proc
       proc.onExit((error) => {
         if (this.process === proc) {
@@ -2430,8 +2577,76 @@ export class AntigravityRuntime {
     return false
   }
 
+  private claimSession(proc: AcpProcess, sessionId: string): void {
+    if (proc.hasExited) return
+    claimLiveSession(this.home, sessionId, this.instanceId)
+    let claimed = this.claimedByProc.get(proc)
+    if (claimed === undefined) {
+      claimed = new Set()
+      this.claimedByProc.set(proc, claimed)
+    }
+    claimed.add(sessionId)
+  }
+
+  private releaseClaimedSession(
+    proc: AcpProcess | undefined,
+    sessionId: string,
+  ): void {
+    if (proc !== undefined) {
+      const claimed = this.claimedByProc.get(proc)
+      if (claimed !== undefined) {
+        claimed.delete(sessionId)
+        if (claimed.size === 0) this.claimedByProc.delete(proc)
+      }
+      const deferred = this.deferredCleanupByProc.get(proc)
+      if (deferred !== undefined) {
+        deferred.delete(sessionId)
+        if (deferred.size === 0) this.deferredCleanupByProc.delete(proc)
+      }
+    }
+    releaseLiveSession(this.home, sessionId, this.instanceId)
+  }
+
+  private releaseClaimedForProc(proc: AcpProcess): void {
+    const claimed = this.claimedByProc.get(proc)
+    if (claimed !== undefined) {
+      this.claimedByProc.delete(proc)
+      for (const sid of claimed) {
+        releaseLiveSession(this.home, sid, this.instanceId)
+      }
+    }
+    const deferred = this.deferredCleanupByProc.get(proc)
+    if (deferred !== undefined) {
+      this.deferredCleanupByProc.delete(proc)
+      for (const sid of deferred) {
+        this.removeUncheckpointedArtifacts(sid)
+      }
+    }
+  }
+
+  private isSessionBlockedForReuse(
+    conv: Conversation,
+    targetSid: string,
+  ): boolean {
+    if (isSessionLiveInOtherOwner(this.home, targetSid, this.instanceId)) {
+      return true
+    }
+    for (const other of this.conversations.values()) {
+      if (other.key !== conv.key && other.session?.sessionId === targetSid) {
+        return true
+      }
+    }
+    if (conv.session?.sessionId !== targetSid) {
+      for (const claimed of this.claimedByProc.values()) {
+        if (claimed.has(targetSid)) return true
+      }
+    }
+    return false
+  }
+
   private deferSessionCleanup(proc: AcpProcess, sessionId: string): void {
     if (proc.hasExited) {
+      this.releaseClaimedSession(proc, sessionId)
       this.removeUncheckpointedArtifacts(sessionId)
       return
     }
@@ -2439,24 +2654,19 @@ export class AntigravityRuntime {
     if (pending === undefined) {
       pending = new Set()
       this.deferredCleanupByProc.set(proc, pending)
-      void proc.exited.then(() => this.drainDeferredCleanup(proc))
     }
     pending.add(sessionId)
-  }
-
-  private drainDeferredCleanup(proc: AcpProcess): void {
-    const pending = this.deferredCleanupByProc.get(proc)
-    if (pending === undefined) return
-    this.deferredCleanupByProc.delete(proc)
-    for (const sid of pending) {
-      this.removeUncheckpointedArtifacts(sid)
-    }
   }
 
   private removeUncheckpointedArtifacts(sessionId: string): void {
     if (this.checkpointedAcpIds.has(sessionId)) return
     for (const conv of this.conversations.values()) {
       if (conv.lastCleanCheckpoint?.acpSessionId === sessionId) return
+    }
+    const claimingProc = this.findClaimingProc(sessionId)
+    if (claimingProc !== undefined && !claimingProc.hasExited) {
+      this.deferSessionCleanup(claimingProc, sessionId)
+      return
     }
     removeSessionArtifacts(this.home, sessionId)
   }
@@ -2504,15 +2714,29 @@ export class AntigravityRuntime {
       const resumable = this.snapshotResumable(conv)
       this.clearSession(conv)
       this.resetConversationTracking(conv)
-      if (sid && proc?.alive) await proc.closeSession(sid).catch(() => {})
+      let closed = true
+      if (sid) {
+        closed =
+          proc === undefined || proc.hasExited
+            ? true
+            : await proc.closeSession(sid).catch(() => false)
+        if (closed || proc === undefined || proc.hasExited) {
+          this.releaseClaimedSession(proc, sid)
+        }
+      }
       if (
         resumable !== undefined &&
+        closed &&
         this.lifecycle === 'active' &&
         !this.shutdown.signal.aborted
       ) {
         this.parkResumableSession(conv.key, resumable)
       } else if (sid) {
-        this.removeUncheckpointedArtifacts(sid)
+        if (closed || proc === undefined || proc.hasExited) {
+          this.removeUncheckpointedArtifacts(sid)
+        } else {
+          this.deferSessionCleanup(proc, sid)
+        }
       }
     } finally {
       this.parkingCount--
@@ -2530,13 +2754,26 @@ export class AntigravityRuntime {
     }
   }
 
+  private findClaimingProc(sessionId: string): AcpProcess | undefined {
+    for (const [proc, claimed] of this.claimedByProc.entries()) {
+      if (claimed.has(sessionId)) return proc
+    }
+    return undefined
+  }
+
   private dropResumableSession(key: string, force = false): void {
     const existing = this.resumableSessions.get(key)
     if (existing === undefined) return
     this.resumableSessions.delete(key)
     if (force) {
-      removeSessionArtifacts(this.home, existing.sessionId)
       this.checkpointedAcpIds.delete(existing.sessionId)
+      const claimingProc = this.findClaimingProc(existing.sessionId)
+      if (claimingProc !== undefined && !claimingProc.hasExited) {
+        this.deferSessionCleanup(claimingProc, existing.sessionId)
+      } else {
+        this.releaseClaimedSession(claimingProc, existing.sessionId)
+        removeSessionArtifacts(this.home, existing.sessionId)
+      }
     } else {
       this.removeUncheckpointedArtifacts(existing.sessionId)
     }
@@ -2545,8 +2782,14 @@ export class AntigravityRuntime {
   private clearResumableSessions(force = false): void {
     for (const entry of this.resumableSessions.values()) {
       if (force) {
-        removeSessionArtifacts(this.home, entry.sessionId)
         this.checkpointedAcpIds.delete(entry.sessionId)
+        const claimingProc = this.findClaimingProc(entry.sessionId)
+        if (claimingProc !== undefined && !claimingProc.hasExited) {
+          this.deferSessionCleanup(claimingProc, entry.sessionId)
+        } else {
+          this.releaseClaimedSession(claimingProc, entry.sessionId)
+          removeSessionArtifacts(this.home, entry.sessionId)
+        }
       } else {
         this.removeUncheckpointedArtifacts(entry.sessionId)
       }
@@ -2654,7 +2897,7 @@ export class AntigravityRuntime {
       this.emailCache === undefined ||
       now - this.emailCache.atMs >= EMAIL_CACHE_TTL_MS
     ) {
-      const dirs = [join(this.home, 'acp.log'), join(this.home, 'agy')]
+      const dirs = collectHomeLogCandidates(this.home)
       if (isDefaultPiAgyHome(this.home)) dirs.push(...defaultAgyHomes())
       email = readLoggedEmail(dirs)
       this.emailCache = { email, atMs: now }

@@ -7,17 +7,27 @@
  */
 
 import {
+  closeSync,
+  constants as fsConstants,
+  fstatSync,
   lutimesSync,
+  openSync,
   readdirSync,
+  readSync,
   realpathSync,
   rmSync,
+  unlinkSync,
   type BigIntStats,
 } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { isValidBridgeTools, type BridgeTool } from './mcp-bridge.ts'
 import type { LlmErrorCode } from './protocol.ts'
 import {
+  atomicWriteFile,
+  ensureRealDirectory,
   isPathContained,
+  isProcessAlive,
   lstatBigIntOrMissing,
   lstatOrMissing,
 } from './util.ts'
@@ -25,6 +35,9 @@ import {
 const EMPTY_BYTES = new Uint8Array(0)
 const MAX_VARINT_SHIFT = 63n
 const DEFAULT_MAX_META_ROWS = 64
+export const MAX_TOOLS_SIDECAR_BYTES = 8 * 1024 * 1024
+const LIVE_MARKER_RE = /^(.+)\.([1-9]\d*)\.([0-9a-f]{16})$/
+const INSTANCE_ID_RE = /^[0-9a-f]{16}$/
 
 /** Context window telemetry decoded from `gen_metadata.data`. */
 export interface ContextWindowMetadata {
@@ -140,12 +153,323 @@ export function removeArtifacts(
   }
 }
 
+function sameSessionName(a: string, b: string): boolean {
+  return process.platform === 'win32'
+    ? a.toLowerCase() === b.toLowerCase()
+    : a === b
+}
+
+function scanLiveMarkers(
+  home: string,
+  sessionId: string,
+  selfInstanceId?: string,
+): boolean {
+  if (!isValidSessionId(sessionId)) return true
+  try {
+    const homeStat = lstatOrMissing(home)
+    if (homeStat === undefined) return false
+    if (homeStat.isSymbolicLink() || !homeStat.isDirectory()) return true
+    const liveDir = join(home, 'live')
+    const liveStat = lstatOrMissing(liveDir)
+    if (liveStat === undefined) return false
+    if (liveStat.isSymbolicLink() || !liveStat.isDirectory()) return true
+    const realHome = realpathSync(home)
+    const realLive = realpathSync(liveDir)
+    if (!isPathContained(realHome, realLive)) return true
+    const entries = readdirSync(realLive)
+    const normSid =
+      process.platform === 'win32' ? sessionId.toLowerCase() : sessionId
+    for (const name of entries) {
+      const match = LIVE_MARKER_RE.exec(name)
+      const parsedPid =
+        match && match[2] !== undefined ? Number(match[2]) : Number.NaN
+      if (
+        match &&
+        match[1] !== undefined &&
+        match[3] !== undefined &&
+        isValidSessionId(match[1]) &&
+        Number.isSafeInteger(parsedPid) &&
+        parsedPid > 0
+      ) {
+        if (!sameSessionName(match[1], sessionId)) continue
+        const entryPath = join(realLive, name)
+        const st = lstatOrMissing(entryPath)
+        if (st === undefined) continue
+        if (st.isSymbolicLink() || !st.isFile()) return true
+        const inst = match[3]
+        if (
+          selfInstanceId !== undefined &&
+          parsedPid === process.pid &&
+          inst === selfInstanceId
+        ) {
+          continue
+        }
+        if (parsedPid === process.pid) return true
+        if (isProcessAlive(parsedPid)) return true
+        try {
+          unlinkSync(entryPath)
+        } catch {
+          // Best-effort dead-marker cleanup.
+        }
+      } else {
+        const normName =
+          process.platform === 'win32' ? name.toLowerCase() : name
+        if (normName === normSid || normName.startsWith(`${normSid}.`)) {
+          return true
+        }
+      }
+    }
+    return false
+  } catch {
+    return true
+  }
+}
+
+/**
+ * Atomically write a per-owner live-session marker under
+ * `<home>/live/<sessionId>.<pid>.<instanceId>`.
+ */
+export function claimLiveSession(
+  home: string,
+  sessionId: string,
+  instanceId: string,
+): boolean {
+  if (!isValidSessionId(sessionId) || !INSTANCE_ID_RE.test(instanceId)) {
+    return false
+  }
+  try {
+    const liveDir = ensureRealDirectory(home, ['live'])
+    const realLive = realpathSync(liveDir)
+    if (!isPathContained(realpathSync(home), realLive)) {
+      return false
+    }
+    const markerPath = join(
+      realLive,
+      `${sessionId}.${process.pid}.${instanceId}`,
+    )
+    atomicWriteFile(markerPath, `${process.pid}\n`)
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Remove this owner's live-session marker for `sessionId` (symlink-safe).
+ */
+export function releaseLiveSession(
+  home: string,
+  sessionId: string,
+  instanceId: string,
+): void {
+  if (!isValidSessionId(sessionId) || !INSTANCE_ID_RE.test(instanceId)) {
+    return
+  }
+  try {
+    const homeStat = lstatOrMissing(home)
+    if (
+      homeStat === undefined ||
+      homeStat.isSymbolicLink() ||
+      !homeStat.isDirectory()
+    ) {
+      return
+    }
+    const liveDir = join(home, 'live')
+    if (!isRealDirectory(liveDir)) return
+    const realLive = realpathSync(liveDir)
+    if (!isPathContained(realpathSync(home), realLive)) return
+    const markerPath = join(realLive, `${sessionId}.${process.pid}.${instanceId}`)
+    const st = lstatOrMissing(markerPath)
+    if (st !== undefined && !st.isSymbolicLink() && st.isFile()) {
+      unlinkSync(markerPath)
+    }
+  } catch {
+    // Ignore ENOENT / cleanup failures.
+  }
+}
+
+/**
+ * Whether another runtime instance (same PID with a different `instanceId`, or
+ * another live PID) currently claims `sessionId`. Fails closed on symlinks or
+ * corrupt marker entries matching `sessionId`.
+ */
+export function isSessionLiveInOtherOwner(
+  home: string,
+  sessionId: string,
+  selfInstanceId: string,
+): boolean {
+  if (!INSTANCE_ID_RE.test(selfInstanceId)) return true
+  return scanLiveMarkers(home, sessionId, selfInstanceId)
+}
+
+/**
+ * Whether any live owner (including the calling instance) currently claims
+ * `sessionId`. Fails closed on symlinks or corrupt marker entries.
+ */
+export function hasAnyLiveSessionOwner(
+  home: string,
+  sessionId: string,
+): boolean {
+  return scanLiveMarkers(home, sessionId, undefined)
+}
+
+/**
+ * Reap dead-PID live-session markers under `<home>/live/` without touching
+ * live siblings or the current process's markers.
+ */
+export function pruneDeadLiveMarkers(home: string): void {
+  try {
+    const homeStat = lstatOrMissing(home)
+    if (
+      homeStat === undefined ||
+      homeStat.isSymbolicLink() ||
+      !homeStat.isDirectory()
+    ) {
+      return
+    }
+    const liveDir = join(home, 'live')
+    if (!isRealDirectory(liveDir)) return
+    const realLive = realpathSync(liveDir)
+    if (!isPathContained(realpathSync(home), realLive)) return
+    for (const name of readdirSync(realLive)) {
+      const match = LIVE_MARKER_RE.exec(name)
+      if (
+        !match ||
+        match[1] === undefined ||
+        match[2] === undefined ||
+        !isValidSessionId(match[1])
+      ) {
+        continue
+      }
+      const pid = Number(match[2])
+      if (!Number.isSafeInteger(pid) || pid <= 0) continue
+      if (pid === process.pid || isProcessAlive(pid)) continue
+      try {
+        const entryPath = join(realLive, name)
+        const st = lstatOrMissing(entryPath)
+        if (st !== undefined && !st.isSymbolicLink() && st.isFile()) {
+          unlinkSync(entryPath)
+        }
+      } catch {
+        // Best-effort cleanup; ignore per-entry stat/unlink errors.
+      }
+    }
+  } catch {
+    // Best-effort cleanup.
+  }
+}
+
+/**
+ * Persist immutable advertised tool schemas for `sessionId` to a symlink-safe
+ * sidecar `<home>/agy/conversations/<sessionId>.tools.json`.
+ */
+export function writeSessionToolsSidecar(
+  home: string,
+  sessionId: string,
+  tools: readonly BridgeTool[],
+): boolean {
+  if (!isValidSessionId(sessionId) || !isValidBridgeTools(tools)) return false
+  try {
+    const convDir = ensureRealDirectory(home, ['agy', 'conversations'])
+    const realConv = realpathSync(convDir)
+    if (!isPathContained(realpathSync(home), realConv)) {
+      return false
+    }
+    const targetPath = join(realConv, `${sessionId}.tools.json`)
+    const existing = lstatOrMissing(targetPath)
+    if (
+      existing !== undefined &&
+      (existing.isSymbolicLink() || !existing.isFile())
+    ) {
+      return false
+    }
+    const encoded = JSON.stringify(tools)
+    if (Buffer.byteLength(encoded, 'utf8') > MAX_TOOLS_SIDECAR_BYTES) {
+      return false
+    }
+    atomicWriteFile(targetPath, encoded, { ifChanged: true })
+    return true
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Read and validate `<home>/agy/conversations/<sessionId>.tools.json`.
+ * Rejects symlinks, path traversal, files > 8 MiB, and invalid tool payloads.
+ */
+export function readSessionToolsSidecar(
+  home: string,
+  sessionId: string,
+): BridgeTool[] | undefined {
+  if (!isValidSessionId(sessionId)) return undefined
+  let fd: number | undefined
+  try {
+    const homeStat = lstatOrMissing(home)
+    if (
+      homeStat === undefined ||
+      homeStat.isSymbolicLink() ||
+      !homeStat.isDirectory()
+    ) {
+      return undefined
+    }
+    const appData = join(home, 'agy')
+    if (!isRealDirectory(appData)) return undefined
+    const convDir = join(appData, 'conversations')
+    if (!isRealDirectory(convDir)) return undefined
+    const realConv = realpathSync(convDir)
+    if (!isPathContained(realpathSync(home), realConv)) {
+      return undefined
+    }
+    const targetPath = join(realConv, `${sessionId}.tools.json`)
+    const st = lstatOrMissing(targetPath)
+    if (st === undefined || st.isSymbolicLink() || !st.isFile()) {
+      return undefined
+    }
+    fd = openSync(
+      targetPath,
+      fsConstants.O_RDONLY |
+        (fsConstants.O_NOFOLLOW ?? 0) |
+        (fsConstants.O_NONBLOCK ?? 0),
+    )
+    const fdStat = fstatSync(fd)
+    if (!fdStat.isFile() || fdStat.size > MAX_TOOLS_SIDECAR_BYTES) {
+      return undefined
+    }
+    const chunks: Buffer[] = []
+    let totalBytes = 0
+    const chunkBuf = Buffer.allocUnsafe(64 * 1024)
+    while (totalBytes <= MAX_TOOLS_SIDECAR_BYTES) {
+      const n = readSync(fd, chunkBuf, 0, chunkBuf.length, null)
+      if (n === 0) break
+      totalBytes += n
+      if (totalBytes > MAX_TOOLS_SIDECAR_BYTES) return undefined
+      chunks.push(Buffer.from(chunkBuf.subarray(0, n)))
+    }
+    const rawBuf = Buffer.concat(chunks, totalBytes)
+    const parsed: unknown = JSON.parse(rawBuf.toString('utf8'))
+    return isValidBridgeTools(parsed) ? parsed : undefined
+  } catch {
+    return undefined
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd)
+      } catch {
+        // Ignore close failure.
+      }
+    }
+  }
+}
+
 /**
  * Remove the per-session database, sidecars, brain, and annotation files left
  * behind by a single ACP session inside the isolated home.
+ * Refuses to delete any session currently claimed by a live owner.
  */
 export function removeSessionArtifacts(home: string, sessionId: string): void {
   if (!isValidSessionId(sessionId)) return
+  if (hasAnyLiveSessionOwner(home, sessionId)) return
   const appData = join(home, 'agy')
   if (!isRealDirectory(appData)) return
   removeArtifacts(join(appData, 'conversations'), [
@@ -153,6 +477,7 @@ export function removeSessionArtifacts(home: string, sessionId: string): void {
     `${sessionId}.db-wal`,
     `${sessionId}.db-shm`,
     `${sessionId}.db-journal`,
+    `${sessionId}.tools.json`,
   ])
   removeArtifacts(join(appData, 'brain'), [sessionId])
   removeArtifacts(join(appData, 'annotations'), [`${sessionId}.pbtxt`])
@@ -160,9 +485,9 @@ export function removeSessionArtifacts(home: string, sessionId: string): void {
 
 /**
  * Remove stale per-session conversation DBs (plus sidecars, brain, annotations)
- * whose last modification time is older than `maxAgeMs`, skipping any session
- * ids in `preserveIds` and without wiping recent sessions or
- * `conversation_summaries.db`.
+ * and orphaned `.tools.json` sidecars whose last modification time is older
+ * than `maxAgeMs`, skipping any session ids in `preserveIds` or claimed by live
+ * owners and without wiping recent sessions or `conversation_summaries.db`.
  */
 export function pruneStaleSessionArtifacts(
   home: string,
@@ -171,10 +496,16 @@ export function pruneStaleSessionArtifacts(
   preserveIds?: ReadonlySet<string>,
 ): void {
   if (!Number.isFinite(maxAgeMs) || maxAgeMs < 0) return
+  pruneDeadLiveMarkers(home)
   const appData = join(home, 'agy')
   if (!isRealDirectory(appData)) return
   const convDir = join(appData, 'conversations')
   if (!isRealDirectory(convDir)) return
+  try {
+    if (!isPathContained(realpathSync(home), realpathSync(convDir))) return
+  } catch {
+    return
+  }
   const cutoffMs = nowMs - maxAgeMs
   let entries: string[]
   try {
@@ -182,25 +513,61 @@ export function pruneStaleSessionArtifacts(
   } catch {
     return
   }
+  const seenDbIds = new Set<string>()
   for (const name of entries) {
     if (!name.endsWith('.db')) continue
     const sessionId = name.slice(0, -3)
     if (!isValidSessionId(sessionId)) continue
+    seenDbIds.add(sessionId)
     if (preserveIds?.has(sessionId)) continue
-    const dbPath = join(convDir, name)
-    const dbStat = lstatOrMissing(dbPath)
-    if (dbStat === undefined || dbStat.isSymbolicLink() || !dbStat.isFile()) {
+    try {
+      const dbPath = join(convDir, name)
+      const dbStat = lstatOrMissing(dbPath)
+      if (dbStat === undefined || dbStat.isSymbolicLink() || !dbStat.isFile()) {
+        continue
+      }
+      let newestMtimeMs = dbStat.mtimeMs
+      for (const suffix of ['-wal', '-shm', '-journal'] as const) {
+        const sidecar = lstatOrMissing(`${dbPath}${suffix}`)
+        if (
+          sidecar !== undefined &&
+          !sidecar.isSymbolicLink() &&
+          sidecar.isFile()
+        ) {
+          if (sidecar.mtimeMs > newestMtimeMs) newestMtimeMs = sidecar.mtimeMs
+        }
+      }
+      if (newestMtimeMs < cutoffMs) {
+        removeSessionArtifacts(home, sessionId)
+      }
+    } catch {
       continue
     }
-    let newestMtimeMs = dbStat.mtimeMs
-    for (const suffix of ['-wal', '-shm', '-journal'] as const) {
-      const sidecar = lstatOrMissing(`${dbPath}${suffix}`)
-      if (sidecar !== undefined && !sidecar.isSymbolicLink() && sidecar.isFile()) {
-        if (sidecar.mtimeMs > newestMtimeMs) newestMtimeMs = sidecar.mtimeMs
+  }
+  for (const name of entries) {
+    if (!name.endsWith('.tools.json')) continue
+    const sessionId = name.slice(0, -'.tools.json'.length)
+    if (!isValidSessionId(sessionId)) continue
+    if (seenDbIds.has(sessionId)) continue
+    if (preserveIds?.has(sessionId)) continue
+    try {
+      if (lstatOrMissing(join(convDir, `${sessionId}.db`)) !== undefined) {
+        continue
       }
-    }
-    if (newestMtimeMs < cutoffMs) {
-      removeSessionArtifacts(home, sessionId)
+      const toolsPath = join(convDir, name)
+      const toolsStat = lstatOrMissing(toolsPath)
+      if (
+        toolsStat === undefined ||
+        toolsStat.isSymbolicLink() ||
+        !toolsStat.isFile()
+      ) {
+        continue
+      }
+      if (toolsStat.mtimeMs < cutoffMs) {
+        removeSessionArtifacts(home, sessionId)
+      }
+    } catch {
+      continue
     }
   }
 }

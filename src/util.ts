@@ -9,7 +9,9 @@ import {
   chmodSync,
   closeSync,
   constants as fsConstants,
+  fstatSync,
   lstatSync,
+  mkdirSync,
   openSync,
   readFileSync,
   renameSync,
@@ -181,7 +183,7 @@ export class KeyedMutex {
 function canonicalize(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonicalize)
   if (value !== null && typeof value === 'object') {
-    const out: Record<string, unknown> = {}
+    const out = Object.create(null) as Record<string, unknown>
     for (const key of Object.keys(value as Record<string, unknown>).sort()) {
       const v = (value as Record<string, unknown>)[key]
       if (v !== undefined) out[key] = canonicalize(v)
@@ -201,6 +203,72 @@ export function digest(value: unknown): string {
     .update(JSON.stringify(canonicalize(value)))
     .digest('hex')
     .slice(0, 24)
+}
+
+/** Whether a process ID is currently alive. */
+export function isProcessAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return (error as NodeJS.ErrnoException)?.code === 'EPERM'
+  }
+}
+
+/**
+ * Ensure `root` and every segment under it exist as non-symlinked directories.
+ * Throws if `root` or any intermediate segment is a symlink or non-directory.
+ */
+export function ensureRealDirectory(
+  root: string,
+  segments: readonly string[],
+): string {
+  const rootStat = lstatOrMissing(root)
+  if (rootStat === undefined) {
+    try {
+      mkdirSync(root, { recursive: true })
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') throw error
+    }
+    const postRoot = lstatOrMissing(root)
+    if (
+      postRoot === undefined ||
+      postRoot.isSymbolicLink() ||
+      !postRoot.isDirectory()
+    ) {
+      throw new Error(`Refusing to use symlink or non-directory path: ${root}`)
+    }
+  } else if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    throw new Error(`Refusing to use symlink or non-directory path: ${root}`)
+  }
+  let current = root
+  for (const segment of segments) {
+    current = join(current, segment)
+    const st = lstatOrMissing(current)
+    if (st === undefined) {
+      try {
+        mkdirSync(current)
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code !== 'EEXIST') throw error
+      }
+      const postSeg = lstatOrMissing(current)
+      if (
+        postSeg === undefined ||
+        postSeg.isSymbolicLink() ||
+        !postSeg.isDirectory()
+      ) {
+        throw new Error(
+          `Refusing to use symlink or non-directory path: ${current}`,
+        )
+      }
+    } else if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(
+        `Refusing to use symlink or non-directory path: ${current}`,
+      )
+    }
+  }
+  return current
 }
 
 /** Whether `target` is strictly contained inside `root`. */
@@ -246,10 +314,41 @@ export function atomicWriteFile(
       )
     }
     if (options?.ifChanged === true) {
-      if (typeof content === 'string') {
-        if (readFileSync(path, 'utf8') === content) return
-      } else if (Buffer.compare(readFileSync(path), content) === 0) {
-        return
+      const expectedBytes =
+        typeof content === 'string'
+          ? Buffer.byteLength(content, 'utf8')
+          : content.byteLength
+      if (existing.size === expectedBytes) {
+        let readFd: number | undefined
+        try {
+          readFd = openSync(
+            path,
+            fsConstants.O_RDONLY |
+              (fsConstants.O_NOFOLLOW ?? 0) |
+              (fsConstants.O_NONBLOCK ?? 0),
+          )
+          const fdStat = fstatSync(readFd)
+          if (fdStat.isFile() && fdStat.size === expectedBytes) {
+            const existingBuf = readFileSync(readFd)
+            if (existingBuf.byteLength === expectedBytes) {
+              if (typeof content === 'string') {
+                if (existingBuf.toString('utf8') === content) return
+              } else if (Buffer.compare(existingBuf, content) === 0) {
+                return
+              }
+            }
+          }
+        } catch {
+          // Fall through to atomic write on any read/open/stat failure.
+        } finally {
+          if (readFd !== undefined) {
+            try {
+              closeSync(readFd)
+            } catch {
+              // Ignore close errors.
+            }
+          }
+        }
       }
     }
   }

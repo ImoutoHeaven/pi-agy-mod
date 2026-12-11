@@ -4,10 +4,13 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs'
@@ -19,7 +22,15 @@ import { AcpProcess } from '../src/acp-process.ts'
 import { CONTEXT_WINDOW_1M, DEFAULT_CONFIG } from '../src/config.ts'
 import { CALL_TOOL_NAME, consumeToolDelta, toBridgeTools } from '../src/mcp-bridge.ts'
 import { AntigravityRuntime, parseSessionCheckpoint } from '../src/runtime.ts'
-import { pruneStaleSessionArtifacts, readSessionCursors } from '../src/session-db.ts'
+import {
+  claimLiveSession,
+  hasAnyLiveSessionOwner,
+  MAX_TOOLS_SIDECAR_BYTES,
+  pruneStaleSessionArtifacts,
+  readSessionCursors,
+  readSessionToolsSidecar,
+  removeSessionArtifacts,
+} from '../src/session-db.ts'
 import { digest } from '../src/util.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -2715,4 +2726,575 @@ test('openSessionWithTenant mid-open dispose cleans up opened session and captur
   assert.equal(captured?.acpSessionId, expectedSid)
   assert.equal(rt2.checkpointedAcpIds.has(expectedSid), true)
   assert.equal(existsSync(join(home2, 'agy', 'conversations', `${expectedSid}.db`)), true)
+})
+
+test('externalized tools sidecar writes once lazily, slims checkpoint, validates legacy/sidecar restore, and fails closed on tamper/oversize/symlink', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-sidecar-rt-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logFile = join(logDir, 'prompts.jsonl')
+  const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+  const readLog = () =>
+    readFileSync(logFile, 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => JSON.parse(l))
+
+  const tools = [
+    {
+      name: 'bash',
+      description: 'Run bash',
+      parameters: { type: 'object', properties: { cmd: { type: 'string' } } },
+    },
+  ]
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] }
+  const a1 = {
+    id: 'a1',
+    role: 'assistant',
+    source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-argon' },
+    content: [{ type: 'text', text: 'echo:turn 1' }],
+  }
+
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-SIDECAR',
+      system: 'Sys.',
+      tools,
+      messages: [u1],
+    }),
+  )
+  const cp1 = runtime.captureCheckpoint('S-SIDECAR')
+  assert.ok(cp1)
+  assert.equal('advertisedTools' in cp1, false, 'slim checkpoint must omit inline advertisedTools')
+  assert.match(cp1.toolsDigest ?? '', /^[0-9a-f]{24}$/)
+  assert.equal(cp1.toolsDigest, digest(toBridgeTools(tools)))
+
+  const sidecarPath = join(home, 'agy', 'conversations', `${cp1.acpSessionId}.tools.json`)
+  assert.equal(existsSync(sidecarPath), true)
+  assert.deepEqual(readSessionToolsSidecar(home, cp1.acpSessionId), toBridgeTools(tools))
+
+  // Second clean turn / captureCheckpoint does not rewrite immutable sidecar.
+  const ino1 = statSync(sidecarPath, { bigint: true }).ino
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-SIDECAR',
+      system: 'Sys.',
+      tools,
+      messages: [u1, a1, { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2' }] }],
+    }),
+  )
+  const cp2 = runtime.captureCheckpoint('S-SIDECAR')
+  assert.ok(cp2)
+  assert.equal(statSync(sidecarPath, { bigint: true }).ino, ino1)
+
+  // parseSessionCheckpoint requires either advertisedTools or non-empty toolsDigest.
+  assert.equal(
+    parseSessionCheckpoint({
+      version: 1,
+      acpSessionId: 's1',
+      lastStepIdx: 0,
+      lastGenMetaIdx: 0,
+      lastExecMetaIdx: -1,
+      systemHash: 'h',
+      knownIds: ['u1'],
+      issuedIds: [],
+      hasHistory: false,
+    }),
+    undefined,
+  )
+  assert.equal(
+    parseSessionCheckpoint({
+      version: 1,
+      acpSessionId: 's1',
+      lastStepIdx: 0,
+      lastGenMetaIdx: 0,
+      lastExecMetaIdx: -1,
+      systemHash: 'h',
+      knownIds: ['u1'],
+      issuedIds: [],
+      toolsDigest: '',
+      hasHistory: false,
+    }),
+    undefined,
+  )
+  assert.equal(
+    parseSessionCheckpoint({
+      version: 1,
+      acpSessionId: 's1',
+      lastStepIdx: 0,
+      lastGenMetaIdx: 0,
+      lastExecMetaIdx: -1,
+      systemHash: 'h',
+      knownIds: ['u1'],
+      issuedIds: [],
+      advertisedTools: [{ name: '', description: 'bad', inputSchema: {} }],
+      hasHistory: false,
+    }),
+    undefined,
+  )
+  assert.ok(parseSessionCheckpoint(JSON.parse(JSON.stringify(cp1))))
+
+  // 1. Restore from sidecar succeeds via session/fork without replaying history.
+  await runtime.resetConversation('S-SIDECAR', { preserveArtifacts: true })
+  runtime.stageCheckpoint('S-SIDECAR', cp1)
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-SIDECAR',
+      system: 'Sys.',
+      tools,
+      messages: [u1, a1, { id: 'u2b', role: 'user', content: [{ type: 'text', text: 'fork from sidecar' }] }],
+    }),
+  )
+  assert.equal(readLog().at(-1).text.includes('<conversation_history>'), false)
+
+  // 2. Legacy inline advertisedTools (without toolsDigest or .tools.json) remains readable and restorable.
+  const legacyCp = parseSessionCheckpoint({
+    version: 1,
+    acpSessionId: cp1.acpSessionId,
+    lastStepIdx: cp1.lastStepIdx,
+    lastGenMetaIdx: cp1.lastGenMetaIdx,
+    lastExecMetaIdx: cp1.lastExecMetaIdx,
+    systemHash: cp1.systemHash,
+    knownIds: cp1.knownIds,
+    issuedIds: cp1.issuedIds,
+    advertisedTools: toBridgeTools(tools),
+    hasHistory: cp1.hasHistory,
+  })
+  assert.ok(legacyCp)
+  const savedSidecar = readFileSync(sidecarPath, 'utf8')
+  rmSync(sidecarPath)
+  await runtime.resetConversation('S-SIDECAR', { preserveArtifacts: true })
+  runtime.stageCheckpoint('S-SIDECAR', legacyCp)
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-SIDECAR',
+      system: 'Sys.',
+      tools,
+      messages: [u1, a1, { id: 'u2leg', role: 'user', content: [{ type: 'text', text: 'legacy inline restore' }] }],
+    }),
+  )
+  assert.equal(readLog().at(-1).text.includes('<conversation_history>'), false)
+
+  // 3. Slim checkpoint fails closed to session/new when sidecar is missing, tampered, or >8 MiB.
+  for (const [label, setup] of [
+    ['missing', () => rmSync(sidecarPath, { force: true })],
+    [
+      'tampered',
+      () =>
+        writeFileSync(
+          sidecarPath,
+          JSON.stringify([{ name: 'other', description: 'Tampered', inputSchema: {} }]),
+        ),
+    ],
+    [
+      'oversized',
+      () => writeFileSync(sidecarPath, ' '.repeat(MAX_TOOLS_SIDECAR_BYTES + 1)),
+    ],
+  ]) {
+    setup()
+    await runtime.resetConversation('S-SIDECAR', { preserveArtifacts: true })
+    runtime.stageCheckpoint('S-SIDECAR', cp1)
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-SIDECAR',
+        system: 'Sys.',
+        tools,
+        messages: [u1, a1, { id: `u-${label}`, role: 'user', content: [{ type: 'text', text: `fail-${label}` }] }],
+      }),
+    )
+    assert.equal(
+      readLog().at(-1).text.includes('<conversation_history>'),
+      true,
+      `${label} sidecar must fail closed to session/new`,
+    )
+    assert.equal(
+      existsSync(join(home, 'agy', 'conversations', `${cp1.acpSessionId}.db`)),
+      true,
+      `${label} fallback must preserve source DB`,
+    )
+  }
+  writeFileSync(sidecarPath, savedSidecar)
+
+  // 4. Symlinked sidecar (when permitted) fails closed; junctioned conversations fails buildCheckpoint closed.
+  const externalTools = join(logDir, 'external-tools.json')
+  writeFileSync(externalTools, savedSidecar)
+  let symlinkCreated = false
+  try {
+    rmSync(sidecarPath, { force: true })
+    symlinkSync(externalTools, sidecarPath)
+    symlinkCreated = true
+  } catch (err) {
+    if (process.platform !== 'win32' || err?.code !== 'EPERM') throw err
+  }
+  if (symlinkCreated) {
+    await runtime.resetConversation('S-SIDECAR', { preserveArtifacts: true })
+    runtime.stageCheckpoint('S-SIDECAR', cp1)
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-SIDECAR',
+        system: 'Sys.',
+        tools,
+        messages: [u1, a1, { id: 'u-sym', role: 'user', content: [{ type: 'text', text: 'fail-symlink' }] }],
+      }),
+    )
+    assert.equal(readLog().at(-1).text.includes('<conversation_history>'), true)
+  }
+
+  // buildCheckpoint fails closed if sidecar write fails (e.g. directory blocking target path).
+  const { runtime: rtFail, home: homeFail } = makeRuntime(t)
+  await collect(
+    rtFail.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-FAIL-WRITE',
+      system: 'Sys.',
+      tools,
+      messages: [u1],
+    }),
+  )
+  const convFail = rtFail.conversations.get('S-FAIL-WRITE')
+  convFail.session.toolsSidecarWritten = false
+  const sidecarFailPath = join(
+    homeFail,
+    'agy',
+    'conversations',
+    `${convFail.session.sessionId}.tools.json`,
+  )
+  rmSync(sidecarFailPath, { force: true })
+  mkdirSync(sidecarFailPath)
+  assert.equal(rtFail.captureCheckpoint('S-FAIL-WRITE'), undefined)
+})
+
+test('live ownership markers protect dotted IDs, block cross-owner/same-proc fork & resume, hold across closeSession false, and keep forkedSid claimed across truncation', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-live-markers-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logFile = join(logDir, 'prompts.jsonl')
+  const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+  const readLog = () =>
+    readFileSync(logFile, 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => JSON.parse(l))
+
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] }
+  const a1 = {
+    id: 'a1',
+    role: 'assistant',
+    source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-argon' },
+    content: [{ type: 'text', text: 'echo:turn 1' }],
+  }
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-LIVE',
+      system: 'Sys.',
+      messages: [u1],
+    }),
+  )
+  const cp1 = runtime.captureCheckpoint('S-LIVE')
+  assert.ok(cp1)
+  const sid1 = cp1.acpSessionId
+  assert.equal(hasAnyLiveSessionOwner(home, sid1), true)
+
+  // Dotted sibling marker (e.g. `${sid1}.2`) must NOT block `sid1`.
+  const otherInst = 'aaaaaaaaaaaaaaaa'
+  assert.equal(claimLiveSession(home, `${sid1}.2`, otherInst), true)
+
+  // Verify forkedSid stays claimed continuously across closeSession -> truncateSessionDb -> resumeSession.
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-LIVE',
+      system: 'Sys.',
+      messages: [u1, a1, { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2' }] }],
+    }),
+  )
+  await runtime.resetConversation('S-LIVE', { preserveArtifacts: true })
+  assert.equal(hasAnyLiveSessionOwner(home, sid1), false, 'resetConversation releases marker after closeSession')
+
+  const claimedDuringResume = []
+  const origResume = AcpProcess.prototype.resumeSession
+  const resumeSpy = t.mock.method(AcpProcess.prototype, 'resumeSession', async function (params, listener, timeoutMs) {
+    claimedDuringResume.push(hasAnyLiveSessionOwner(home, params.sessionId))
+    return origResume.call(this, params, listener, timeoutMs)
+  })
+  runtime.stageCheckpoint('S-LIVE', cp1)
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-LIVE',
+      system: 'Sys.',
+      messages: [u1, a1, { id: 'u2b', role: 'user', content: [{ type: 'text', text: 'forked branch' }] }],
+    }),
+  )
+  resumeSpy.mock.restore()
+  assert.deepEqual(claimedDuringResume, [true], 'forkedSid must stay claimed across close -> truncate -> resume')
+  assert.equal(readLog().at(-1).text.includes('<conversation_history>'), false)
+
+  // Live sibling owner (same-PID different instanceId via second runtime) blocks restoreFromCheckpoint AND removeSessionArtifacts.
+  const { runtime: runtime2 } = makeRuntime(t, { home, env: { FAKE_AGY_LOG: logFile } })
+  const liveConv = runtime.conversations.get('S-LIVE')
+  const forkedSid = liveConv.session.sessionId
+  const forkedCp = runtime.captureCheckpoint('S-LIVE')
+  assert.ok(forkedCp)
+  runtime2.stageCheckpoint('S-LIVE-2', forkedCp)
+  await collect(
+    runtime2.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-LIVE-2',
+      system: 'Sys.',
+      messages: [u1, a1, { id: 'u2b', role: 'user', content: [{ type: 'text', text: 'forked branch' }] }, { id: 'a2b', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-argon' }, content: [{ type: 'text', text: 'echo:forked branch' }] }, { id: 'u3', role: 'user', content: [{ type: 'text', text: 'blocked fork' }] }],
+    }),
+  )
+  assert.equal(readLog().at(-1).text.includes('<conversation_history>'), true, 'sibling owner must fail closed to session/new')
+  removeSessionArtifacts(home, forkedSid)
+  assert.equal(existsSync(join(home, 'agy', 'conversations', `${forkedSid}.db`)), true)
+  await runtime2.dispose()
+
+  // Same-runtime another conversation holding targetSid blocks resumeSession too.
+  runtime.resumableSessions.set('S-RES-BLOCKED', {
+    sessionId: forkedSid,
+    systemHash: forkedCp.systemHash,
+    knownIds: forkedCp.knownIds,
+    issuedIds: new Set(),
+    advertisedTools: [],
+    advertisedToolDigests: new Map(),
+    knownTools: new Map(),
+    model: 'gemini-4-argon',
+    effort: 'high',
+    metaFloorIdx: 0,
+    hasHistory: false,
+  })
+  const resumed = await runtime.resumeSession(
+    runtime.getOrCreateConversation('S-RES-BLOCKED'),
+    runtime.resumableSessions.get('S-RES-BLOCKED'),
+    [],
+    liveConv.session.process,
+    'Sys.',
+  )
+  assert.equal(resumed, false)
+  runtime.conversations.delete('S-RES-BLOCKED')
+  runtime.resumableSessions.delete('S-RES-BLOCKED')
+
+  // Guard: failed close of oldSid === options.excludeSid throws in openSessionWithTenant and falls back to openFreshSessionBlocks.
+  const closeFalseOnce = t.mock.method(AcpProcess.prototype, 'closeSession', async () => false)
+  const forkSpy = t.mock.method(AcpProcess.prototype, 'forkSession')
+  try {
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-LIVE',
+        system: 'Sys.',
+        tools: [{ name: 't', description: 'd', parameters: { type: 'object' } }],
+        messages: [
+          u1,
+          a1,
+          { id: 'u2-new', role: 'user', content: [{ type: 'text', text: 'excludeSid close fail' }] },
+        ],
+      }),
+    )
+    assert.equal(forkSpy.mock.callCount(), 0, 'failed close of excludeSid must NOT fork open session')
+    assert.equal(readLog().at(-1).text.includes('<conversation_history>'), true)
+    assert.equal(hasAnyLiveSessionOwner(home, forkedSid), true, 'unclosed oldSid remains claimed until proc exits')
+    assert.equal(existsSync(join(home, 'agy', 'conversations', `${forkedSid}.db`)), true)
+  } finally {
+    closeFalseOnce.mock.restore()
+    forkSpy.mock.restore()
+  }
+
+  // Markers stay held while proc.alive === false && !proc.hasExited, then release on proc.exited / dispose().
+  const activeProc = runtime.conversations.get('S-LIVE').session.process
+  const activeSid = runtime.conversations.get('S-LIVE').session.sessionId
+  activeProc.stop()
+  assert.equal(activeProc.alive, false)
+  assert.equal(activeProc.hasExited, false)
+  assert.equal(hasAnyLiveSessionOwner(home, activeSid), true, 'marker stays held until proc.hasExited')
+  await activeProc.exited
+  await new Promise((r) => setImmediate(r))
+  assert.equal(hasAnyLiveSessionOwner(home, activeSid), false, 'marker released after proc.exited')
+  assert.equal(hasAnyLiveSessionOwner(home, forkedSid), false, 'unclosed oldSid released after proc.exited')
+
+  await runtime.dispose()
+  const liveFiles = readdirSync(join(home, 'live')).filter((n) => !n.startsWith(`${sid1}.2.`))
+  assert.deepEqual(liveFiles, [])
+})
+
+test('restoreFromCheckpoint mid-restore crash cleans forkedSid.db, dead-proc buffered reply leaks no marker, and dropped uncheckpointed resumables defer until exit', async (t) => {
+  const { PassThrough } = await import('node:stream')
+
+  // 1. Mid-restore crash after forkSession leaves no leaked forkedSid.db even after releaseClaimedForProc ran.
+  {
+    const home = mkdtempSync(join(tmpdir(), 'pi-agy-midcrash-'))
+    t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+    let phase = 'turn1'
+    const runtime = new AntigravityRuntime({
+      config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false },
+      spawnAcp: () => {
+        const stdin = new PassThrough()
+        const stdout = new PassThrough()
+        const procExited = Promise.withResolvers()
+        stdin.on('data', (chunk) => {
+          for (const line of String(chunk).split('\n').filter(Boolean)) {
+            const req = JSON.parse(line)
+            if (req.method === 'initialize') {
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentInfo: { name: 'fake', version: '1.5.25' } } })}\n`)
+            } else if (req.method === 'session/new') {
+              const sid = phase === 'turn1' ? 's-src' : 's-fresh'
+              const convDir = join(home, 'agy', 'conversations')
+              mkdirSync(convDir, { recursive: true })
+              const db = new DatabaseSync(join(convDir, `${sid}.db`))
+              db.exec('CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)')
+              db.exec('INSERT OR REPLACE INTO steps (idx, step_type, step_payload) VALUES (0, 1, zeroblob(0))')
+              db.close()
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: sid, configOptions: [{ id: 'model', options: [{ value: 'gemini-4-argon', name: 'Argon' }] }] } })}\n`)
+            } else if (req.method === 'session/fork') {
+              const convDir = join(home, 'agy', 'conversations')
+              const db = new DatabaseSync(join(convDir, 's-forked-crash.db'))
+              db.exec('CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)')
+              db.exec('INSERT OR REPLACE INTO steps (idx, step_type, step_payload) VALUES (0, 1, zeroblob(0))')
+              db.exec('INSERT OR REPLACE INTO steps (idx, step_type, step_payload) VALUES (1, 1, zeroblob(0))')
+              db.close()
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: 's-forked-crash', configOptions: [] } })}\n`)
+            } else if (req.method === 'session/close') {
+              if (phase === 'fork') {
+                // Crash child right during closeSession before truncation!
+                procExited.resolve({ code: 1, signal: null })
+              } else {
+                stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: {} })}\n`)
+              }
+            } else if (req.method === 'session/set_config_option') {
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { configOptions: [] } })}\n`)
+            } else if (req.method === 'session/prompt') {
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } })}\n`)
+            }
+          }
+        })
+        return {
+          stdin,
+          stdout,
+          exited: procExited.promise,
+          terminate() {
+            procExited.resolve({ code: 0, signal: null })
+          },
+          stderrTail: () => '',
+        }
+      },
+      runCommand: async () => ({ code: 0, stdout: '1.5.25', stderr: '' }),
+      log: { info: () => {}, warn: () => {} },
+      onModelsChanged: () => {},
+    })
+
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 't1' }] }
+    const a1 = { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-argon' }, content: [{ type: 'text', text: 'r1' }] }
+    await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-CRASH-FORK', system: 'Sys.', messages: [u1] }))
+    const cp = runtime.captureCheckpoint('S-CRASH-FORK')
+    assert.ok(cp)
+    await runtime.resetConversation('S-CRASH-FORK', { preserveArtifacts: true })
+
+    phase = 'fork'
+    runtime.stageCheckpoint('S-CRASH-FORK', cp)
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-CRASH-FORK',
+        system: 'Sys.',
+        messages: [u1, a1, { id: 'u2', role: 'user', content: [{ type: 'text', text: 'after crash' }] }],
+      }),
+    )
+    assert.equal(existsSync(join(home, 'agy', 'conversations', 's-forked-crash.db')), false, 'crashed fork DB must be deleted')
+    assert.equal(hasAnyLiveSessionOwner(home, 's-forked-crash'), false)
+    await runtime.dispose()
+  }
+
+  // 2. Buffered session/new reply after proc.hasExited throws and writes no live marker.
+  {
+    const home = mkdtempSync(join(tmpdir(), 'pi-agy-bufreply-'))
+    t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+    const childExited = Promise.withResolvers()
+    const runtime = new AntigravityRuntime({
+      config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false },
+      spawnAcp: () => {
+        const stdin = new PassThrough()
+        const stdout = new PassThrough()
+        stdin.on('data', (chunk) => {
+          for (const line of String(chunk).split('\n').filter(Boolean)) {
+            const req = JSON.parse(line)
+            if (req.method === 'initialize') {
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1 } })}\n`)
+            } else if (req.method === 'session/new') {
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: 's-dead-reply' } })}\n`)
+              childExited.resolve({ code: 0, signal: null })
+            }
+          }
+        })
+        return { stdin, stdout, exited: childExited.promise, terminate() {}, stderrTail: () => '' }
+      },
+      runCommand: async () => ({ code: 0, stdout: '1.5.25', stderr: '' }),
+      log: { info: () => {}, warn: () => {} },
+      onModelsChanged: () => {},
+    })
+    await assert.rejects(
+      () =>
+        collect(
+          runtime.stream({
+            model: 'gemini-4-argon',
+            sessionId: 'S-DEAD-REPLY',
+            system: 'Sys.',
+            messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+          }),
+        ),
+      /exited|closed|unavailable/i,
+    )
+    assert.equal(runtime.conversations.get('S-DEAD-REPLY')?.session, undefined)
+    assert.equal(hasAnyLiveSessionOwner(home, 's-dead-reply'), false)
+    await runtime.dispose()
+  }
+
+  // 3. Dropping an uncheckpointed resumable session while claiming proc has not exited defers cleanup until proc.exited.
+  {
+    const { runtime, home } = makeRuntime(t)
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-DROP-DEFER',
+        system: 'Sys. A',
+        messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] }],
+      }),
+    )
+    const conv = runtime.conversations.get('S-DROP-DEFER')
+    const sid = conv.session.sessionId
+    const proc = conv.session.process
+    const closeFalse = t.mock.method(proc, 'closeSession', async () => false)
+    await runtime.parkOrCloseIdleSession(conv)
+    closeFalse.mock.restore()
+
+    // closeSession returned false: marker still held, so parkOrCloseIdleSession deferred cleanup instead of parking.
+    assert.equal(hasAnyLiveSessionOwner(home, sid), true)
+    assert.equal(existsSync(join(home, 'agy', 'conversations', `${sid}.db`)), true)
+
+    // Also test resumable session dropped when systemHash mismatches while proc still claims sid.
+    runtime.resumableSessions.set('S-RES-DROP', {
+      sessionId: sid,
+      systemHash: 'old-hash',
+      knownIds: ['u1'],
+      issuedIds: new Set(),
+      advertisedTools: [],
+      advertisedToolDigests: new Map(),
+      knownTools: new Map(),
+      model: 'gemini-4-argon',
+      effort: 'high',
+      metaFloorIdx: 0,
+      hasHistory: false,
+    })
+    runtime.dropResumableSession('S-RES-DROP', false)
+    assert.equal(existsSync(join(home, 'agy', 'conversations', `${sid}.db`)), true)
+    await runtime.dispose()
+    assert.equal(existsSync(join(home, 'agy', 'conversations', `${sid}.db`)), false)
+  }
 })

@@ -37,7 +37,13 @@ import {
 } from '../src/preflight.ts'
 import { AntigravityRuntime } from '../src/runtime.ts'
 import { DEFAULT_CONFIG } from '../src/config.ts'
-import { atomicWriteFile, isPathContained } from '../src/util.ts'
+import {
+  atomicWriteFile,
+  digest,
+  ensureRealDirectory,
+  isPathContained,
+  isProcessAlive,
+} from '../src/util.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const repoRoot = dirname(here)
@@ -1120,4 +1126,58 @@ test('AcpProcess.exited and hasExited handle spawn throw, stop-before-exit, and 
   await proc3.exited
   assert.equal(proc3.hasExited, true)
   await proc3.stopAndWait(2_000)
+})
+
+test('runPreflight configures per-PID acp.<pid>.log and util exports isProcessAlive and ensureRealDirectory', async (t) => {
+  const home = makeTempRoot(t, 'pi-per-pid-preflight-')
+  assert.equal(isProcessAlive(process.pid), true)
+  assert.equal(isProcessAlive(0), false)
+  assert.equal(isProcessAlive(-1), false)
+
+  const nested = ensureRealDirectory(home, ['a', 'b'])
+  assert.equal(existsSync(nested), true)
+  const linkRoot = makeTempRoot(t, 'pi-link-root-')
+  const outside = makeTempRoot(t, 'pi-outside-')
+  symlinkSync(
+    outside,
+    join(linkRoot, 'linked'),
+    process.platform === 'win32' ? 'junction' : 'dir',
+  )
+  assert.throws(() => ensureRealDirectory(linkRoot, ['linked']), /symlink|non-directory/i)
+
+  const argvSeen = []
+  const rt = new AntigravityRuntime({
+    config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false },
+    spawnAcp: (argv, cwd) => {
+      argvSeen.push(argv)
+      return spawnAcp([process.execPath, ...argv], cwd)
+    },
+    runCommand: async () => ({ code: 0, stdout: '1.5.25', stderr: '' }),
+    log: { info() {}, warn() {} },
+    onModelsChanged() {},
+  })
+  t.after(() => rt.dispose())
+  await rt.warmup({ force: true })
+  assert.equal(argvSeen.length, 1)
+  const logIdx = argvSeen[0].indexOf('--log-file')
+  assert.ok(logIdx >= 0)
+  assert.equal(argvSeen[0][logIdx + 1], join(home, `acp.${process.pid}.log`))
+
+  // Concurrent ensureRealDirectory calls handle EEXIST cleanly and digest preserves __proto__ keys.
+  const raceHome = makeTempRoot(t, 'pi-ensure-race-')
+  const results = await Promise.all(
+    Array.from({ length: 8 }, () =>
+      Promise.resolve().then(() => ensureRealDirectory(raceHome, ['nested', 'dir'])),
+    ),
+  )
+  assert.equal(new Set(results).size, 1)
+  const fileBlocker = join(raceHome, 'nested', 'file-blocker')
+  writeFileSync(fileBlocker, 'not-a-dir')
+  assert.throws(
+    () => ensureRealDirectory(raceHome, ['nested', 'file-blocker']),
+    /symlink|non-directory/i,
+  )
+  const protoA = JSON.parse('{"__proto__":{"a":1},"b":2}')
+  const protoB = JSON.parse('{"b":2}')
+  assert.notEqual(digest(protoA), digest(protoB))
 })

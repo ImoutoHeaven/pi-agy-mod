@@ -41,7 +41,7 @@ with a streamlined TypeScript ACP extension (`src/`, `index.ts`).
 7. `no-checkpoint.json`: Short-circuits `checkpoint.shouldCheckpoint` and `oneharness/internal/hooks/hooks.checkpointNeeded` to return `(false, nil)`.
 8. `no-customization-truncation.json`: Short-circuits `customizations.truncateLeavesFromBreakdownWithExempt` to return `nil` so the 20,000-token customization budget never marks MCP tools as `STATUS_TRUNCATED`.
 9. `no-dynamic-reminders.json`: Short-circuits `prehooks.newWorkEfficientlyReminderHook`, `prehooks.NewExplorationBudgetHook`, `prehooks.newDirectoryCustomizationsHook`, and `prehooks.newSteerFramingHook` to return `(nil, nil)`.
-10. `no-error-chunks.json`: Converts the `ShouldShowUser` `je` branch in `server.(*Server).sendStepUpdatesForGen` into an unconditional `nop; jmp` so `step_type = 17` (`ERROR_MESSAGE`) still logs to `acp.log` and persists to SQLite without emitting `\n⚠ %s\n` into assistant text.
+10. `no-error-chunks.json`: Converts the `ShouldShowUser` `je` branch in `server.(*Server).sendStepUpdatesForGen` into an unconditional `nop; jmp` so `step_type = 17` (`ERROR_MESSAGE`) still logs to `acp.<pid>.log` (`--log-file`) and persists to SQLite without emitting `\n⚠ %s\n` into assistant text.
 11. `no-internal-retry.json`: NOPs the retry jump in `core.(*Machine).completeModelError` so model errors fail immediately into `failGenerate`.
 12. `no-lazy-mcp.json`: Returns `(allEnabledTools, nil)` in `mcp.SplitEnabledToolsByEagerLazy`.
 13. `no-mcp-desc-prefix.json`: Skips the `This is a tool from the %s MCP server.\n%s` prefix branch in `tools.newMcpAppTool`, `mcp.newToolCallerWithInstance`, and `tools.NewMcpToolConverter`.
@@ -56,7 +56,7 @@ with a streamlined TypeScript ACP extension (`src/`, `index.ts`).
 
 ## ACP transport, replay, and tool execution
 
-- **Launch:** `agy acp --gemini-dir <PI_AGY_HOME> --app-data-dir agy --agent host-bridge --process-per-session --disable-telemetry --log-file <PI_AGY_HOME>/acp.log`.
+- **Launch:** `agy acp --gemini-dir <PI_AGY_HOME> --app-data-dir agy --agent host-bridge --process-per-session --disable-telemetry --log-file <PI_AGY_HOME>/acp.<pid>.log` (per-PID logs prevent multi-process write collisions; startup reaps dead-PID logs independently of live siblings while retaining legacy `acp.log` fallback).
 - **Native system prompt & single-shot replay (`src/history.ts`):** `session/new`
   delivers `bridgeSystemPrompt(system, { hasHistory, hasTools })` (Pi's system prompt
   followed by optional tool-dispatch and `<conversation_history>` protocol notes)
@@ -97,10 +97,22 @@ with a streamlined TypeScript ACP extension (`src/`, `index.ts`).
   (`step_type = 17` vs `15`) to surface hidden API errors (`CONTEXT_WINDOW_EXCEEDED`,
   `QUOTA`, `RATE_LIMIT`, `AUTH`, `SERVER`, `INVALID_REQUEST`, `UNKNOWN_MODEL`,
   and `thinking.signature` rebuilds) while rejecting symlinked DBs/sidecars.
-  For checkpoint-backed fork, revert, and resume, `truncateSessionDb` truncates
-  closed offline forked DBs back to the checkpoint's step and metadata cursors
-  before `session/resume`, and `pruneStaleSessionArtifacts` ages out orphaned
-  artifacts without touching active or checkpointed sessions.
+  For checkpoint-backed fork, revert, and resume, `buildCheckpoint` lazily
+  writes immutable `advertisedTools` once per session to a symlink-safe
+  `<PI_AGY_HOME>/agy/conversations/<acpSessionId>.tools.json` sidecar (capped at
+  8 MiB) and emits a slim `pi-agy-checkpoint` carrying `toolsDigest` (while
+  retaining legacy inline `advertisedTools` compatibility), `truncateSessionDb`
+  truncates closed offline forked DBs back to the checkpoint's step and metadata
+  cursors before `session/resume`, and `pruneStaleSessionArtifacts` ages out
+  orphaned `.db` and `.tools.json` artifacts without touching active or
+  checkpointed sessions.
+- **Multi-process live-session ownership (`src/session-db.ts`, `src/runtime.ts`):**
+  Each `AntigravityRuntime` claims `<PI_AGY_HOME>/live/<acpSessionId>.<pid>.<instanceId>`
+  markers (parsed right-anchored to isolate dotted session IDs) and releases
+  them strictly after `closeSession()` returns `true` or `proc.hasExited` is
+  confirmed. `restoreFromCheckpoint`, `resumeSession`, `openSessionWithTenant`,
+  and `removeSessionArtifacts` fail closed whenever another live owner (or
+  unclosed same-process claim) holds the target session ID.
 - **Usage normalization (`src/turn.ts`):** `toTokenUsage()` scales cumulative
   multi-step prompt buckets proportionally to single-call occupancy
   (`usage_update.used`, then `gen_metadata.estimated_tokens_used`, then
