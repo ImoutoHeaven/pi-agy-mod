@@ -9,7 +9,7 @@
 
 import type { Readable, Writable } from 'node:stream'
 import { JsonRpcPeer, JsonRpcRemoteError } from './jsonrpc.ts'
-import { deferred, isRecord } from './util.ts'
+import { deferred, isRecord, isValidSessionId, sameSessionName } from './util.ts'
 
 /** Minimal handle of a spawned ACP process. */
 export interface AcpChild {
@@ -315,6 +315,26 @@ export class AcpProcess {
     this.child?.terminate()
   }
 
+  private async requestSession(
+    method: 'session/new' | 'session/resume' | 'session/fork',
+    params: Record<string, unknown>,
+    listener: AcpSessionListener,
+    timeoutMs: number,
+  ): Promise<AcpSessionResult> {
+    const result = await this.link().request<AcpSessionResult>(method, params, { timeoutMs })
+    if (
+      !isValidSessionId(result?.sessionId) ||
+      [...this.listeners.keys()].some((id) => sameSessionName(id, result.sessionId)) ||
+      (method === 'session/resume' && result.sessionId !== params.sessionId)
+    ) {
+      this.stop()
+      throw new Error(`Invalid session ID returned by ${method}`)
+    }
+    // JsonRpcPeer can resolve a buffered reply before stop; leave its rollback to the owner.
+    if (this.alive) this.listeners.set(result.sessionId, listener)
+    return result
+  }
+
   /**
    * Create one ACP session.
    * @param params - `session/new` parameters.
@@ -327,14 +347,7 @@ export class AcpProcess {
     listener: AcpSessionListener,
     timeoutMs: number,
   ): Promise<AcpSessionResult> {
-    const result = await this.link().request<AcpSessionResult>(
-      'session/new',
-      params,
-      { timeoutMs },
-    )
-    // JsonRpcPeer can resolve a buffered reply before stop; leave its rollback to the owner.
-    if (this.alive) this.listeners.set(result.sessionId, listener)
-    return result
+    return this.requestSession('session/new', params, listener, timeoutMs)
   }
 
   /**
@@ -349,14 +362,7 @@ export class AcpProcess {
     listener: AcpSessionListener,
     timeoutMs: number,
   ): Promise<AcpSessionResult> {
-    const result = await this.link().request<AcpSessionResult>(
-      'session/resume',
-      params,
-      { timeoutMs },
-    )
-    // JsonRpcPeer can resolve a buffered reply before stop; leave its rollback to the owner.
-    if (this.alive) this.listeners.set(result.sessionId, listener)
-    return result
+    return this.requestSession('session/resume', params, listener, timeoutMs)
   }
 
   /**
@@ -371,14 +377,7 @@ export class AcpProcess {
     listener: AcpSessionListener,
     timeoutMs: number,
   ): Promise<AcpSessionResult> {
-    const result = await this.link().request<AcpSessionResult>(
-      'session/fork',
-      params,
-      { timeoutMs },
-    )
-    // JsonRpcPeer can resolve a buffered reply before stop; leave its rollback to the owner.
-    if (this.alive) this.listeners.set(result.sessionId, listener)
-    return result
+    return this.requestSession('session/fork', params, listener, timeoutMs)
   }
 
   /**

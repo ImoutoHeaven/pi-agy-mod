@@ -6,6 +6,7 @@
  * @module pi-agy-acp/session-db
  */
 
+import { randomBytes } from 'node:crypto'
 import {
   closeSync,
   constants as fsConstants,
@@ -28,6 +29,8 @@ import {
   ensureRealDirectory,
   isPathContained,
   isProcessAlive,
+  isValidSessionId,
+  sameSessionName,
   lstatBigIntOrMissing,
   lstatOrMissing,
 } from './util.ts'
@@ -116,16 +119,6 @@ export interface SessionTurnData {
   hiddenError?: HiddenTurnError
 }
 
-function isValidSessionId(sessionId: string): boolean {
-  return (
-    typeof sessionId === 'string' &&
-    sessionId.length > 0 &&
-    !/[^A-Za-z0-9._-]/.test(sessionId) &&
-    sessionId !== '.' &&
-    !sessionId.includes('..')
-  )
-}
-
 function isRealDirectory(path: string): boolean {
   try {
     const st = lstatOrMissing(path)
@@ -151,12 +144,6 @@ export function removeArtifacts(
       // Locked or unreadable leftovers can be retried on the next startup.
     }
   }
-}
-
-function sameSessionName(a: string, b: string): boolean {
-  return process.platform === 'win32'
-    ? a.toLowerCase() === b.toLowerCase()
-    : a === b
 }
 
 function scanLiveMarkers(
@@ -247,8 +234,12 @@ export function claimLiveSession(
       realLive,
       `${sessionId}.${process.pid}.${instanceId}`,
     )
-    atomicWriteFile(markerPath, `${process.pid}\n`)
-    return true
+    // Publish before checking peers. Concurrent contenders can both back
+    // off, but neither can miss a peer that already entered the operation.
+    closeSync(openSync(markerPath, 'wx', 0o600))
+    if (!isSessionLiveInOtherOwner(home, sessionId, instanceId)) return true
+    releaseLiveSession(home, sessionId, instanceId)
+    return false
   } catch {
     return false
   }
@@ -469,18 +460,23 @@ export function readSessionToolsSidecar(
  */
 export function removeSessionArtifacts(home: string, sessionId: string): void {
   if (!isValidSessionId(sessionId)) return
-  if (hasAnyLiveSessionOwner(home, sessionId)) return
   const appData = join(home, 'agy')
   if (!isRealDirectory(appData)) return
-  removeArtifacts(join(appData, 'conversations'), [
-    `${sessionId}.db`,
-    `${sessionId}.db-wal`,
-    `${sessionId}.db-shm`,
-    `${sessionId}.db-journal`,
-    `${sessionId}.tools.json`,
-  ])
-  removeArtifacts(join(appData, 'brain'), [sessionId])
-  removeArtifacts(join(appData, 'annotations'), [`${sessionId}.pbtxt`])
+  const owner = randomBytes(8).toString('hex')
+  if (!claimLiveSession(home, sessionId, owner)) return
+  try {
+    removeArtifacts(join(appData, 'conversations'), [
+      `${sessionId}.db`,
+      `${sessionId}.db-wal`,
+      `${sessionId}.db-shm`,
+      `${sessionId}.db-journal`,
+      `${sessionId}.tools.json`,
+    ])
+    removeArtifacts(join(appData, 'brain'), [sessionId])
+    removeArtifacts(join(appData, 'annotations'), [`${sessionId}.pbtxt`])
+  } finally {
+    releaseLiveSession(home, sessionId, owner)
+  }
 }
 
 /**

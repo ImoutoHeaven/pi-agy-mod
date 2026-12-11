@@ -108,11 +108,11 @@ with a streamlined TypeScript ACP extension (`src/`, `index.ts`).
   checkpointed sessions.
 - **Multi-process live-session ownership (`src/session-db.ts`, `src/runtime.ts`):**
   Each `AntigravityRuntime` claims `<PI_AGY_HOME>/live/<acpSessionId>.<pid>.<instanceId>`
-  markers (parsed right-anchored to isolate dotted session IDs) and releases
-  them strictly after `closeSession()` returns `true` or `proc.hasExited` is
-  confirmed. `restoreFromCheckpoint`, `resumeSession`, `openSessionWithTenant`,
-  and `removeSessionArtifacts` fail closed whenever another live owner (or
-  unclosed same-process claim) holds the target session ID.
+  markers before resume, source fork, or deletion. Each contender publishes its
+  marker exclusively, then checks for other owners. A failed claim blocks the
+  operation. A new session that cannot be claimed is closed immediately.
+  Deletion and source forks release their claims on completion. Open sessions
+  keep theirs until confirmed close or process exit.
 - **Usage normalization (`src/turn.ts`):** `toTokenUsage()` scales cumulative
   multi-step prompt buckets proportionally to single-call occupancy
   (`usage_update.used`, then `gen_metadata.estimated_tokens_used`, then
