@@ -250,15 +250,109 @@ test('incremental turn skips own assistant messages instead of replaying them as
   assert.ok(!entries[1].text.includes('<assistant>'))
 })
 
+test('a failed ownership write closes a new session before any prompt', async (t) => {
+  const { runtime, home } = makeRuntime(t)
+  const create = AcpProcess.prototype.newSession
+  t.mock.method(AcpProcess.prototype, 'newSession', async function (...args) {
+    const result = await create.apply(this, args)
+    mkdirSync(join(home, 'live', `${result.sessionId}.${process.pid}.${runtime.instanceId}`), { recursive: true })
+    return result
+  })
+  const close = t.mock.method(AcpProcess.prototype, 'closeSession')
+  const prompt = t.mock.method(AcpProcess.prototype, 'prompt')
+  await assert.rejects(collect(runtime.stream({
+    model: 'gemini-4-argon',
+    sessionId: 'blocked',
+    messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'hello' }] }],
+  })), /Could not claim session/)
+  assert.equal(close.mock.callCount(), 1)
+  assert.equal(prompt.mock.callCount(), 0)
+  assert.equal(runtime.claimedByProc.size, 0)
+})
+
+test('a duplicate new session cannot close a pending resume on the same worker', async (t) => {
+  const { runtime, home } = makeRuntime(t)
+  const pending = Promise.withResolvers()
+  const proc = {
+    hasExited: false,
+    closeSession: t.mock.fn(async () => true),
+    stop: t.mock.fn(() => pending.reject(new Error('stopped'))),
+  }
+  const resume = runtime.openClaimed(proc, 'sid', 'resume', () => pending.promise)
+  const stopped = assert.rejects(resume, /stopped/)
+  await assert.rejects(runtime.claimCreatedSession(proc, process.platform === 'win32' ? 'SID' : 'sid'), /Could not claim/)
+  assert.equal(proc.closeSession.mock.callCount(), 0)
+  assert.equal(proc.stop.mock.callCount(), 1)
+  await stopped
+  assert.equal(hasAnyLiveSessionOwner(home, 'sid'), true)
+  proc.hasExited = true
+  runtime.releaseClaimedForProc(proc)
+  assert.equal(hasAnyLiveSessionOwner(home, 'sid'), false)
+})
+
+test('an uncertain resume stays protected until exit and late release cannot clear a successor', async (t) => {
+  const { runtime, home } = makeRuntime(t)
+  const old = { hasExited: false }
+  const next = { hasExited: false }
+  await assert.rejects(runtime.openClaimed(old, 'sid', 'resume', async () => {
+    throw new Error('timeout')
+  }), /timeout/)
+  assert.equal(hasAnyLiveSessionOwner(home, 'sid'), true)
+  assert.throws(() => runtime.claimSession(next, 'sid'), /Could not claim/)
+  old.hasExited = true
+  runtime.releaseClaimedForProc(old)
+  runtime.claimSession(next, 'sid')
+  runtime.releaseClaimedSession(old, 'sid')
+  assert.equal(hasAnyLiveSessionOwner(home, 'sid'), true)
+  runtime.releaseClaimedForProc(next)
+  assert.equal(hasAnyLiveSessionOwner(home, 'sid'), false)
+})
+
+test('invalid session replies stop the worker before binding a listener', async () => {
+  for (const [method, result] of [
+    ['newSession', null],
+    ['resumeSession', null],
+    ['forkSession', null],
+    ['newSession', { sessionId: 'busy' }],
+    ['forkSession', { sessionId: 'busy' }],
+    ['resumeSession', { sessionId: 'other' }],
+  ]) {
+    const proc = Object.create(AcpProcess.prototype)
+    const owner = {}
+    proc.listeners = new Map([['busy', owner]])
+    proc.peer = { isClosed: false }
+    proc.link = () => ({ request: async () => result })
+    proc.stop = () => { proc.stopped = true }
+    await assert.rejects(proc[method]({ sessionId: 'requested' }), /Invalid session ID/)
+    assert.equal(proc.stopped, true)
+    assert.equal(proc.listeners.get('busy'), owner)
+  }
+})
+
+function checkExclusiveOpen(t, home, method) {
+  const open = AcpProcess.prototype[method]
+  const observations = []
+  t.mock.method(AcpProcess.prototype, method, function (params, ...args) {
+    const sid = params.sessionId
+    const db = join(home, 'agy', 'conversations', `${sid}.db`)
+    const blocked = !claimLiveSession(home, sid, 'bbbbbbbbbbbbbbbb')
+    removeSessionArtifacts(home, sid)
+    observations.push({ blocked, preserved: existsSync(db) })
+    return open.call(this, params, ...args)
+  })
+  return () => assert.deepEqual(observations, [{ blocked: true, preserved: true }])
+}
+
 test('idle-swept session resumes via session/resume without replaying history', async (t) => {
   const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-res-')), 'prompts.jsonl')
   t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
   let now = 1_000
-  const { runtime } = makeRuntime(t, {
+  const { runtime, home } = makeRuntime(t, {
     config: { idleSessionTtlMs: 1_000 },
     env: { FAKE_AGY_LOG: logFile },
     monotonicNow: () => now,
   })
+  const verifyResume = checkExclusiveOpen(t, home, 'resumeSession')
 
   await collect(
     runtime.stream({
@@ -294,6 +388,7 @@ test('idle-swept session resumes via session/resume without replaying history', 
     }),
   )
   assert.equal(runtime.status().liveSessions, 1)
+  verifyResume()
 
   const entries = readFileSync(logFile, 'utf8')
     .trim()
@@ -1972,6 +2067,11 @@ test('restoreFromCheckpoint fails closed when forkSession returns same sessionId
   // Case 1: forkSession returns the same sessionId as the checkpoint.
   await runtime.resetConversation('S-GUARD', { preserveArtifacts: true })
   runtime.stageCheckpoint('S-GUARD', cp1)
+  const worker = runtime.process
+  const stop = t.mock.method(worker, 'stop', function () {
+    assert.equal(hasAnyLiveSessionOwner(home, cp1.acpSessionId), true)
+    return AcpProcess.prototype.stop.call(this)
+  })
   const sameIdMock = t.mock.method(
     AcpProcess.prototype,
     'forkSession',
@@ -1990,6 +2090,9 @@ test('restoreFromCheckpoint fails closed when forkSession returns same sessionId
     }),
   )
   sameIdMock.mock.restore()
+  assert.equal(stop.mock.callCount(), 1)
+  await worker.exited
+  assert.equal(hasAnyLiveSessionOwner(home, cp1.acpSessionId), false)
   assert.equal(existsSync(origDb), true, 'same-id fork must never delete original DB')
   const entries1 = readFileSync(logFile, 'utf8')
     .trim()
@@ -3018,6 +3121,7 @@ test('live ownership markers protect dotted IDs, block cross-owner/same-proc for
   await runtime.resetConversation('S-LIVE', { preserveArtifacts: true })
   assert.equal(hasAnyLiveSessionOwner(home, sid1), false, 'resetConversation releases marker after closeSession')
 
+  const verifyFork = checkExclusiveOpen(t, home, 'forkSession')
   const claimedDuringResume = []
   const origResume = AcpProcess.prototype.resumeSession
   const resumeSpy = t.mock.method(AcpProcess.prototype, 'resumeSession', async function (params, listener, timeoutMs) {
@@ -3034,6 +3138,8 @@ test('live ownership markers protect dotted IDs, block cross-owner/same-proc for
     }),
   )
   resumeSpy.mock.restore()
+  verifyFork()
+  assert.equal(hasAnyLiveSessionOwner(home, sid1), false)
   assert.deepEqual(claimedDuringResume, [true], 'forkedSid must stay claimed across close -> truncate -> resume')
   assert.equal(readLog().at(-1).text.includes('<conversation_history>'), false)
 

@@ -116,7 +116,14 @@ import {
   type QuotaSnapshot,
 } from './quota.ts'
 import { AcpTurn, pumpStep } from './turn.ts'
-import { abortable, digest, isRecord, KeyedMutex } from './util.ts'
+import {
+  abortable,
+  digest,
+  isRecord,
+  isValidSessionId,
+  KeyedMutex,
+  sameSessionName,
+} from './util.ts'
 import { VERSION } from './version.ts'
 
 const CONTINUE_PROMPT =
@@ -211,7 +218,7 @@ type DeltaResolution =
 
 class SessionBlockedError extends Error {
   constructor(sessionId: string) {
-    super(`Session ${sessionId} is claimed by another live owner`)
+    super(`Could not claim session ${sessionId}`)
   }
 }
 
@@ -518,7 +525,7 @@ export class AntigravityRuntime {
         },
         SESSION_TIMEOUT_MS,
       )
-      this.claimSession(proc, created.sessionId)
+      await this.claimCreatedSession(proc, created.sessionId)
       try {
         if (
           this.catalog.observe(
@@ -1511,7 +1518,7 @@ export class AntigravityRuntime {
   ): Promise<boolean> {
     if (this.isSessionBlockedForReuse(conv, resumable.sessionId)) {
       this.host.log.warn(
-        `runtime: skipping session/resume for ${resumable.sessionId} (active owner exists); falling back to session/new`,
+        `runtime: skipping session/resume for ${resumable.sessionId} (ownership unavailable); falling back to session/new`,
       )
       return false
     }
@@ -1521,7 +1528,7 @@ export class AntigravityRuntime {
     } catch (error) {
       if (error instanceof SessionBlockedError) {
         this.host.log.warn(
-          `runtime: skipping session/resume for ${resumable.sessionId} (active owner exists); falling back to session/new`,
+          `runtime: skipping session/resume for ${resumable.sessionId} (ownership unavailable); falling back to session/new`,
         )
         this.clearSession(conv)
         return false
@@ -1710,30 +1717,17 @@ export class AntigravityRuntime {
         fallbackEffort: checkpoint.effort,
         metaFloorIdx: checkpoint.lastGenMetaIdx + 1,
         open: async ({ cwd, mcpServers, _meta, listener }) => {
-          if (this.isSessionBlockedForReuse(conv, checkpoint.acpSessionId)) {
-            throw new SessionBlockedError(checkpoint.acpSessionId)
-          }
-          const forked = await proc.forkSession(
-            {
-              sessionId: checkpoint.acpSessionId,
-              cwd,
-              mcpServers,
-              ...(_meta !== undefined ? { _meta } : {}),
-            },
-            listener,
-            SESSION_TIMEOUT_MS,
+          const sessionId = checkpoint.acpSessionId
+          const forked = await this.openClaimed(proc, sessionId, 'fork', () =>
+            proc.forkSession(
+              { sessionId, cwd, mcpServers, ...(_meta ? { _meta } : {}) },
+              listener,
+              SESSION_TIMEOUT_MS,
+            ),
           )
-          if (
-            !forked.sessionId ||
-            forked.sessionId === checkpoint.acpSessionId
-          ) {
-            throw new Error(
-              'session/fork returned invalid or unchanged sessionId',
-            )
-          }
+          await this.claimCreatedSession(proc, forked.sessionId)
           forkedSid = forked.sessionId
           forkedClosed = false
-          this.claimSession(proc, forkedSid)
           const forkedCursors = readSessionCursors(this.home, forkedSid)
           if (
             forkedCursors === null ||
@@ -1981,7 +1975,6 @@ export class AntigravityRuntime {
           else this.removeUncheckpointedArtifacts(active.sessionId)
         }
       } else {
-        this.claimSession(proc, active.sessionId)
         if (canDelete) {
           this.deferSessionCleanup(proc, active.sessionId)
         }
@@ -1993,8 +1986,6 @@ export class AntigravityRuntime {
         'PROVIDER_ERROR',
       )
     }
-
-    this.claimSession(proc, active.sessionId)
 
     if (
       this.catalog.observe(
@@ -2054,13 +2045,7 @@ export class AntigravityRuntime {
       fallbackModel: resumable?.model,
       fallbackEffort: resumable?.effort,
       metaFloorIdx: resumable?.metaFloorIdx ?? 0,
-      open: ({ cwd, mcpServers, _meta, listener }) => {
-        if (
-          resumable !== undefined &&
-          this.isSessionBlockedForReuse(conv, resumable.sessionId)
-        ) {
-          throw new SessionBlockedError(resumable.sessionId)
-        }
+      open: async ({ cwd, mcpServers, _meta, listener }) => {
         const params = {
           ...(resumable !== undefined
             ? { sessionId: resumable.sessionId }
@@ -2069,9 +2054,14 @@ export class AntigravityRuntime {
           mcpServers,
           ...(_meta !== undefined ? { _meta } : {}),
         }
-        return resumable !== undefined
-          ? proc.resumeSession(params, listener, SESSION_TIMEOUT_MS)
-          : proc.newSession(params, listener, SESSION_TIMEOUT_MS)
+        if (resumable !== undefined) {
+          return this.openClaimed(proc, resumable.sessionId, 'resume', () =>
+            proc.resumeSession(params, listener, SESSION_TIMEOUT_MS),
+          )
+        }
+        const created = await proc.newSession(params, listener, SESSION_TIMEOUT_MS)
+        await this.claimCreatedSession(proc, created.sessionId)
+        return created
       },
     })
     if (resumable !== undefined) {
@@ -2577,9 +2567,50 @@ export class AntigravityRuntime {
     return false
   }
 
+  private async claimCreatedSession(
+    proc: AcpProcess,
+    sessionId: string,
+  ): Promise<void> {
+    try {
+      this.claimSession(proc, sessionId)
+    } catch (error) {
+      // A pending resume or fork source has a claim but no listener yet.
+      const claimed = this.claimedByProc.get(proc)
+      const ambiguous = claimed && [...claimed].some((id) => sameSessionName(id, sessionId))
+      if (!proc.hasExited && (ambiguous || !(await proc.closeSession(sessionId)))) proc.stop()
+      throw error
+    }
+  }
+
+  private async openClaimed(
+    proc: AcpProcess,
+    sessionId: string,
+    operation: 'fork' | 'resume',
+    open: () => Promise<AcpSessionResult>,
+  ): Promise<AcpSessionResult> {
+    this.claimSession(proc, sessionId)
+    try {
+      const result = await open()
+      if (operation === 'fork') {
+        if (!isValidSessionId(result?.sessionId) || sameSessionName(result.sessionId, sessionId)) {
+          proc.stop()
+          throw new Error('session/fork returned invalid or unchanged sessionId')
+        }
+        this.releaseClaimedSession(proc, sessionId)
+      }
+      return result
+    } catch (error) {
+      // A timeout leaves the server's state unknown. Keep ownership until exit.
+      if (error instanceof JsonRpcRemoteError || proc.hasExited)
+        this.releaseClaimedSession(proc, sessionId)
+      throw error
+    }
+  }
+
   private claimSession(proc: AcpProcess, sessionId: string): void {
-    if (proc.hasExited) return
-    claimLiveSession(this.home, sessionId, this.instanceId)
+    if (proc.hasExited) throw new Error('ACP process exited while opening session')
+    if (!claimLiveSession(this.home, sessionId, this.instanceId))
+      throw new SessionBlockedError(sessionId)
     let claimed = this.claimedByProc.get(proc)
     if (claimed === undefined) {
       claimed = new Set()
@@ -2592,18 +2623,14 @@ export class AntigravityRuntime {
     proc: AcpProcess | undefined,
     sessionId: string,
   ): void {
-    if (proc !== undefined) {
-      const claimed = this.claimedByProc.get(proc)
-      if (claimed !== undefined) {
-        claimed.delete(sessionId)
-        if (claimed.size === 0) this.claimedByProc.delete(proc)
-      }
-      const deferred = this.deferredCleanupByProc.get(proc)
-      if (deferred !== undefined) {
-        deferred.delete(sessionId)
-        if (deferred.size === 0) this.deferredCleanupByProc.delete(proc)
-      }
-    }
+    if (!proc) return
+    const deferred = this.deferredCleanupByProc.get(proc)
+    if (deferred?.delete(sessionId) && deferred.size === 0)
+      this.deferredCleanupByProc.delete(proc)
+    // A late reply from an exited process must not release a successor's claim.
+    const claimed = this.claimedByProc.get(proc)
+    if (!claimed?.delete(sessionId)) return
+    if (claimed.size === 0) this.claimedByProc.delete(proc)
     releaseLiveSession(this.home, sessionId, this.instanceId)
   }
 
