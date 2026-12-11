@@ -560,7 +560,9 @@ export const REQUIRED_DOORSTOP_MODS = [
   'no-mcp-timeout.json',
   'no-restart-notice.json',
   'no-retry-notices.json',
+  'no-settings-change.json',
   'no-step-truncation.json',
+  'no-tool-output-truncation.json',
   'no-tool-summary.json',
 ] as const
 

@@ -5,8 +5,8 @@
  * `no-builtin-tools`, `no-checkpoint`, `no-customization-truncation`,
  * `no-dynamic-reminders`, `no-error-chunks`, `no-internal-retry`,
  * `no-lazy-mcp`, `no-mcp-desc-prefix`, `no-mcp-prefix`, `no-mcp-timeout`,
- * `no-restart-notice`, `no-retry-notices`, `no-step-truncation`,
- * `no-tool-summary`).
+ * `no-restart-notice`, `no-retry-notices`, `no-settings-change`,
+ * `no-step-truncation`, `no-tool-output-truncation`, `no-tool-summary`).
  * @module pi-agy-acp/runtime
  */
 

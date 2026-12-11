@@ -1,0 +1,34 @@
+{
+  "name": "no-tool-output-truncation",
+  "enabled": true,
+  "patches": [
+    {
+      "symbol": "google3/third_party/jetski/cortex/core/tooldecorators/tooldecorators.newOutputTruncationDecorator",
+      "match_mode": "pattern",
+      "pattern": "48 85 d2 74 0b 48 8b 92 ?? ?? 00 00 66 90 eb 02",
+      "patch_offset": 3,
+      "patch": "eb"
+    },
+    {
+      "symbol": "google3/third_party/jetski/cortex/core/contrib/variants/knowledge_work/knowledgework.NewOutputTruncationDecorator",
+      "match_mode": "pattern",
+      "pattern": "48 85 d2 74 0b 48 8b 92 ?? ?? 00 00 66 90 eb 02",
+      "patch_offset": 3,
+      "patch": "eb"
+    },
+    {
+      "symbol": "google3/third_party/jetski/cortex/core/tools/tools.newMcpToolRunner",
+      "match_mode": "pattern",
+      "pattern": "48 85 f6 74 08 8b 76 ?? 48 85 d2 eb 08",
+      "patch_offset": 3,
+      "patch": "eb"
+    },
+    {
+      "symbol": "google3/third_party/jetski/cortex/handlers/handlers.(*McpHandler).Handle",
+      "match_mode": "pattern",
+      "pattern": "4d 85 c0 74 06 45 8b 40 ?? eb 03 45 31 c0 44 89 44 24 ??",
+      "patch_offset": 3,
+      "patch": "eb"
+    }
+  ]
+}

@@ -49,8 +49,10 @@ with a streamlined TypeScript ACP extension (`src/`, `index.ts`).
 15. `no-mcp-timeout.json`: Clears the 180 s default in `mcpcore.(*McpClientSessionInstance).callToolMCP` and raises `mcp.(*McpManager).withTimeout` fallback to 3600 s.
 16. `no-restart-notice.json`: Short-circuits `cortex.(*CascadeManager).sendRecoveryMessage` with `ret` so `session/resume` never injects a synthetic `step_type = 101` (`CORTEX_STEP_TYPE_SYSTEM_MESSAGE`) server-restart notice into the trajectory.
 17. `no-retry-notices.json`: NOPs `appendErrorStep` in `core.(*Machine).completeModelError` and clears retry notice text in `core.resolveModelOutput`.
-18. `no-step-truncation.json`: Short-circuits `chatconverters.(*TrajectoryChatConverter).getMaxTokensForStep` to return `0`.
-19. `no-tool-summary.json`: Short-circuits `tooldecorators.augmentParameterSchema` to return `(rawSchema, false)` and `tooldecorators.AddIntentFieldsToSchema` to return `(schema, nil)` without injecting `toolSummary`.
+18. `no-settings-change.json`: Short-circuits `serializers.buildOutputStringForConfigChange` and `chatconverters.(*UserInputStringConverter).buildOutputStringForConfigChange` to return `nil`, omitting `<USER_SETTINGS_CHANGE>` blocks from serialized user prompts.
+19. `no-step-truncation.json`: Short-circuits `chatconverters.(*TrajectoryChatConverter).getMaxTokensForStep` to return `0`.
+20. `no-tool-output-truncation.json`: Forces `ToolOutputTruncation` config to `nil` in `tooldecorators.newOutputTruncationDecorator` and `knowledgework.NewOutputTruncationDecorator` (returning unwrapped tools while keeping constructors non-nil for `ConstructFromRegistry`), and zeros `maxOutputBytes` in `tools.newMcpToolRunner` and `handlers.(*McpHandler).Handle`.
+21. `no-tool-summary.json`: Short-circuits `tooldecorators.augmentParameterSchema` to return `(rawSchema, false)` and `tooldecorators.AddIntentFieldsToSchema` to return `(schema, nil)` without injecting `toolSummary`.
 
 ## ACP transport, replay, and tool execution
 

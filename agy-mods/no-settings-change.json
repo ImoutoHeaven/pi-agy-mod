@@ -1,0 +1,20 @@
+{
+  "name": "no-settings-change",
+  "enabled": true,
+  "patches": [
+    {
+      "symbol": "google3/third_party/oneharness/internal/core/serializers/serializers.buildOutputStringForConfigChange",
+      "match_mode": "offset",
+      "offset": 0,
+      "expected": "4c 8d a4 24 ?? ?? ?? ?? 4d 3b 66 10 0f 86",
+      "patch": "31 c0 31 db 31 c9 c3"
+    },
+    {
+      "symbol": "google3/third_party/jetski/cortex/chatconverters/chatconverters.(*UserInputStringConverter).buildOutputStringForConfigChange",
+      "match_mode": "offset",
+      "offset": 0,
+      "expected": "4c 8d a4 24 ?? ?? ?? ?? 4d 3b 66 10 0f 86",
+      "patch": "31 c0 31 db 31 c9 c3"
+    }
+  ]
+}
