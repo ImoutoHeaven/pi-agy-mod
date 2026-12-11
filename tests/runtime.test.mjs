@@ -2,7 +2,15 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import {
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  utimesSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -11,14 +19,15 @@ import { AcpProcess } from '../src/acp-process.ts'
 import { CONTEXT_WINDOW_1M, DEFAULT_CONFIG } from '../src/config.ts'
 import { CALL_TOOL_NAME, consumeToolDelta, toBridgeTools } from '../src/mcp-bridge.ts'
 import { AntigravityRuntime, parseSessionCheckpoint } from '../src/runtime.ts'
-import { readSessionCursors } from '../src/session-db.ts'
+import { pruneStaleSessionArtifacts, readSessionCursors } from '../src/session-db.ts'
 import { digest } from '../src/util.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const fakeAgy = join(here, 'fake-agy.mjs')
 
 function makeRuntime(t, overrides = {}) {
-  const home = mkdtempSync(join(tmpdir(), 'pi-agy-rt-'))
+  const ownsHome = overrides.home === undefined
+  const home = overrides.home ?? mkdtempSync(join(tmpdir(), 'pi-agy-rt-'))
   const runtime = new AntigravityRuntime({
     config: {
       ...DEFAULT_CONFIG,
@@ -58,10 +67,12 @@ function makeRuntime(t, overrides = {}) {
     onModelsChanged: () => {},
     ...(overrides.monotonicNow ? { monotonicNow: overrides.monotonicNow } : {}),
   })
-  t.after(async () => {
-    await runtime.dispose()
-    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
-  })
+  if (ownsHome) {
+    t.after(async () => {
+      await runtime.dispose()
+      rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    })
+  }
   return { runtime, home }
 }
 
@@ -2052,4 +2063,150 @@ test('parkOrCloseIdleSession and idle sweep preserve checkpointed DB even when c
     true,
     'idle sweep must preserve checkpointed DB even when needsRebuild is true',
   )
+})
+
+test('restoreFromCheckpoint touches reused source DB mtime and uses neutral replay wording for foreign-provider tail', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-touch-log-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logFile = join(logDir, 'prompts.jsonl')
+  const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'initial turn' }] }
+  const a1 = {
+    id: 'a1',
+    role: 'assistant',
+    source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-argon' },
+    content: [{ type: 'text', text: 'echo:initial turn' }],
+  }
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-TOUCH',
+      system: 'Sys.',
+      messages: [u1],
+    }),
+  )
+  const cp1 = runtime.captureCheckpoint('S-TOUCH')
+  assert.ok(cp1)
+  const sourceDb = join(home, 'agy', 'conversations', `${cp1.acpSessionId}.db`)
+
+  // Age the source DB past the 7-day prune threshold; verify stageCheckpoint touches it,
+  // then re-age before stream() so restoreFromCheckpoint's own touchSessionDb is exercised non-vacuously.
+  const tenDaysAgo = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000)
+  await runtime.resetConversation('S-TOUCH', { preserveArtifacts: true })
+  utimesSync(sourceDb, tenDaysAgo, tenDaysAgo)
+  const agedMtime = statSync(sourceDb).mtimeMs
+  runtime.stageCheckpoint('S-TOUCH', cp1)
+  assert.ok(statSync(sourceDb).mtimeMs > agedMtime, 'stageCheckpoint should refresh source DB mtime')
+  utimesSync(sourceDb, tenDaysAgo, tenDaysAgo)
+  const reAgedMtime = statSync(sourceDb).mtimeMs
+
+  // Interleave a foreign-provider turn after cp1, then switch back to antigravity-acp.
+  const uForeign = { id: 'u2', role: 'user', content: [{ type: 'text', text: 'asked claude' }] }
+  const aForeign = {
+    id: 'a2',
+    role: 'assistant',
+    source: { kind: 'model', provider: 'anthropic', model: 'claude-sonnet-4' },
+    content: [{ type: 'text', text: 'claude reply' }],
+  }
+  const u3 = { id: 'u3', role: 'user', content: [{ type: 'text', text: 'back to agy' }] }
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-TOUCH',
+      system: 'Sys.',
+      messages: [u1, a1, uForeign, aForeign, u3],
+    }),
+  )
+
+  // Source DB mtime was refreshed again by restoreFromCheckpoint and survives 7-day stale artifact pruning.
+  assert.ok(
+    statSync(sourceDb).mtimeMs > reAgedMtime,
+    'restoreFromCheckpoint should refresh source DB mtime on reuse',
+  )
+  pruneStaleSessionArtifacts(home, 7 * 24 * 60 * 60 * 1000)
+  assert.equal(existsSync(sourceDb), true, 'reused source DB must survive pruning')
+
+  // Replay header uses neutral wording (not "interrupted attempt") and keeps cp1 prefix in SQLite.
+  const entries = readFileSync(logFile, 'utf8')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => JSON.parse(l))
+  const promptText = entries.at(-1).text
+  assert.match(promptText, /summarizes the turns since your last checkpoint/)
+  assert.equal(promptText.includes('interrupted attempt'), false)
+  assert.equal(promptText.includes('initial turn'), false)
+  assert.match(promptText, /back to agy/)
+})
+
+test('cold runtime stageCheckpoint + warmup preserves aged checkpoint DB via preserveIds while pruning aged orphans', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-cold-log-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logFile = join(logDir, 'prompts.jsonl')
+  const { runtime: runtime1, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'aged turn 1' }] }
+  const a1 = {
+    id: 'a1',
+    role: 'assistant',
+    source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-argon' },
+    content: [{ type: 'text', text: 'echo:aged turn 1' }],
+  }
+  await collect(
+    runtime1.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-COLD',
+      system: 'Sys.',
+      messages: [u1],
+    }),
+  )
+  const cp1 = runtime1.captureCheckpoint('S-COLD')
+  assert.ok(cp1)
+  await runtime1.dispose({ preserveArtifacts: true })
+
+  const sourceDb = join(home, 'agy', 'conversations', `${cp1.acpSessionId}.db`)
+  const orphanDb = join(home, 'agy', 'conversations', 'orphan-aged.db')
+  writeFileSync(orphanDb, 'orphan')
+  const tenDaysAgo = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000)
+  utimesSync(sourceDb, tenDaysAgo, tenDaysAgo)
+  utimesSync(orphanDb, tenDaysAgo, tenDaysAgo)
+  const agedMtime = statSync(sourceDb).mtimeMs
+
+  const { runtime: runtime2 } = makeRuntime(t, {
+    home,
+    env: { FAKE_AGY_LOG: logFile },
+  })
+  try {
+    // Stage cp1 (which refreshes mtime), then re-age sourceDb to prove runPreflight's
+    // preserveIds forwarding protects tracked checkpoint DBs even if aged again before warmup().
+    runtime2.stageCheckpoint('S-COLD', cp1)
+    assert.ok(statSync(sourceDb).mtimeMs > agedMtime, 'stageCheckpoint must refresh aged DB mtime')
+    utimesSync(sourceDb, tenDaysAgo, tenDaysAgo)
+
+    await runtime2.warmup({ force: true })
+    assert.equal(existsSync(orphanDb), false, 'warmup preflight must prune unpreserved aged orphan DB')
+    assert.equal(existsSync(sourceDb), true, 'warmup preflight must preserve tracked checkpoint DB via preserveIds')
+
+    const u2 = { id: 'u2', role: 'user', content: [{ type: 'text', text: 'resumed after warmup' }] }
+    await collect(
+      runtime2.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-COLD',
+        system: 'Sys.',
+        messages: [u1, a1, u2],
+      }),
+    )
+    const entries = readFileSync(logFile, 'utf8')
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => JSON.parse(l))
+    const last = entries.at(-1)
+    assert.notEqual(last.session, cp1.acpSessionId)
+    assert.equal(last.text.includes('<conversation_history>'), false)
+    assert.match(last.text, /resumed after warmup/)
+  } finally {
+    await runtime2.dispose()
+  }
 })

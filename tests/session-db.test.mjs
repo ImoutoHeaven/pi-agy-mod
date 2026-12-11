@@ -6,6 +6,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   utimesSync,
   writeFileSync,
@@ -23,6 +24,7 @@ import {
   readSessionTurnData,
   removeSessionArtifacts,
   resolveSessionDbPath,
+  touchSessionDb,
   truncateSessionDb,
 } from '../src/session-db.ts'
 
@@ -789,4 +791,76 @@ test('pruneStaleSessionArtifacts removes only aged session DBs and preserves rec
   assert.equal(existsSync(brainNew), true)
   assert.equal(existsSync(join(annDir, 'new-sess.pbtxt')), true)
   assert.equal(existsSync(summariesDb), true)
+})
+
+test('touchSessionDb refreshes mtime, pruneStaleSessionArtifacts honors preserveIds, and symlinks/junctions fail closed', (t) => {
+  const home = makeTempHome(t)
+  const convDir = join(home, 'agy', 'conversations')
+  mkdirSync(convDir, { recursive: true })
+  const dbPath = join(convDir, 'reused-1.db')
+  const preservedDb = join(convDir, 'pinned-1.db')
+  const expiredDb = join(convDir, 'expired-1.db')
+  writeFileSync(dbPath, 'data')
+  writeFileSync(preservedDb, 'pinned')
+  writeFileSync(expiredDb, 'expired')
+
+  const nowMs = Date.now()
+  const tenDaysAgo = new Date(nowMs - 10 * 24 * 60 * 60 * 1000)
+  utimesSync(dbPath, tenDaysAgo, tenDaysAgo)
+  utimesSync(preservedDb, tenDaysAgo, tenDaysAgo)
+  utimesSync(expiredDb, tenDaysAgo, tenDaysAgo)
+
+  assert.equal(touchSessionDb(home, 'missing'), false)
+  assert.equal(touchSessionDb(home, '../escape'), false)
+  assert.equal(touchSessionDb(home, 'reused-1', new Date(Number.NaN)), false)
+  assert.equal(touchSessionDb(home, 'reused-1', new Date(nowMs)), true)
+
+  pruneStaleSessionArtifacts(
+    home,
+    7 * 24 * 60 * 60 * 1000,
+    nowMs,
+    new Set(['pinned-1']),
+  )
+  assert.equal(existsSync(dbPath), true, 'touched DB must survive stale pruning')
+  assert.equal(existsSync(preservedDb), true, 'preserveIds DB must survive stale pruning')
+  assert.equal(existsSync(expiredDb), false, 'unpreserved aged DB must be pruned')
+
+  // Reject junctioned/symlinked conversations directory unconditionally (works on unprivileged Windows).
+  const junctionHome = makeTempHome(t)
+  const outsideDir = makeTempHome(t)
+  const outsideDb = join(outsideDir, 'outside-1.db')
+  writeFileSync(outsideDb, 'outside')
+  utimesSync(outsideDb, tenDaysAgo, tenDaysAgo)
+  const outsideMtimeBefore = statSync(outsideDb).mtimeMs
+  mkdirSync(join(junctionHome, 'agy'), { recursive: true })
+  symlinkSync(
+    outsideDir,
+    join(junctionHome, 'agy', 'conversations'),
+    process.platform === 'win32' ? 'junction' : 'dir',
+  )
+  assert.equal(touchSessionDb(junctionHome, 'outside-1', new Date(nowMs)), false)
+  assert.equal(
+    statSync(outsideDb).mtimeMs,
+    outsideMtimeBefore,
+    'junctioned target mtime must stay untouched',
+  )
+
+  // Also reject direct file symlinks when permitted by the host.
+  const external = join(home, 'external.db')
+  writeFileSync(external, 'external')
+  utimesSync(external, tenDaysAgo, tenDaysAgo)
+  const externalMtimeBefore = statSync(external).mtimeMs
+  const linked = join(convDir, 'linked-1.db')
+  try {
+    symlinkSync(external, linked)
+  } catch (err) {
+    if (process.platform === 'win32' && err?.code === 'EPERM') return
+    throw err
+  }
+  assert.equal(touchSessionDb(home, 'linked-1', new Date(nowMs)), false)
+  assert.equal(
+    statSync(external).mtimeMs,
+    externalMtimeBefore,
+    'symlinked target mtime must stay untouched',
+  )
 })

@@ -271,7 +271,7 @@ test('lifecycle uses session-scoped light resets, cache warming stops only for t
     [
       ['events-session', { preserveArtifacts: true }],
       ['events-session', { preserveArtifacts: true }],
-      ['events-session'],
+      ['events-session', { preserveArtifacts: true }],
     ],
   )
   assert.equal(resetAll.mock.callCount(), 0)
@@ -289,7 +289,10 @@ test('lifecycle uses session-scoped light resets, cache warming stops only for t
   await h.handlers.get('session_shutdown')({}, subCtx)
   assert.equal(dispose.mock.callCount(), 0)
   assert.equal(scoped.mock.callCount(), 5)
-  assert.deepEqual(scoped.mock.calls[3].arguments, ['subagent-session'])
+  assert.deepEqual(scoped.mock.calls[3].arguments, [
+    'subagent-session',
+    { preserveArtifacts: true },
+  ])
   assert.deepEqual(scoped.mock.calls[4].arguments, ['subagent-session'])
 
   // Seed fresh in-memory cache via explicit /agy-acp quota command.
@@ -2119,38 +2122,31 @@ test('/agy-acp status, quota, and refresh waiting on reset honor TUI loader canc
   assert.equal(spawns, 0)
 })
 
-test('extension persists deduplicated checkpoints on clean settle, stages on tree/fork/resume/startup, and preserves artifacts on non-new shutdowns', async (t) => {
+function makeCheckpointFixture(t, { captureCheckpoint = () => undefined } = {}) {
   isolateHome(t)
   const appended = []
   const handlers = new Map()
   const stagedCalls = []
+  const resetCalls = []
+  const resetAllCalls = []
   const disposeCalls = []
-  const cp1 = {
-    version: 1,
-    acpSessionId: 'acp-1',
-    lastStepIdx: 3,
-    lastGenMetaIdx: 1,
-    lastExecMetaIdx: 0,
-    systemHash: 'hash-1',
-    knownIds: ['u1'],
-    issuedIds: [],
-    advertisedTools: [],
-    hasHistory: false,
-  }
   const fakeRuntime = {
     catalog: {
       list: () => [],
       effortsFor: () => [],
       inputModalities: () => ['text'],
     },
-    quota: { peek: () => undefined, read: async () => ({ status: 'error', updatedAt: '', groups: [] }) },
+    quota: {
+      peek: () => undefined,
+      read: async () => ({ status: 'error', updatedAt: '', groups: [] }),
+    },
     status: () => ({ home: process.env.PI_AGY_HOME }),
     contextWindowFor: () => 1_000_000,
     settleConversation: () => {},
-    captureCheckpoint: () => cp1,
+    captureCheckpoint,
     stageCheckpoint: (sid, cp) => stagedCalls.push([sid, cp]),
-    resetConversation: async () => {},
-    resetConversations: async () => {},
+    resetConversation: async (sid, opts) => resetCalls.push([sid, opts]),
+    resetConversations: async (opts) => resetAllCalls.push(opts),
     hasOtherConversations: () => false,
     dispose: async (opts) => disposeCalls.push(opts),
   }
@@ -2170,6 +2166,32 @@ test('extension persists deduplicated checkpoints on clean settle, stages on tre
       createRuntime: () => fakeRuntime,
     },
   )
+  return {
+    appended,
+    handlers,
+    stagedCalls,
+    resetCalls,
+    resetAllCalls,
+    disposeCalls,
+  }
+}
+
+test('extension persists deduplicated checkpoints on clean settle, stages on tree/fork/resume/startup, and preserves artifacts on non-new shutdowns', async (t) => {
+  const cp1 = {
+    version: 1,
+    acpSessionId: 'acp-1',
+    lastStepIdx: 3,
+    lastGenMetaIdx: 1,
+    lastExecMetaIdx: 0,
+    systemHash: 'hash-1',
+    knownIds: ['u1'],
+    issuedIds: [],
+    advertisedTools: [],
+    hasHistory: false,
+  }
+  const { appended, handlers, stagedCalls, disposeCalls } = makeCheckpointFixture(t, {
+    captureCheckpoint: () => cp1,
+  })
 
   const branchEntries = [
     { id: 'e1', parentId: null, type: 'message' },
@@ -2211,4 +2233,380 @@ test('extension persists deduplicated checkpoints on clean settle, stages on tre
   // session_shutdown with reason: 'new' preserves SQLite artifacts on disk.
   await handlers.get('session_shutdown')({ reason: 'new' }, makeCtx('e3', branchEntries))
   assert.deepEqual(disposeCalls, [{ preserveArtifacts: true }])
+})
+
+test('findBranchCheckpoint handles branch_summary siblings, all metadata types, custom_message ancestors, boundaries, and agent_settled rewrites', async (t) => {
+  const makeCp = (acpSessionId, lastStepIdx) => ({
+    version: 1,
+    acpSessionId,
+    lastStepIdx,
+    lastGenMetaIdx: 1,
+    lastExecMetaIdx: 0,
+    systemHash: 'hash-1',
+    knownIds: ['u1'],
+    issuedIds: [],
+    advertisedTools: [],
+    hasHistory: false,
+  })
+  const cp1 = makeCp('acp-1', 3)
+  const cp2 = makeCp('acp-2', 6)
+  const cpPostCompact = makeCp('acp-3', 9)
+  const cpCustomMsg = makeCp('acp-4', 12)
+  const { appended, handlers, stagedCalls, resetCalls, resetAllCalls } =
+    makeCheckpointFixture(t, { captureCheckpoint: () => cp1 })
+
+  const u1 = { id: 'u1', parentId: null, type: 'message', message: { role: 'user' } }
+  const a1 = { id: 'a1', parentId: 'u1', type: 'message', message: { role: 'assistant' } }
+  const ext1 = { id: 'ext1', parentId: 'a1', type: 'custom', customType: 'other-ext' }
+  const lbl1 = { id: 'lbl1', parentId: 'ext1', type: 'label', targetId: 'a1', label: 'v1' }
+  const mc1 = { id: 'mc1', parentId: 'lbl1', type: 'model_change' }
+  const tl1 = { id: 'tl1', parentId: 'mc1', type: 'thinking_level_change' }
+  const usg1 = { id: 'usg1', parentId: 'tl1', type: 'usage' }
+  const info1 = { id: 'info1', parentId: 'usg1', type: 'session_info' }
+  const cp1Entry = {
+    id: 'cp1',
+    parentId: 'info1',
+    type: 'custom',
+    customType: 'pi-agy-checkpoint',
+    data: cp1,
+  }
+  const u2 = { id: 'u2', parentId: 'cp1', type: 'message', message: { role: 'user' } }
+  const a2 = { id: 'a2', parentId: 'u2', type: 'message', message: { role: 'assistant' } }
+  const cp2Entry = {
+    id: 'cp2',
+    parentId: 'a2',
+    type: 'custom',
+    customType: 'pi-agy-checkpoint',
+    data: cp2,
+  }
+  const summaryOnA1 = { id: 'sum1', parentId: 'a1', type: 'branch_summary' }
+  const cm1 = { id: 'cm1', parentId: 'a1', type: 'custom_message' }
+  const cpCmEntry = {
+    id: 'cp-cm',
+    parentId: 'cm1',
+    type: 'custom',
+    customType: 'pi-agy-checkpoint',
+    data: cpCustomMsg,
+  }
+  const summaryOnCm1 = { id: 'sum-cm', parentId: 'cm1', type: 'branch_summary' }
+  const compactEntry = { id: 'cmp1', parentId: 'cp2', type: 'compaction' }
+  const u3 = { id: 'u3', parentId: 'cmp1', type: 'message', message: { role: 'user' } }
+  const a3 = { id: 'a3', parentId: 'u3', type: 'message', message: { role: 'assistant' } }
+  const cp3Entry = {
+    id: 'cp3',
+    parentId: 'a3',
+    type: 'custom',
+    customType: 'pi-agy-checkpoint',
+    data: cpPostCompact,
+  }
+  const editEntry = {
+    id: 'edit1',
+    parentId: 'cp1',
+    type: 'context_edit',
+    targetId: 'a1',
+    replacement: { content: [{ type: 'text', text: '[REDACTED]' }] },
+  }
+  const editUnknownTarget = {
+    id: 'edit-unknown',
+    parentId: 'cp1',
+    type: 'context_edit',
+    targetId: 'missing-id',
+    replacement: null,
+  }
+  const editAfterCp1 = {
+    id: 'edit2',
+    parentId: 'a2',
+    type: 'context_edit',
+    targetId: 'a2',
+    replacement: { content: [{ type: 'text', text: '[REDACTED 2]' }] },
+  }
+  const a2Error = {
+    id: 'a2-err',
+    parentId: 'u2',
+    type: 'message',
+    message: { role: 'assistant', stopReason: 'error' },
+  }
+  const editOnU2 = {
+    id: 'edit-u2',
+    parentId: 'a2-err',
+    type: 'context_edit',
+    targetId: 'u2',
+    replacement: { content: [{ type: 'text', text: '[REDACTED U2]' }] },
+  }
+  const retryOmitA2Error = {
+    id: 'omit-err',
+    parentId: 'a2-err',
+    type: 'context_edit',
+    targetId: 'a2-err',
+    replacement: null,
+  }
+  const bashAfterEdit = {
+    id: 'bash1',
+    parentId: 'edit1',
+    type: 'message',
+    message: { role: 'bashExecution' },
+  }
+  const customMsgAfterEdit = {
+    id: 'cm-after-edit',
+    parentId: 'edit1',
+    type: 'custom_message',
+  }
+  const uAfterEdit = { id: 'u-edit', parentId: 'edit1', type: 'message', message: { role: 'user' } }
+  const aAfterEdit = {
+    id: 'a-edit',
+    parentId: 'u-edit',
+    type: 'message',
+    message: { role: 'assistant' },
+  }
+  const allEntries = [
+    u1,
+    a1,
+    ext1,
+    lbl1,
+    mc1,
+    tl1,
+    usg1,
+    info1,
+    cp1Entry,
+    u2,
+    a2,
+    cp2Entry,
+    summaryOnA1,
+    cm1,
+    cpCmEntry,
+    summaryOnCm1,
+    compactEntry,
+    u3,
+    a3,
+    cp3Entry,
+    editEntry,
+    editUnknownTarget,
+    editAfterCp1,
+    a2Error,
+    editOnU2,
+    retryOmitA2Error,
+    bashAfterEdit,
+    customMsgAfterEdit,
+    uAfterEdit,
+    aAfterEdit,
+  ]
+  let getEntriesCalls = 0
+  const makeCtx = (leafId, branch, { omitGetBranch = false } = {}) => ({
+    sessionManager: {
+      getSessionId: () => 'pi-tree-1',
+      getLeafId: () => leafId,
+      getEntries: () => {
+        getEntriesCalls++
+        return allEntries
+      },
+      ...(omitGetBranch ? {} : { getBranch: () => branch }),
+    },
+    hasUI: false,
+    model: { provider, id: 'gemini-4-argon', name: 'Gemini 4 Argon' },
+    ui: { setStatus() {}, notify() {} },
+  })
+
+  // 1. Selecting assistant a1 crosses all 6 non-turn metadata types without crossing into u2/cp2.
+  stagedCalls.length = 0
+  await handlers.get('session_tree')({}, makeCtx('a1', [u1, a1]))
+  assert.deepEqual(
+    stagedCalls.map(([, cp]) => cp.acpSessionId),
+    ['acp-1'],
+  )
+
+  // 2. /tree on a1 with summarize: true creates sibling branch_summary under a1 and still finds cp1.
+  stagedCalls.length = 0
+  await handlers.get('session_tree')({}, makeCtx('sum1', [u1, a1, summaryOnA1]))
+  assert.deepEqual(
+    stagedCalls.map(([, cp]) => cp.acpSessionId),
+    ['acp-1'],
+  )
+
+  // 3. Branching with summary off a custom_message ancestor finds checkpoint attached under custom_message.
+  stagedCalls.length = 0
+  await handlers.get('session_tree')({}, makeCtx('sum-cm', [u1, a1, cm1, summaryOnCm1]))
+  assert.deepEqual(
+    stagedCalls.map(([, cp]) => cp.acpSessionId),
+    ['acp-4'],
+  )
+
+  // 4. Direct checkpoint leaf on branch skips eager getEntries() copy.
+  stagedCalls.length = 0
+  getEntriesCalls = 0
+  await handlers.get('session_tree')({}, makeCtx('cp1', [u1, a1, ext1, lbl1, mc1, tl1, usg1, info1, cp1Entry]))
+  assert.deepEqual(
+    stagedCalls.map(([, cp]) => cp.acpSessionId),
+    ['acp-1'],
+  )
+  assert.equal(getEntriesCalls, 0)
+
+  // 5. Branch ending at compaction or post-compaction aborted turn does not stage pre-compaction cp2.
+  stagedCalls.length = 0
+  await handlers.get('session_tree')({}, makeCtx('cmp1', [u1, a1, cp1Entry, u2, a2, cp2Entry, compactEntry]))
+  await handlers.get('session_tree')({}, makeCtx('u3', [u1, a1, cp1Entry, u2, a2, cp2Entry, compactEntry, u3]))
+  assert.equal(stagedCalls.length, 0)
+
+  // 6. Branch with a newer post-compaction checkpoint stages that post-compaction checkpoint.
+  stagedCalls.length = 0
+  await handlers.get('session_tree')({}, makeCtx('a3', [u1, a1, cp1Entry, u2, a2, cp2Entry, compactEntry, u3, a3]))
+  assert.deepEqual(
+    stagedCalls.map(([, cp]) => cp.acpSessionId),
+    ['acp-3'],
+  )
+
+  // 7. context_edit targeting a1 (or unknown target, or stacked after an edit on a2) blocks pre-edit cp1;
+  // context_edit strictly after cp1 (or retry omission of a2-err) still recovers cp1.
+  stagedCalls.length = 0
+  await handlers.get('session_tree')({}, makeCtx('edit1', [u1, a1, cp1Entry, editEntry]))
+  await handlers.get('session_tree')({}, makeCtx('a-edit', [u1, a1, cp1Entry, editEntry, uAfterEdit, aAfterEdit]))
+  await handlers.get('session_tree')({}, makeCtx('edit-unknown', [u1, a1, cp1Entry, editUnknownTarget]))
+  await handlers.get('session_tree')({}, makeCtx('edit1', [u1, a1, cp1Entry, u2, a2, editAfterCp1, editEntry]))
+  assert.equal(stagedCalls.length, 0)
+
+  stagedCalls.length = 0
+  await handlers.get('session_tree')({}, makeCtx('omit-err', [u1, a1, cp1Entry, u2, a2Error, retryOmitA2Error]))
+  assert.deepEqual(
+    stagedCalls.map(([, cp]) => cp.acpSessionId),
+    ['acp-1'],
+  )
+  stagedCalls.length = 0
+  resetCalls.length = 0
+  await handlers.get('session_tree')({}, makeCtx('edit2', [u1, a1, cp1Entry, u2, a2, editAfterCp1]))
+  assert.deepEqual(
+    stagedCalls.map(([, cp]) => cp.acpSessionId),
+    ['acp-1'],
+  )
+  // Cross-handler dedup: turn_start after session_tree already synced edit2 does not reset/wipe staged cp1.
+  resetCalls.length = 0
+  stagedCalls.length = 0
+  await handlers.get('turn_start')({}, makeCtx('edit2', [u1, a1, cp1Entry, u2, a2, editAfterCp1]))
+  assert.equal(resetCalls.length, 0)
+  assert.equal(stagedCalls.length, 0)
+
+  // 8. Minimal sessionManager without getBranch resolves a checkpoint directly at leafId and respects compaction leaf.
+  stagedCalls.length = 0
+  await handlers.get('session_tree')({}, makeCtx('cp1', [], { omitGetBranch: true }))
+  assert.deepEqual(
+    stagedCalls.map(([, cp]) => cp.acpSessionId),
+    ['acp-1'],
+  )
+  stagedCalls.length = 0
+  await handlers.get('session_tree')({}, makeCtx('cmp1', [], { omitGetBranch: true }))
+  assert.equal(stagedCalls.length, 0)
+
+  // 9. Mid-run turn_start after an unhandled context_edit resets preserving artifacts and stages an earlier valid checkpoint;
+  // repeating turn_start for the same handled rewrite does not reset again.
+  await handlers.get('session_tree')({}, makeCtx('a2', [u1, a1, cp1Entry, u2, a2]))
+  resetCalls.length = 0
+  stagedCalls.length = 0
+  await handlers.get('turn_start')({}, makeCtx('edit2', [u1, a1, cp1Entry, u2, a2, editAfterCp1]))
+  assert.deepEqual(resetCalls, [['pi-tree-1', { preserveArtifacts: true }]])
+  assert.deepEqual(
+    stagedCalls.map(([, cp]) => cp.acpSessionId),
+    ['acp-1'],
+  )
+  resetCalls.length = 0
+  stagedCalls.length = 0
+  await handlers.get('turn_start')({}, makeCtx('edit2', [u1, a1, cp1Entry, u2, a2, editAfterCp1]))
+  assert.equal(resetCalls.length, 0)
+  assert.equal(stagedCalls.length, 0)
+
+  // Pi auto-retry omission (replacement: null targeting error assistant) alone does not trigger turn_start or agent_settled reset,
+  // but a non-recovery context_edit preceding that omission on the same error turn is still detected.
+  resetCalls.length = 0
+  appended.length = 0
+  await handlers.get('turn_start')({}, makeCtx('omit-err', [u1, a1, cp1Entry, u2, a2Error, retryOmitA2Error]))
+  await handlers.get('agent_settled')(
+    { aborted: true },
+    makeCtx('omit-err', [u1, a1, cp1Entry, u2, a2Error, retryOmitA2Error]),
+  )
+  assert.equal(resetCalls.length, 0)
+  assert.equal(appended.length, 0)
+
+  resetCalls.length = 0
+  stagedCalls.length = 0
+  await handlers.get('turn_start')(
+    {},
+    makeCtx('omit-err', [u1, a1, cp1Entry, u2, a2Error, editOnU2, retryOmitA2Error]),
+  )
+  assert.deepEqual(resetCalls, [['pi-tree-1', { preserveArtifacts: true }]])
+  assert.deepEqual(
+    stagedCalls.map(([, cp]) => cp.acpSessionId),
+    ['acp-1'],
+  )
+
+  // 10. agent_settled after a trailing boundary context_edit strictly after cp1 resets, stages cp1,
+  // and subsequent turn_start does not wipe staged cp1.
+  await handlers.get('session_tree')({}, makeCtx('a2', [u1, a1, cp1Entry, u2, a2]))
+  appended.length = 0
+  resetCalls.length = 0
+  stagedCalls.length = 0
+  await handlers.get('agent_settled')(
+    { aborted: false },
+    makeCtx('edit2', [u1, a1, cp1Entry, u2, a2, editAfterCp1]),
+  )
+  assert.equal(appended.length, 0)
+  assert.deepEqual(resetCalls, [['pi-tree-1', { preserveArtifacts: true }]])
+  assert.deepEqual(
+    stagedCalls.map(([, cp]) => cp.acpSessionId),
+    ['acp-1'],
+  )
+  resetCalls.length = 0
+  stagedCalls.length = 0
+  await handlers.get('turn_start')({}, makeCtx('edit2', [u1, a1, cp1Entry, u2, a2, editAfterCp1]))
+  assert.equal(resetCalls.length, 0)
+  assert.equal(stagedCalls.length, 0)
+
+  // agent_settled after a trailing context_edit invalidating cp1 (with bashExecution or custom_message) or compaction
+  // skips checkpointing, resets preserving artifacts, and stages nothing.
+  await handlers.get('session_tree')({}, makeCtx('a1', [u1, a1]))
+  appended.length = 0
+  resetCalls.length = 0
+  stagedCalls.length = 0
+  await handlers.get('agent_settled')(
+    { aborted: false },
+    makeCtx('bash1', [u1, a1, editEntry, bashAfterEdit]),
+  )
+  assert.equal(appended.length, 0)
+  assert.deepEqual(resetCalls, [['pi-tree-1', { preserveArtifacts: true }]])
+  assert.equal(stagedCalls.length, 0)
+
+  await handlers.get('session_tree')({}, makeCtx('a1', [u1, a1]))
+  resetCalls.length = 0
+  stagedCalls.length = 0
+  await handlers.get('agent_settled')(
+    { aborted: false },
+    makeCtx('cm-after-edit', [u1, a1, editEntry, customMsgAfterEdit]),
+  )
+  await handlers.get('agent_settled')(
+    { aborted: false },
+    makeCtx('cmp1', [u1, a1, compactEntry]),
+  )
+  assert.equal(appended.length, 0)
+  assert.deepEqual(resetCalls, [
+    ['pi-tree-1', { preserveArtifacts: true }],
+    ['pi-tree-1', { preserveArtifacts: true }],
+  ])
+  assert.equal(stagedCalls.length, 0)
+
+  // 11. session_compact and session_start(reason: 'new') preserve artifacts (both scoped and fallback).
+  resetCalls.length = 0
+  resetAllCalls.length = 0
+  await handlers.get('session_compact')({}, makeCtx('cmp1', [u1, a1, cp1Entry, compactEntry]))
+  await handlers.get('session_start')({ reason: 'new' }, makeCtx('u1', [u1]))
+  assert.deepEqual(resetCalls, [
+    ['pi-tree-1', { preserveArtifacts: true }],
+    ['pi-tree-1', { preserveArtifacts: true }],
+  ])
+  const noSidCtx = {
+    hasUI: false,
+    model: { provider, id: 'gemini-4-argon', name: 'Gemini 4 Argon' },
+    ui: { setStatus() {}, notify() {} },
+  }
+  await handlers.get('session_compact')({}, noSidCtx)
+  await handlers.get('session_start')({ reason: 'new' }, noSidCtx)
+  assert.deepEqual(resetAllCalls, [
+    { preserveArtifacts: true },
+    { preserveArtifacts: true },
+  ])
 })

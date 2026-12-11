@@ -428,11 +428,17 @@ export interface PrepareHomeOptions {
    * Controls startup cleanup of ACP conversation artifacts and rotated logs.
    * - `true` (default): wipe stale ACP artifacts when no sibling PID is active.
    * - `false`: skip artifact cleanup.
-   * - `{ maxAgeMs }`: prune only per-session conversation DBs older than `maxAgeMs`
-   *   plus rotated `acp.log.<pid>` files, preserving recent sessions and
+   * - `{ maxAgeMs, preserveIds? }`: prune only per-session conversation DBs older
+   *   than `maxAgeMs` (skipping any session id in `preserveIds`) plus rotated
+   *   `acp.log.<pid>` files, preserving recent or checkpointed sessions and
    *   `conversation_summaries.db` for cached `/fork` and `/resume`.
    */
-  cleanArtifacts?: boolean | { readonly maxAgeMs: number }
+  cleanArtifacts?:
+    | boolean
+    | {
+        readonly maxAgeMs: number
+        readonly preserveIds?: ReadonlySet<string>
+      }
 }
 
 /**
@@ -480,7 +486,12 @@ export function prepareHome(
   const cleanMode = options.cleanArtifacts ?? true
   if (cleanMode !== false && !hasOtherLiveHomePids(pidsDir)) {
     if (typeof cleanMode === 'object') {
-      pruneStaleSessionArtifacts(home, cleanMode.maxAgeMs)
+      pruneStaleSessionArtifacts(
+        home,
+        cleanMode.maxAgeMs,
+        undefined,
+        cleanMode.preserveIds,
+      )
     } else {
       // Cold startup cleans stale ACP artifacts when no sibling process is active.
       removeArtifacts(appData, [

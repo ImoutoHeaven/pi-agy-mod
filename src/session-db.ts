@@ -6,7 +6,13 @@
  * @module pi-agy-acp/session-db
  */
 
-import { readdirSync, realpathSync, rmSync, type BigIntStats } from 'node:fs'
+import {
+  lutimesSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  type BigIntStats,
+} from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { LlmErrorCode } from './protocol.ts'
@@ -154,13 +160,15 @@ export function removeSessionArtifacts(home: string, sessionId: string): void {
 
 /**
  * Remove stale per-session conversation DBs (plus sidecars, brain, annotations)
- * whose last modification time is older than `maxAgeMs`, without wiping recent
- * sessions or `conversation_summaries.db`.
+ * whose last modification time is older than `maxAgeMs`, skipping any session
+ * ids in `preserveIds` and without wiping recent sessions or
+ * `conversation_summaries.db`.
  */
 export function pruneStaleSessionArtifacts(
   home: string,
   maxAgeMs: number,
   nowMs: number = Date.now(),
+  preserveIds?: ReadonlySet<string>,
 ): void {
   if (!Number.isFinite(maxAgeMs) || maxAgeMs < 0) return
   const appData = join(home, 'agy')
@@ -178,6 +186,7 @@ export function pruneStaleSessionArtifacts(
     if (!name.endsWith('.db')) continue
     const sessionId = name.slice(0, -3)
     if (!isValidSessionId(sessionId)) continue
+    if (preserveIds?.has(sessionId)) continue
     const dbPath = join(convDir, name)
     const dbStat = lstatOrMissing(dbPath)
     if (dbStat === undefined || dbStat.isSymbolicLink() || !dbStat.isFile()) {
@@ -755,6 +764,27 @@ export function readSessionCursors(
     return null
   } finally {
     db?.close()
+  }
+}
+
+/**
+ * Refresh a validated session database's modification timestamp so actively
+ * reused checkpoint source DBs are not aged out by `pruneStaleSessionArtifacts`.
+ * Strictly symlink-safe via `resolveSessionDbPath`; returns `false` on error.
+ */
+export function touchSessionDb(
+  home: string,
+  sessionId: string,
+  now: Date = new Date(),
+): boolean {
+  if (!(now instanceof Date) || !Number.isFinite(now.getTime())) return false
+  const resolved = resolveSessionDbPath(home, sessionId)
+  if (resolved.kind !== 'ok') return false
+  try {
+    lutimesSync(resolved.dbPath, now, now)
+    return true
+  } catch {
+    return false
   }
 }
 

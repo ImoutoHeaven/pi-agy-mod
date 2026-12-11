@@ -98,6 +98,7 @@ import {
   readSessionTurnData,
   removeSessionArtifacts,
   resolveSessionDbPath,
+  touchSessionDb,
   truncateSessionDb,
   type HiddenTurnError,
 } from './session-db.ts'
@@ -550,6 +551,7 @@ export class AntigravityRuntime {
     }
     this.stagedCheckpoints.set(sessionId, checkpoint)
     this.checkpointedAcpIds.add(checkpoint.acpSessionId)
+    touchSessionDb(this.home, checkpoint.acpSessionId)
   }
 
   hasOtherConversations(sessionId: string): boolean {
@@ -1498,7 +1500,7 @@ export class AntigravityRuntime {
       if (!checkpoint.hasHistory) {
         blocks.unshift({
           type: 'text',
-          text: 'The <conversation_history> block below summarizes the interrupted attempt after your last completed turn; continue from the latest user input.\n\n',
+          text: 'The <conversation_history> block below summarizes the turns since your last checkpoint; continue from the latest user input.\n\n',
         })
       }
     }
@@ -1585,6 +1587,7 @@ export class AntigravityRuntime {
       conv.needsRebuild = false
       conv.poisonedSignature = false
       conv.lastCleanCheckpoint = checkpoint
+      touchSessionDb(this.home, checkpoint.acpSessionId)
 
       const priorKnownTools = new Map(conv.session!.knownTools)
       const toolDelta = consumeToolDelta(conv.session!, tools)
@@ -1938,7 +1941,10 @@ export class AntigravityRuntime {
             this.resumableSessions.size === 0 &&
             this.parkingCount === 0 &&
             this.conversations.size === 0
-              ? { maxAgeMs: STALE_ARTIFACT_MAX_AGE_MS }
+              ? {
+                  maxAgeMs: STALE_ARTIFACT_MAX_AGE_MS,
+                  preserveIds: this.checkpointedAcpIds,
+                }
               : false,
         },
       )
