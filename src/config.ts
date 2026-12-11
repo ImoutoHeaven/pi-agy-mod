@@ -43,6 +43,8 @@ export interface Config {
   quotaTtlMs: number
   /** Inactivity stall timeout (ms) while waiting for model output (paused during parked tool calls); `0` disables. */
   turnInactivityTimeoutMs: number
+  /** Timeout (ms) awaiting `agy` acknowledgement of a mid-turn steer prompt before failing closed. */
+  steerAckTimeoutMs: number
   /** Enforce that `dbghelp.dll` and all required `agy-mods/*.json` exist alongside the `agy` binary. */
   requireDoorstop: boolean
 }
@@ -60,6 +62,7 @@ export const DEFAULT_CONFIG: Config = {
   longDecodeContinuations: 3,
   quotaTtlMs: 120000,
   turnInactivityTimeoutMs: 300000,
+  steerAckTimeoutMs: 10000,
   requireDoorstop: true,
 }
 

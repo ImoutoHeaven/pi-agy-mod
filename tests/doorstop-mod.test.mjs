@@ -265,6 +265,26 @@ test('bridgeSystemPrompt and MCP descriptors neutralize Pi wording and gate <con
   assert.ok(!fresh.includes('<conversation_history>'))
   assert.ok(fresh.includes(CALL_TOOL_NAME))
 
+  const noToolsNoHistory = bridgeSystemPrompt('  Custom instructions.  ', {
+    hasHistory: false,
+    hasTools: false,
+  })
+  assert.equal(noToolsNoHistory, 'Custom instructions.')
+  assert.equal(
+    bridgeSystemPrompt('   ', { hasHistory: false, hasTools: false }),
+    '',
+  )
+  assert.equal(
+    bridgeSystemPrompt(undefined, { hasHistory: false, hasTools: false }),
+    '',
+  )
+  const historyOnly = bridgeSystemPrompt('Custom.', {
+    hasHistory: true,
+    hasTools: false,
+  })
+  assert.ok(!historyOnly.includes(CALL_TOOL_NAME))
+  assert.ok(historyOnly.includes('<conversation_history>'))
+
   const bare = bridgeSystemPrompt()
   assert.ok(bare.includes(CALL_TOOL_NAME))
   assert.ok(bare.includes('<conversation_history>'))

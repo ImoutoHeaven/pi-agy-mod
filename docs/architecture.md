@@ -58,8 +58,8 @@ with a streamlined TypeScript ACP extension (`src/`, `index.ts`).
 
 - **Launch:** `agy acp --gemini-dir <PI_AGY_HOME> --app-data-dir agy --agent host-bridge --process-per-session --disable-telemetry --log-file <PI_AGY_HOME>/acp.log`.
 - **Native system prompt & single-shot replay (`src/history.ts`):** `session/new`
-  delivers `bridgeSystemPrompt(system, { hasHistory })` (Pi's system prompt
-  followed by minimal tool-dispatch and optional `<conversation_history>` protocol notes)
+  delivers `bridgeSystemPrompt(system, { hasHistory, hasTools })` (Pi's system prompt
+  followed by optional tool-dispatch and `<conversation_history>` protocol notes)
   through `_meta.antigravity.systemPrompt.append`. Opening prompts
   deliver `<conversation_history>` and trailing live input in a single `session/prompt`.
 - **Raw MCP tool schemas (`src/mcp-bridge.ts`):** Loopback HTTP/SSE server on

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
+import { DatabaseSync } from 'node:sqlite'
 import { initTheme } from '@earendil-works/pi-coding-agent'
 import extension from '../index.ts'
 import { AntigravityRuntime } from '../src/runtime.ts'
@@ -2609,4 +2610,377 @@ test('findBranchCheckpoint handles branch_summary siblings, all metadata types, 
     { preserveArtifacts: true },
     { preserveArtifacts: true },
   ])
+})
+
+test('untracked sessionId and cacheRetention: none sharing mainSid run ephemerally and allow headless shutdown disposal', async (t) => {
+  const home = isolateHome(t)
+  const handlers = new Map()
+  const registrations = []
+  let runtime
+  let sessionSeq = 0
+  let inFlightPromptGate
+  let inFlightPromptEntered
+  const createdSessions = []
+  const closedSessions = []
+
+  const spawnAcp = () => {
+    const stdout = new PassThrough()
+    const exited = Promise.withResolvers()
+    const write = (payload) => stdout.write(`${JSON.stringify(payload)}\n`)
+    const rpcHandlers = {
+      initialize: (req) =>
+        write({
+          jsonrpc: '2.0',
+          id: req.id,
+          result: {
+            protocolVersion: 1,
+            agentInfo: { name: 'Antigravity ACP Server', version: '1.5.23' },
+            agentCapabilities: { promptCapabilities: { image: true } },
+          },
+        }),
+      'session/new': (req) => {
+        const sid = `s-eph-${++sessionSeq}`
+        createdSessions.push(sid)
+        const convDir = join(home, 'agy', 'conversations')
+        mkdirSync(convDir, { recursive: true })
+        writeFileSync(join(convDir, `${sid}.db`), 'fake-db')
+        write({
+          jsonrpc: '2.0',
+          id: req.id,
+          result: {
+            sessionId: sid,
+            configOptions: [
+              {
+                id: 'model',
+                options: [{ value: 'gemini-4-argon', name: 'Gemini 4 Argon' }],
+              },
+            ],
+          },
+        })
+      },
+      'session/set_config_option': (req) =>
+        write({ jsonrpc: '2.0', id: req.id, result: { configOptions: [] } }),
+      'session/prompt': async (req) => {
+        if (inFlightPromptGate) {
+          const gate = inFlightPromptGate
+          const entered = inFlightPromptEntered
+          inFlightPromptGate = undefined
+          inFlightPromptEntered = undefined
+          entered?.resolve()
+          await gate.promise
+        }
+        write({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: req.params.sessionId,
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: `reply-${req.params.sessionId}` },
+            },
+          },
+        })
+        write({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } })
+      },
+      'session/close': (req) => {
+        closedSessions.push(req.params.sessionId)
+        write({ jsonrpc: '2.0', id: req.id, result: {} })
+      },
+    }
+    return {
+      stdout,
+      exited: exited.promise,
+      stderrTail: () => '',
+      terminate: () => exited.resolve({ code: 0, signal: null }),
+      stdin: new Writable({
+        write(data, _encoding, done) {
+          for (const line of String(data).split('\n').filter(Boolean)) {
+            const req = JSON.parse(line)
+            void rpcHandlers[req.method]?.(req)
+          }
+          done()
+        },
+      }),
+    }
+  }
+
+  extension(
+    {
+      registerProvider(_name, def) {
+        registrations.push(def)
+      },
+      registerCommand() {},
+      on(event, handler) {
+        handlers.set(event, handler)
+      },
+    },
+    {
+      requireDoorstop: false,
+      runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
+      spawnAcp,
+      createRuntime: (runtimeHost) => {
+        runtime = new AntigravityRuntime(runtimeHost)
+        return runtime
+      },
+    },
+  )
+
+  for (const hook of [
+    'session_start',
+    'session_tree',
+    'session_compact',
+    'before_agent_start',
+    'turn_start',
+    'model_select',
+    'agent_settled',
+  ]) {
+    assert.ok(handlers.has(hook), `expected lifecycle hook ${hook} to be registered`)
+  }
+
+  const mainCtx = {
+    sessionManager: { getSessionId: () => 'main-sid' },
+    hasUI: false,
+    model: { provider, id: 'gemini-4-argon', name: 'Gemini 4 Argon' },
+    ui: { setStatus() {}, notify() {} },
+  }
+  // Track via before_agent_start (and verify all other hooks also accept ctx).
+  handlers.get('before_agent_start')({}, mainCtx)
+  await handlers.get('session_tree')({}, mainCtx)
+  await handlers.get('session_compact')({}, mainCtx)
+  await handlers.get('turn_start')({}, mainCtx)
+  handlers.get('model_select')({ model: mainCtx.model }, mainCtx)
+  handlers.get('agent_settled')({ aborted: false }, mainCtx)
+
+  const model = {
+    id: 'gemini-4-argon',
+    name: 'Gemini 4 Argon',
+    api: 'antigravity-acp',
+    provider,
+    baseUrl: 'acp://local',
+    reasoning: false,
+    input: ['text'],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 0,
+    maxTokens: 65536,
+  }
+  const transcript = {
+    messages: [{ role: 'user', content: 'hello', timestamp: 1 }],
+  }
+
+  // 1. Main tracked session runs persistently.
+  const mainRes = await registrations[0]
+    .streamSimple(model, transcript, { sessionId: 'main-sid' })
+    .result()
+  assert.equal(mainRes.stopReason, 'stop')
+  const mainAcpId = createdSessions[0]
+  assert.equal(runtime.conversations.get('main-sid')?.ephemeral, false)
+  const mainLastTurnAt = runtime.status().lastTurn?.at
+  assert.ok(mainLastTurnAt)
+
+  // 2. Untracked sessionId runs ephemerally while main-sid is active; hasOtherConversations remains false while in-flight.
+  inFlightPromptGate = Promise.withResolvers()
+  inFlightPromptEntered = Promise.withResolvers()
+  const gate = inFlightPromptGate
+  const entered = inFlightPromptEntered
+  const untrackedPromise = registrations[0]
+    .streamSimple(model, transcript, { sessionId: 'untracked-random-sid' })
+    .result()
+  await entered.promise
+  assert.equal(runtime.conversations.size, 2)
+  assert.equal(runtime.hasOtherConversations('main-sid'), false)
+  gate.resolve()
+  const untrackedRes = await untrackedPromise
+  assert.equal(untrackedRes.stopReason, 'stop')
+  const untrackedAcpId = createdSessions[1]
+  assert.ok(closedSessions.includes(untrackedAcpId))
+  assert.equal(
+    existsSync(join(home, 'agy', 'conversations', `${untrackedAcpId}.db`)),
+    false,
+  )
+  assert.equal(runtime.checkpointedAcpIds.has(untrackedAcpId), false)
+  assert.equal(runtime.status().lastTurn?.at, mainLastTurnAt)
+
+  // 3. cacheRetention: 'none' sharing mainSid runs ephemerally without colliding or overwriting lastTurn.
+  const cacheNoneRes = await registrations[0]
+    .streamSimple(model, transcript, {
+      sessionId: 'main-sid',
+      cacheRetention: 'none',
+    })
+    .result()
+  assert.equal(cacheNoneRes.stopReason, 'stop')
+  const cacheNoneAcpId = createdSessions[2]
+  assert.notEqual(cacheNoneAcpId, mainAcpId)
+  assert.ok(closedSessions.includes(cacheNoneAcpId))
+  assert.equal(
+    existsSync(join(home, 'agy', 'conversations', `${cacheNoneAcpId}.db`)),
+    false,
+  )
+  assert.equal(runtime.checkpointedAcpIds.has(cacheNoneAcpId), false)
+  assert.equal(runtime.conversations.get('main-sid')?.session?.sessionId, mainAcpId)
+  assert.equal(runtime.status().lastTurn?.at, mainLastTurnAt)
+
+  // 4. Headless session_shutdown disposes runtime cleanly.
+  const disposeSpy = t.mock.method(runtime, 'dispose')
+  await handlers.get('session_shutdown')({ reason: 'quit' }, mainCtx)
+  assert.equal(disposeSpy.mock.callCount(), 1)
+})
+
+test('agent_settled skipping captureCheckpoint due to trailing boundary compaction does not pin unpersisted acpSessionId', async (t) => {
+  const home = isolateHome(t)
+  const handlers = new Map()
+  const registrations = []
+  const appended = []
+  let runtime
+
+  const spawnAcp = () => {
+    const stdout = new PassThrough()
+    const exited = Promise.withResolvers()
+    const write = (payload) => stdout.write(`${JSON.stringify(payload)}\n`)
+    const rpcHandlers = {
+      initialize: (req) =>
+        write({
+          jsonrpc: '2.0',
+          id: req.id,
+          result: {
+            protocolVersion: 1,
+            agentInfo: { name: 'Antigravity ACP Server', version: '1.5.23' },
+            agentCapabilities: { promptCapabilities: { image: true } },
+          },
+        }),
+      'session/new': (req) => {
+        const convDir = join(home, 'agy', 'conversations')
+        mkdirSync(convDir, { recursive: true })
+        const db = new DatabaseSync(join(convDir, 's-unpersisted.db'))
+        try {
+          db.exec(
+            'CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);' +
+              'CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, step_payload blob);' +
+              'CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);',
+          )
+          db.prepare(
+            'INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)',
+          ).run(0, 15, Buffer.from('done', 'utf8'))
+        } finally {
+          db.close()
+        }
+        write({
+          jsonrpc: '2.0',
+          id: req.id,
+          result: {
+            sessionId: 's-unpersisted',
+            configOptions: [
+              {
+                id: 'model',
+                options: [{ value: 'gemini-4-argon', name: 'Gemini 4 Argon' }],
+              },
+            ],
+          },
+        })
+      },
+      'session/set_config_option': (req) =>
+        write({ jsonrpc: '2.0', id: req.id, result: { configOptions: [] } }),
+      'session/prompt': (req) => {
+        write({
+          jsonrpc: '2.0',
+          method: 'session/update',
+          params: {
+            sessionId: 's-unpersisted',
+            update: {
+              sessionUpdate: 'agent_message_chunk',
+              content: { type: 'text', text: 'done' },
+            },
+          },
+        })
+        write({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } })
+      },
+      'session/close': (req) =>
+        write({ jsonrpc: '2.0', id: req.id, result: {} }),
+    }
+    return {
+      stdout,
+      exited: exited.promise,
+      stderrTail: () => '',
+      terminate: () => exited.resolve({ code: 0, signal: null }),
+      stdin: new Writable({
+        write(data, _encoding, done) {
+          for (const line of String(data).split('\n').filter(Boolean)) {
+            const req = JSON.parse(line)
+            rpcHandlers[req.method]?.(req)
+          }
+          done()
+        },
+      }),
+    }
+  }
+
+  extension(
+    {
+      registerProvider(_name, def) {
+        registrations.push(def)
+      },
+      registerCommand() {},
+      on(event, handler) {
+        handlers.set(event, handler)
+      },
+      appendEntry(customType, data) {
+        appended.push({ customType, data })
+      },
+    },
+    {
+      requireDoorstop: false,
+      runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
+      spawnAcp,
+      createRuntime: (runtimeHost) => {
+        runtime = new AntigravityRuntime(runtimeHost)
+        return runtime
+      },
+    },
+  )
+
+  const u1 = { id: 'u1', parentId: null, type: 'message', message: { role: 'user' } }
+  const a1 = { id: 'a1', parentId: 'u1', type: 'message', message: { role: 'assistant' } }
+  const cmp1 = { id: 'cmp1', parentId: 'a1', type: 'compaction' }
+  const entries = [u1, a1]
+  const ctx = {
+    sessionManager: {
+      getSessionId: () => 'pi-compacted',
+      getEntries: () => entries,
+      getBranch: () => entries,
+      getLeafId: () => entries.at(-1).id,
+    },
+    hasUI: false,
+    model: { provider, id: 'gemini-4-argon', name: 'Gemini 4 Argon' },
+    ui: { setStatus() {}, notify() {} },
+  }
+  t.after(async () => {
+    await handlers.get('session_shutdown')({}, ctx)
+  })
+
+  await handlers.get('session_start')({ reason: 'startup' }, ctx)
+  const model = {
+    id: 'gemini-4-argon',
+    name: 'Gemini 4 Argon',
+    api: 'antigravity-acp',
+    provider,
+    baseUrl: 'acp://local',
+    reasoning: false,
+    input: ['text'],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 0,
+    maxTokens: 65536,
+  }
+  const res = await registrations[0]
+    .streamSimple(model, { messages: [{ role: 'user', content: 'hi', timestamp: 1 }] }, { sessionId: 'pi-compacted' })
+    .result()
+  assert.equal(res.stopReason, 'stop')
+  assert.equal(
+    runtime.conversations.get('pi-compacted')?.lastCleanCheckpoint?.acpSessionId,
+    's-unpersisted',
+  )
+  assert.equal(runtime.checkpointedAcpIds.has('s-unpersisted'), false)
+
+  entries.push(cmp1)
+  await handlers.get('agent_settled')({ aborted: false }, ctx)
+  assert.equal(appended.length, 0)
+  assert.equal(runtime.checkpointedAcpIds.has('s-unpersisted'), false)
 })

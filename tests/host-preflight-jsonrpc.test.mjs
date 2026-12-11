@@ -1043,3 +1043,81 @@ test('AcpProcess guards malformed session/update and session/request_permission 
   assert.deepEqual(logs, [])
   proc.stop()
 })
+
+test('AcpProcess.exited and hasExited handle spawn throw, stop-before-exit, and throwing onExit listeners', async () => {
+  // 1. Synchronous spawn() throw marks hasExited and resolves exited.
+  const spawnFailProc = new AcpProcess({
+    argv: ['fake-agy', 'acp'],
+    cwd: tmpdir(),
+    clientName: 'pi-agy-acp',
+    clientVersion: '0.2.3',
+    spawn: () => {
+      throw new Error('spawn failed')
+    },
+  })
+  await assert.rejects(() => spawnFailProc.start(1_000), /spawn failed/)
+  assert.equal(spawnFailProc.hasExited, true)
+  await spawnFailProc.exited
+
+  // 2. stop() does not flip hasExited before child.exited.
+  const childExited = Promise.withResolvers()
+  const stdin = new PassThrough()
+  const stdout = new PassThrough()
+  const proc = new AcpProcess({
+    argv: ['fake-agy', 'acp'],
+    cwd: tmpdir(),
+    clientName: 'pi-agy-acp',
+    clientVersion: '0.2.3',
+    spawn: () => ({
+      stdin,
+      stdout,
+      exited: childExited.promise,
+      terminate() {},
+      stderrTail: () => '',
+    }),
+  })
+  const startPromise = proc.start(5_000)
+  stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: 1 } })}\n`)
+  await startPromise
+
+  proc.stop()
+  assert.equal(proc.alive, false)
+  assert.equal(proc.hasExited, false)
+
+  const stopWait = proc.stopAndWait(2_000)
+  childExited.resolve({ code: 0, signal: null })
+  await stopWait
+  assert.equal(proc.hasExited, true)
+  await proc.exited
+
+  // 3. Throwing stderrTail / onExit listener during child exit still resolves exited & stopAndWait.
+  const childExited3 = Promise.withResolvers()
+  const stdin3 = new PassThrough()
+  const stdout3 = new PassThrough()
+  const proc3 = new AcpProcess({
+    argv: ['fake-agy', 'acp'],
+    cwd: tmpdir(),
+    clientName: 'pi-agy-acp',
+    clientVersion: '0.2.3',
+    spawn: () => ({
+      stdin: stdin3,
+      stdout: stdout3,
+      exited: childExited3.promise,
+      terminate() {},
+      stderrTail: () => {
+        throw new Error('stderrTail boom')
+      },
+    }),
+  })
+  proc3.onExit(() => {
+    throw new Error('listener boom')
+  })
+  const startPromise3 = proc3.start(5_000)
+  stdout3.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: 1 } })}\n`)
+  await startPromise3
+
+  childExited3.resolve({ code: 0, signal: null })
+  await proc3.exited
+  assert.equal(proc3.hasExited, true)
+  await proc3.stopAndWait(2_000)
+})

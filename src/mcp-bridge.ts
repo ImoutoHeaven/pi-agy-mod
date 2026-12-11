@@ -123,6 +123,8 @@ const CONVERSATION_META_KEY = 'antigravity.google/conversation_id'
 /** Loopback MCP endpoint shared by every ACP session of one adapter. */
 export class McpBridge {
   private server: Server | undefined
+  private starting: Promise<void> | undefined
+  private closeEpoch = 0
   private port = 0
   private readonly openResponses = new Set<ServerResponse>()
   private readonly pendingCloses = new Set<Promise<void>>()
@@ -151,6 +153,8 @@ export class McpBridge {
   /** Bind the loopback listener on an ephemeral port. */
   async start(): Promise<void> {
     if (this.server !== undefined) return
+    if (this.starting !== undefined) return this.starting
+    const epoch = this.closeEpoch
     const server = createServer(
       {
         headersTimeout: 10_000,
@@ -182,21 +186,39 @@ export class McpBridge {
     )
     // Node's _http_server.checkConnections bounds reception, not completed SSE requests.
     server.on('error', (error) => this.log(`mcp: server error: ${error.message}`))
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject)
-      server.listen(0, '127.0.0.1', () => {
-        server.off('error', reject)
-        resolve()
-      })
-    })
-    this.port = (server.address() as AddressInfo).port
-    this.server = server
+    let run!: Promise<void>
+    run = (async () => {
+      try {
+        await new Promise<void>((resolve, reject) => {
+          server.once('error', reject)
+          server.listen(0, '127.0.0.1', () => {
+            server.off('error', reject)
+            resolve()
+          })
+        })
+        if (this.closeEpoch !== epoch) {
+          await new Promise<void>((resolve) => {
+            server.close(() => resolve())
+            server.closeAllConnections()
+          })
+          throw new Error('MCP bridge closed while starting.')
+        }
+        this.port = (server.address() as AddressInfo).port
+        this.server = server
+      } finally {
+        if (this.starting === run) this.starting = undefined
+      }
+    })()
+    this.starting = run
+    return run
   }
 
   /** Close every open call stream and the listener. */
   async close(): Promise<void> {
+    this.closeEpoch++
     const server = this.server
     this.server = undefined
+    this.port = 0
     for (const res of this.openResponses) res.destroy()
     this.openResponses.clear()
     this.handshakes.clear()
@@ -209,6 +231,10 @@ export class McpBridge {
         this.pendingCloses.delete(closing)
       })
       this.pendingCloses.add(closing)
+    }
+    const starting = this.starting
+    if (starting !== undefined) {
+      await starting.catch(() => {})
     }
     if (this.pendingCloses.size > 0) {
       await Promise.all([...this.pendingCloses])

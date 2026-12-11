@@ -192,3 +192,20 @@ test('close destroys active SSE and aborts an uncooperative tool', { timeout: 3_
   await Promise.all([closed, aborted])
   assert.equal(signal.aborted, true)
 })
+
+test('McpBridge.start coalesces concurrent calls and close() mid-start leaves no leaked listener', async (t) => {
+  const b = new McpBridge(router, { keepAliveMs: 20 })
+  t.after(() => b.close())
+
+  await Promise.all([b.start(), b.start(), b.start()])
+  const url = b.url
+  assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\/mcp$/)
+  await b.close()
+
+  const b2 = new McpBridge(router, { keepAliveMs: 20 })
+  const startPromise = b2.start()
+  const closePromise = b2.close()
+  await assert.rejects(() => startPromise, /closed while starting/)
+  await closePromise
+  assert.equal(b2.server, undefined)
+})

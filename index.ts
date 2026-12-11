@@ -102,7 +102,11 @@ export default function (
   const streamRuntime: StreamRuntime = {
     async *stream(request) {
       const current = await waitForActiveRuntime(request.signal)
-      yield* current.stream(request)
+      const ephemeral =
+        request.ephemeral === true ||
+        !request.sessionId ||
+        (activeSessions.size > 0 && !activeSessions.has(request.sessionId))
+      yield* current.stream({ ...request, ephemeral })
     },
   }
   const models = (
@@ -451,6 +455,7 @@ export default function (
     return undefined
   }
   pi.on('session_tree', async (_event, ctx) => {
+    trackSession(ctx)
     const sid = ctx?.sessionManager?.getSessionId?.()
     if (sid) lastPersistedCheckpoint.delete(sid)
     syncHandledRewrite(sid, ctx?.sessionManager)
@@ -459,6 +464,7 @@ export default function (
     await resetAndStageCheckpoint(current, sid, ctx?.sessionManager)
   })
   pi.on('session_compact', (_event, ctx) => {
+    trackSession(ctx)
     const sid = ctx?.sessionManager?.getSessionId?.()
     if (sid) lastPersistedCheckpoint.delete(sid)
     syncHandledRewrite(sid, ctx?.sessionManager)
@@ -466,7 +472,11 @@ export default function (
     if (!current) return
     return resetPreservingArtifacts(current, sid)
   })
+  pi.on('before_agent_start', (_event, ctx) => {
+    trackSession(ctx)
+  })
   pi.on('turn_start', async (_event, ctx) => {
+    trackSession(ctx)
     const sid = ctx?.sessionManager?.getSessionId?.()
     const rewriteId = trailingBoundaryRewriteId(ctx?.sessionManager)
     if (rewriteId === undefined) return
@@ -583,19 +593,20 @@ export default function (
     // Pi 1.5.2 AgentSession._emitAgentSettled runs after tools and the run finish.
     const current = activeRuntime()
     if (!current) return
-    const sid = ctx.sessionManager.getSessionId()
-    current.settleConversation(sid)
+    const sid = ctx?.sessionManager?.getSessionId?.()
+    if (sid) current.settleConversation(sid)
     let boundaryReset: Promise<void> | undefined
-    const trailingRewriteId = trailingBoundaryRewriteId(ctx.sessionManager)
+    const trailingRewriteId = trailingBoundaryRewriteId(ctx?.sessionManager)
     if (trailingRewriteId !== undefined) {
       if (sid) lastPersistedCheckpoint.delete(sid)
       if (!sid || lastHandledRewriteId.get(sid) !== trailingRewriteId) {
         if (sid) lastHandledRewriteId.set(sid, trailingRewriteId)
-        boundaryReset = resetAndStageCheckpoint(current, sid, ctx.sessionManager)
+        boundaryReset = resetAndStageCheckpoint(current, sid, ctx?.sessionManager)
       }
     } else if (
+      sid &&
       event?.aborted !== true &&
-      ctx.model?.provider === config.provider &&
+      ctx?.model?.provider === config.provider &&
       typeof pi.appendEntry === 'function'
     ) {
       const cp = current.captureCheckpoint(sid)

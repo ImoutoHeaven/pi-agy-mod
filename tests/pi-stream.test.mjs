@@ -665,3 +665,85 @@ test('streamPi forwards xhigh and max reasoning levels and runtime clamps them t
     rmSync(home, { recursive: true, force: true })
   }
 })
+
+test('streamPi derives ephemeral from cacheRetention/disableContinuation and re-stamps metadata after onPayload mutation or replacement', async () => {
+  const seen = []
+  const captureRuntime = {
+    async *stream(request) {
+      seen.push(request)
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }
+  const controller = new AbortController()
+  const ctx = context(user('hi'))
+
+  await result(captureRuntime, ctx, {
+    sessionId: 's-persistent',
+    signal: controller.signal,
+    cacheRetention: 'short',
+  })
+  assert.equal(seen[0].ephemeral, false)
+  assert.equal(seen[0].sessionId, 's-persistent')
+  assert.equal(seen[0].signal, controller.signal)
+
+  await result(captureRuntime, ctx, {
+    sessionId: 's-cache-none',
+    signal: controller.signal,
+    cacheRetention: 'none',
+    onPayload: (payload) => {
+      // In-place mutation returning undefined must not strip harness-owned fields.
+      payload.sessionId = 'tampered'
+      payload.signal = undefined
+      payload.ephemeral = false
+    },
+  })
+  assert.equal(seen[1].ephemeral, true)
+  assert.equal(seen[1].sessionId, 's-cache-none')
+  assert.equal(seen[1].signal, controller.signal)
+
+  await result(captureRuntime, ctx, {
+    sessionId: 's-disable-cont',
+    signal: controller.signal,
+    disableContinuation: true,
+    onPayload: (payload) => ({
+      model: payload.model,
+      messages: payload.messages,
+      sessionId: 'tampered-replacement',
+      signal: undefined,
+      ephemeral: false,
+    }),
+  })
+  assert.equal(seen[2].ephemeral, true)
+  assert.equal(seen[2].sessionId, 's-disable-cont')
+  assert.equal(seen[2].signal, controller.signal)
+
+  const badInPlaceModel = await result(captureRuntime, ctx, {
+    onPayload: (payload) => {
+      payload.model = ''
+    },
+  })
+  assert.equal(badInPlaceModel.message.stopReason, 'error')
+  assert.match(badInPlaceModel.message.errorMessage, /non-empty string model/)
+
+  const badInPlaceMessages = await result(captureRuntime, ctx, {
+    onPayload: (payload) => {
+      payload.messages = 'not-an-array'
+    },
+  })
+  assert.equal(badInPlaceMessages.message.stopReason, 'error')
+  assert.match(badInPlaceMessages.message.errorMessage, /messages array/)
+
+  const abortOpts = { signal: controller.signal }
+  controller.abort()
+  const abortedAfterMutate = await result(
+    {
+      async *stream() {
+        abortOpts.signal = undefined
+        throw new Error('aborted during stream')
+      },
+    },
+    ctx,
+    abortOpts,
+  )
+  assert.equal(abortedAfterMutate.message.stopReason, 'aborted')
+})

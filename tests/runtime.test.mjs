@@ -809,10 +809,11 @@ test('delayed mid-turn steer within timeout acknowledges before releasing MCP to
   assert.ok(ackIdx >= 0 && mcpIdx > ackIdx)
 })
 
-test('mid-turn steer timeout (>2s) withholds MCP tool results, fails with TIMEOUT, and isolates late RPC responses', async (t) => {
+test('mid-turn steer timeout withholds MCP tool results, fails with TIMEOUT, and isolates late RPC responses', async (t) => {
+  assert.equal(DEFAULT_CONFIG.steerAckTimeoutMs, 10_000)
   for (const variant of [
-    { sessionId: 'S-STEER-TIMEOUT-32002', steerText: 'STEER_DELAY 2300 STEER_LATE_32002' },
-    { sessionId: 'S-STEER-TIMEOUT-RESULT', steerText: 'STEER_DELAY 2300' },
+    { sessionId: 'S-STEER-TIMEOUT-32002', steerText: 'STEER_DELAY 800 STEER_LATE_32002' },
+    { sessionId: 'S-STEER-TIMEOUT-RESULT', steerText: 'STEER_DELAY 800' },
   ]) {
     const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-steer-timeout-'))
     const logFile = join(logDir, 'prompts.jsonl')
@@ -820,6 +821,7 @@ test('mid-turn steer timeout (>2s) withholds MCP tool results, fails with TIMEOU
     const eventFile = join(logDir, 'events.jsonl')
     t.after(() => rmSync(logDir, { recursive: true, force: true }))
     const { runtime } = makeRuntime(t, {
+      config: { steerAckTimeoutMs: 500 },
       env: {
         FAKE_AGY_LOG: logFile,
         FAKE_AGY_CANCEL_LOG: cancelFile,
@@ -2209,4 +2211,508 @@ test('cold runtime stageCheckpoint + warmup preserves aged checkpoint DB via pre
   } finally {
     await runtime2.dispose()
   }
+})
+
+test('oversized and invalid steerAckTimeoutMs clamp safely to 32-bit int without TimeoutOverflowWarning', async (t) => {
+  const warnings = []
+  const onWarning = (w) => warnings.push(w)
+  process.on('warning', onWarning)
+  t.after(() => process.off('warning', onWarning))
+
+  for (const badTimeout of [3_000_000_000, Number.POSITIVE_INFINITY, 0, -5, Number.NaN]) {
+    const { runtime } = makeRuntime(t, { config: { steerAckTimeoutMs: badTimeout } })
+    const callId = await parkBashCall(runtime, `S-CLAMP-${String(badTimeout)}`)
+    const chunks = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: `S-CLAMP-${String(badTimeout)}`,
+        system: 'Sys.',
+        tools: [BASH_TOOL],
+        messages: steerDeliveryMessages(callId, 'STEER_DELAY 50'),
+      }),
+    )
+    assert.equal(chunks.at(-1)?.reason.kind, 'stop')
+  }
+  // Fractional positive values clamp to 1ms via Math.max(1, Math.floor(raw)).
+  {
+    const { runtime } = makeRuntime(t, { config: { steerAckTimeoutMs: 0.5 } })
+    const callId = await parkBashCall(runtime, 'S-CLAMP-0.5')
+    await assert.rejects(
+      () =>
+        collect(
+          runtime.stream({
+            model: 'gemini-4-argon',
+            sessionId: 'S-CLAMP-0.5',
+            system: 'Sys.',
+            tools: [BASH_TOOL],
+            messages: steerDeliveryMessages(callId, 'STEER_DELAY 50'),
+          }),
+        ),
+      (err) => err?.code === 'TIMEOUT',
+    )
+  }
+  assert.equal(
+    warnings.some((w) => w.name === 'TimeoutOverflowWarning'),
+    false,
+  )
+})
+
+test('ephemeral tool-less stream omits MCP bridge, call_tool instructions, empty _meta, maxContinuations, temp DB, and lastTurn', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-eph-notools-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logFile = join(logDir, 'prompts.jsonl')
+  const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+
+  // Seed persistent lastTurn first so we verify ephemeral leaves it untouched.
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-PERSIST',
+      system: 'Persist.',
+      tools: [],
+      messages: [{ id: 'p1', role: 'user', content: [{ type: 'text', text: 'persistent turn' }] }],
+    }),
+  )
+  const persistLastTurn = runtime.status().lastTurn
+  assert.ok(persistLastTurn)
+
+  const newSessionCalls = []
+  const origNewSession = AcpProcess.prototype.newSession
+  t.mock.method(AcpProcess.prototype, 'newSession', function (params, listener, timeoutMs) {
+    newSessionCalls.push(params)
+    return origNewSession.call(this, params, listener, timeoutMs)
+  })
+  const bridgeStartSpy = t.mock.method(runtime.bridge, 'start')
+
+  // Case 1: ephemeral && tools: [] && empty system -> omits _meta, mcpServers: [], no bridge.start(), maxContinuations: 0
+  const eph1 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-PERSIST',
+      ephemeral: true,
+      tools: [],
+      messages: [{ id: 'e1', role: 'user', content: [{ type: 'text', text: 'MAXTOK' }] }],
+    }),
+  )
+  assert.equal(eph1.at(-1)?.reason.kind, 'max-tokens')
+  assert.equal(bridgeStartSpy.mock.callCount(), 0)
+  assert.deepEqual(newSessionCalls[0].mcpServers, [])
+  assert.equal('_meta' in newSessionCalls[0], false)
+
+  // Case 2: ephemeral && tools: [] && non-empty system -> _meta omits call_tool & <conversation_history>
+  const eph2 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      ephemeral: true,
+      system: 'Only summary instructions.',
+      tools: [],
+      messages: [{ id: 'e2', role: 'user', content: [{ type: 'text', text: 'summarize' }] }],
+    }),
+  )
+  assert.equal(eph2.at(-1)?.reason.kind, 'stop')
+  assert.equal(bridgeStartSpy.mock.callCount(), 0)
+  assert.deepEqual(newSessionCalls[1].mcpServers, [])
+  assert.equal(
+    newSessionCalls[1]._meta?.antigravity?.systemPrompt?.append,
+    'Only summary instructions.',
+  )
+  assert.equal(runtime.status().lastTurn?.at, persistLastTurn.at)
+
+  // Verify ephemeral temp DBs were removed while persistent session DB remains.
+  const entries = readFileSync(logFile, 'utf8')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => JSON.parse(l))
+  assert.equal(entries.length, 3)
+  assert.equal(
+    existsSync(join(home, 'agy', 'conversations', `${entries[0].session}.db`)),
+    true,
+  )
+  assert.equal(
+    existsSync(join(home, 'agy', 'conversations', `${entries[1].session}.db`)),
+    false,
+  )
+  assert.equal(
+    existsSync(join(home, 'agy', 'conversations', `${entries[2].session}.db`)),
+    false,
+  )
+  // Persistent session with tools: [] still attached MCP bridge and call_tool.
+  assert.match(entries[0].system, /call_tool/)
+  assert.deepEqual(entries[0].tools, ['call_tool'])
+  assert.equal(entries[1].system, '')
+  assert.equal(entries[2].system, 'Only summary instructions.')
+})
+
+test('ephemeral stream with tools unconditionally abandons parked turn, honors bounded abort closeSession, and cleans artifacts', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-eph-tools-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logFile = join(logDir, 'prompts.jsonl')
+  const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+
+  // 1. Ephemeral with tools yielding tool-calls unconditionally abandons parked turn & closes session.
+  const toolChunks = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      ephemeral: true,
+      system: 'Sys.',
+      tools: [BASH_TOOL],
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'CALL bash {"command":"pwd"}' }] },
+      ],
+    }),
+  )
+  assert.equal(toolChunks.at(-1)?.reason.kind, 'tool-calls')
+  assert.equal(runtime.status().liveSessions, 0)
+  assert.equal(runtime.status().activeTurns, 0)
+  assert.equal(runtime.conversations.size, 0)
+  const firstSid = JSON.parse(readFileSync(logFile, 'utf8').trim().split('\n')[0]).session
+  assert.equal(existsSync(join(home, 'agy', 'conversations', `${firstSid}.db`)), false)
+
+  // 2. Aborted ephemeral stream where closeSession resolves false must NOT treat settleWithTimeout(true)
+  // as closed=true; it defers artifact cleanup until process exit instead of deleting while live.
+  const closeMock = t.mock.method(AcpProcess.prototype, 'closeSession', async () => false)
+  const ac = new AbortController()
+  const timer = setTimeout(() => ac.abort(), 80)
+  let abortedChunks
+  try {
+    abortedChunks = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        ephemeral: true,
+        system: 'Sys.',
+        tools: [BASH_TOOL],
+        signal: ac.signal,
+        messages: [{ id: 'u2', role: 'user', content: [{ type: 'text', text: 'WAIT_CANCEL' }] }],
+      }),
+    )
+  } finally {
+    clearTimeout(timer)
+    closeMock.mock.restore()
+  }
+  assert.equal(abortedChunks.at(-1)?.reason.kind, 'aborted')
+  assert.equal(runtime.conversations.size, 0)
+  const secondSid = JSON.parse(readFileSync(logFile, 'utf8').trim().split('\n')[1]).session
+  const secondDb = join(home, 'agy', 'conversations', `${secondSid}.db`)
+  assert.equal(
+    existsSync(secondDb),
+    true,
+    'when closeSession returns false on abort, DB must remain until process exits',
+  )
+  await runtime.dispose()
+  assert.equal(existsSync(secondDb), false, 'deferred cleanup removes DB after process exits')
+})
+
+test('openFreshSessionBlocks clears uncheckpointed lastCleanCheckpoint before establishSession so oldSid DB is not orphaned', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-fresh-clear-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logFile = join(logDir, 'prompts.jsonl')
+  const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] }
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-FRESH-CLR',
+      system: 'Sys. v1',
+      messages: [u1],
+    }),
+  )
+  const conv = runtime.conversations.get('S-FRESH-CLR')
+  assert.ok(conv?.lastCleanCheckpoint)
+  const oldSid = conv.lastCleanCheckpoint.acpSessionId
+  const oldDb = join(home, 'agy', 'conversations', `${oldSid}.db`)
+  assert.equal(existsSync(oldDb), true)
+
+  // Before rebuild, removeUncheckpointedArtifacts protects live in-memory conv.lastCleanCheckpoint.
+  runtime.removeUncheckpointedArtifacts(oldSid)
+  assert.equal(existsSync(oldDb), true)
+
+  // Rebuild via system prompt change (unpersisted -> not in checkpointedAcpIds):
+  // openFreshSessionBlocks clears lastCleanCheckpoint before establishSession, cleaning oldSid.db.
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-FRESH-CLR',
+      system: 'Sys. v2',
+      messages: [u1],
+    }),
+  )
+  assert.equal(existsSync(oldDb), false, 'unpersisted oldSid.db must not be orphaned after fresh rebuild')
+})
+
+test('ephemeral failing before openSessionWithTenant cleans conversation and preserves lastTurn', async (t) => {
+  const { runtime } = makeRuntime(t)
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-SEED-BEFORE-FAIL',
+      system: 'Sys.',
+      messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'ok' }] }],
+    }),
+  )
+  const priorLastTurn = runtime.status().lastTurn
+  assert.ok(priorLastTurn)
+
+  const ensureMock = t.mock.method(runtime, 'ensureProcess', async () => {
+    throw new Error('preflight boom')
+  })
+  try {
+    await assert.rejects(
+      () =>
+        collect(
+          runtime.stream({
+            model: 'gemini-4-argon',
+            ephemeral: true,
+            tools: [],
+            messages: [{ id: 'u2', role: 'user', content: [{ type: 'text', text: 'fail' }] }],
+          }),
+        ),
+      /preflight boom/,
+    )
+  } finally {
+    ensureMock.mock.restore()
+  }
+  assert.equal(runtime.conversations.size, 1)
+  assert.equal(runtime.status().lastTurn?.at, priorLastTurn.at)
+})
+
+test('ephemeral DB is cleaned on process crash/EOF and dispose({ preserveArtifacts: true })', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-eph-crash-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logFile = join(logDir, 'prompts.jsonl')
+
+  // 1. Process crash/EOF during in-flight ephemeral stream cleans ephemeral DB once child exits.
+  {
+    const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+    let streamErr
+    const streamDone = collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        ephemeral: true,
+        tools: [],
+        messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'WAIT_CANCEL' }] }],
+      }),
+    ).catch((err) => {
+      streamErr = err
+    })
+    // Wait until ephemeral session and turn are active, then kill underlying child process.
+    const ephConv = await (async () => {
+      for (let i = 0; i < 100; i++) {
+        for (const conv of runtime.conversations.values()) {
+          if (conv.ephemeral && conv.session && conv.turn) return conv
+        }
+        await new Promise((r) => setTimeout(r, 20))
+      }
+      throw new Error('ephemeral session did not start')
+    })()
+    const ephSid = ephConv.session.sessionId
+    const ephProc = ephConv.session.process
+    const ephDb = join(home, 'agy', 'conversations', `${ephSid}.db`)
+    assert.equal(existsSync(ephDb), true)
+
+    ephProc.stop()
+    await streamDone
+    assert.ok(streamErr, 'expected stream to fail when child process stopped')
+    await ephProc.exited
+    await new Promise((r) => setImmediate(r))
+    assert.equal(existsSync(ephDb), false, 'crashed ephemeral DB must be cleaned after proc.exited')
+  }
+
+  // 2. dispose({ preserveArtifacts: true }) cleans in-flight ephemeral DB while preserving persistent DB.
+  {
+    const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-KEEP-PERSIST',
+        system: 'Sys.',
+        messages: [{ id: 'p1', role: 'user', content: [{ type: 'text', text: 'persist' }] }],
+      }),
+    )
+    const persistSid = runtime.conversations.get('S-KEEP-PERSIST').session.sessionId
+    const persistDb = join(home, 'agy', 'conversations', `${persistSid}.db`)
+
+    const ephDone = collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        ephemeral: true,
+        tools: [],
+        messages: [{ id: 'e1', role: 'user', content: [{ type: 'text', text: 'WAIT_CANCEL' }] }],
+      }),
+    ).catch(() => {})
+    const ephConv = await (async () => {
+      for (let i = 0; i < 100; i++) {
+        for (const conv of runtime.conversations.values()) {
+          if (conv.ephemeral && conv.session && conv.turn) return conv
+        }
+        await new Promise((r) => setTimeout(r, 20))
+      }
+      throw new Error('ephemeral session did not start')
+    })()
+    const ephDb = join(home, 'agy', 'conversations', `${ephConv.session.sessionId}.db`)
+
+    await runtime.dispose({ preserveArtifacts: true })
+    await ephDone
+    assert.equal(existsSync(ephDb), false, 'ephemeral DB must be removed even on preserveArtifacts: true')
+    assert.equal(existsSync(persistDb), true, 'persistent DB must be preserved on preserveArtifacts: true')
+  }
+})
+
+test('dispose({ preserveArtifacts: false }) defers deletion on hung stopAndWait timeout and cleans after exit', async (t) => {
+  const { PassThrough } = await import('node:stream')
+  const { mkdirSync } = await import('node:fs')
+  const home = mkdtempSync(join(tmpdir(), 'pi-agy-hung-dispose-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+
+  const childExited = Promise.withResolvers()
+  const runtime = new AntigravityRuntime({
+    config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false },
+    spawnAcp: () => {
+      const stdin = new PassThrough()
+      const stdout = new PassThrough()
+      stdin.on('data', (chunk) => {
+        for (const line of String(chunk).split('\n').filter(Boolean)) {
+          const req = JSON.parse(line)
+          if (req.method === 'initialize') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentInfo: { name: 'fake', version: '1.5.25' } } })}\n`)
+          } else if (req.method === 'session/new') {
+            const convDir = join(home, 'agy', 'conversations')
+            mkdirSync(convDir, { recursive: true })
+            writeFileSync(join(convDir, 's-hung.db'), 'hung-db')
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: 's-hung', configOptions: [{ id: 'model', options: [{ value: 'gemini-4-argon', name: 'Argon' }] }] } })}\n`)
+          } else if (req.method === 'session/set_config_option') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { configOptions: [] } })}\n`)
+          } else if (req.method === 'session/prompt') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } })}\n`)
+          }
+        }
+      })
+      return {
+        stdin,
+        stdout,
+        exited: childExited.promise,
+        terminate() {},
+        stderrTail: () => '',
+      }
+    },
+    runCommand: async () => ({ code: 0, stdout: '1.5.25', stderr: '' }),
+    log: { info: () => {}, warn: () => {} },
+    onModelsChanged: () => {},
+  })
+
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-HUNG',
+      system: 'Sys.',
+      messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    }),
+  )
+  const dbPath = join(home, 'agy', 'conversations', 's-hung.db')
+  assert.equal(existsSync(dbPath), true)
+
+  const proc = runtime.conversations.get('S-HUNG').session.process
+  const stopWaitMock = t.mock.method(proc, 'stopAndWait', async () => {
+    proc.stop()
+  })
+  try {
+    await runtime.dispose({ preserveArtifacts: false })
+  } finally {
+    stopWaitMock.mock.restore()
+  }
+  assert.equal(proc.hasExited, false)
+  assert.equal(existsSync(dbPath), true, 'DB must NOT be unlinked while child has not exited')
+
+  childExited.resolve({ code: 0, signal: null })
+  await proc.exited
+  await new Promise((r) => setImmediate(r))
+  assert.equal(existsSync(dbPath), false, 'deferred cleanup deletes DB once proc.exited resolves')
+})
+
+test('ephemeral abort hitting 2s closeSession timeout defers DB cleanup until exit', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-eph-closeto-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logFile = join(logDir, 'prompts.jsonl')
+  const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+
+  const closeMock = t.mock.method(AcpProcess.prototype, 'closeSession', () => new Promise(() => {}))
+  const ac = new AbortController()
+  const timer = setTimeout(() => ac.abort(), 80)
+  let chunks
+  try {
+    chunks = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        ephemeral: true,
+        tools: [],
+        signal: ac.signal,
+        messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'WAIT_CANCEL' }] }],
+      }),
+    )
+  } finally {
+    clearTimeout(timer)
+    closeMock.mock.restore()
+  }
+  assert.equal(chunks.at(-1)?.reason.kind, 'aborted')
+  const sid = JSON.parse(readFileSync(logFile, 'utf8').trim()).session
+  const dbPath = join(home, 'agy', 'conversations', `${sid}.db`)
+  assert.equal(existsSync(dbPath), true, 'timed-out closeSession on abort must defer cleanup until process exit')
+  await runtime.dispose()
+  assert.equal(existsSync(dbPath), false)
+})
+
+test('openSessionWithTenant mid-open dispose cleans up opened session and captureCheckpoint preserves swept checkpoint', async (t) => {
+  const { runtime, home } = makeRuntime(t)
+  const origNewSession = AcpProcess.prototype.newSession
+  const closedSids = []
+  const origClose = AcpProcess.prototype.closeSession
+  t.mock.method(AcpProcess.prototype, 'closeSession', async function (sid) {
+    closedSids.push(sid)
+    return origClose.call(this, sid)
+  })
+  let triggeredDispose = false
+  t.mock.method(AcpProcess.prototype, 'newSession', async function (params, listener, timeoutMs) {
+    const res = await origNewSession.call(this, params, listener, timeoutMs)
+    if (!triggeredDispose) {
+      triggeredDispose = true
+      void runtime.dispose({ preserveArtifacts: false })
+    }
+    return res
+  })
+
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-MID-DISPOSE',
+          system: 'Sys.',
+          messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        }),
+      ),
+    /disposed/,
+  )
+  await runtime.dispose()
+  assert.equal(closedSids.length, 1)
+  assert.equal(existsSync(join(home, 'agy', 'conversations', `${closedSids[0]}.db`)), false)
+
+  // captureCheckpoint fallback when conv.session was cleared (e.g. idle-swept) with valid lastCleanCheckpoint DB.
+  const { runtime: rt2, home: home2 } = makeRuntime(t)
+  await collect(
+    rt2.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-SWEPT-CP',
+      system: 'Sys.',
+      messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] }],
+    }),
+  )
+  const conv2 = rt2.conversations.get('S-SWEPT-CP')
+  const expectedSid = conv2.lastCleanCheckpoint.acpSessionId
+  conv2.session = undefined
+  assert.equal(rt2.checkpointedAcpIds.has(expectedSid), false)
+  const captured = rt2.captureCheckpoint('S-SWEPT-CP')
+  assert.equal(captured?.acpSessionId, expectedSid)
+  assert.equal(rt2.checkpointedAcpIds.has(expectedSid), true)
+  assert.equal(existsSync(join(home2, 'agy', 'conversations', `${expectedSid}.db`)), true)
 })

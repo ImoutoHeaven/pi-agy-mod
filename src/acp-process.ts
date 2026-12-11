@@ -9,7 +9,7 @@
 
 import type { Readable, Writable } from 'node:stream'
 import { JsonRpcPeer, JsonRpcRemoteError } from './jsonrpc.ts'
-import { isRecord } from './util.ts'
+import { deferred, isRecord } from './util.ts'
 
 /** Minimal handle of a spawned ACP process. */
 export interface AcpChild {
@@ -176,11 +176,18 @@ export class AcpProcess {
   private childTerminated = false
   private exitError: Error | undefined
   private readonly exitListeners = new Set<(error: Error) => void>()
+  private readonly exitedDeferred = deferred<void>()
+  readonly exited: Promise<void> = this.exitedDeferred.promise
   private readonly options: AcpProcessOptions
 
   /** @param options - launch parameters. */
   constructor(options: AcpProcessOptions) {
     this.options = options
+  }
+
+  /** Whether the underlying OS child process has exited. */
+  get hasExited(): boolean {
+    return this.childExited
   }
 
   /** Whether the process is running with an initialized link. */
@@ -207,7 +214,14 @@ export class AcpProcess {
    * @param timeoutMs - handshake deadline.
    */
   async start(timeoutMs: number): Promise<AcpInitializeResult | undefined> {
-    const child = this.options.spawn(this.options.argv, this.options.cwd)
+    let child: AcpChild
+    try {
+      child = this.options.spawn(this.options.argv, this.options.cwd)
+    } catch (error) {
+      this.childExited = true
+      this.exitedDeferred.resolve()
+      throw error
+    }
     this.child = child
     this.childExited = false
     this.childTerminated = false
@@ -222,15 +236,38 @@ export class AcpProcess {
         this.options.log?.(`acp: dropped frame: ${detail}`),
     })
     this.peer = peer
-    void child.exited.then(({ code, signal }) => {
-      this.childExited = true
-      const tail = child.stderrTail().trim().split('\n').slice(-5).join(' | ')
-      const error = new Error(
-        `agy acp exited (code=${code ?? 'null'} signal=${signal ?? 'null'})${tail ? `: ${tail}` : ''}`,
-      )
-      peer.close(error)
-      this.fail(error)
-    })
+    void child.exited.then(
+      ({ code, signal }) => {
+        this.childExited = true
+        try {
+          let tail = ''
+          try {
+            tail = child.stderrTail().trim().split('\n').slice(-5).join(' | ')
+          } catch {}
+          const error = new Error(
+            `agy acp exited (code=${code ?? 'null'} signal=${signal ?? 'null'})${tail ? `: ${tail}` : ''}`,
+          )
+          peer.close(error)
+          this.fail(error)
+        } catch {
+          // Ensure exitedDeferred always resolves and no unhandled rejection escapes.
+        } finally {
+          this.exitedDeferred.resolve()
+        }
+      },
+      (err) => {
+        this.childExited = true
+        try {
+          const error = err instanceof Error ? err : new Error(String(err))
+          peer.close(error)
+          this.fail(error)
+        } catch {
+          // Ensure exitedDeferred always resolves and no unhandled rejection escapes.
+        } finally {
+          this.exitedDeferred.resolve()
+        }
+      },
+    )
     return peer.request<AcpInitializeResult | undefined>(
       'initialize',
       {
@@ -261,7 +298,7 @@ export class AcpProcess {
     let timer: ReturnType<typeof setTimeout> | undefined
     try {
       await Promise.race([
-        child.exited.catch(() => {}),
+        this.exited,
         new Promise<void>((resolve) => {
           timer = setTimeout(resolve, timeoutMs)
           timer.unref?.()
@@ -429,7 +466,13 @@ export class AcpProcess {
     if (this.exitError !== undefined) return
     this.exitError = error
     this.listeners.clear()
-    for (const listener of this.exitListeners) listener(error)
+    for (const listener of this.exitListeners) {
+      try {
+        listener(error)
+      } catch {
+        // Ignore faulty exit observers so peer cleanup and other listeners still run.
+      }
+    }
   }
 
   private onNotification(method: string, params: unknown): void {

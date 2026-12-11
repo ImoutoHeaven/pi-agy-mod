@@ -131,18 +131,27 @@ export function streamPi(
       cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
     },
   }
+  const signal = options.signal
   void (async () => {
     try {
+      const sessionId = options.sessionId
+      const ephemeral =
+        options.disableContinuation === true ||
+        options.cacheRetention === 'none'
+      const initialTools: GenerateOptions['tools'] = getCurrentTools(
+        context.messages,
+      ).map((t) => ({
+        name: t.name,
+        description: t.description,
+        parameters: t.parameters as Record<string, unknown>,
+      }))
       let request: GenerateOptions = {
         model: model.id,
         messages: requestMessages(context.messages),
-        tools: getCurrentTools(context.messages).map((t) => ({
-          name: t.name,
-          description: t.description,
-          parameters: t.parameters as Record<string, unknown>,
-        })),
-        sessionId: options.sessionId,
-        signal: options.signal,
+        tools: initialTools,
+        sessionId,
+        signal,
+        ephemeral,
         reasoningEffort: {
           off: undefined,
           minimal: 'low',
@@ -153,69 +162,68 @@ export function streamPi(
           max: 'max',
         }[options.reasoning ?? 'off'],
       }
-      // onPayload may replace request content, but harness-owned routing/cancellation
-      // metadata (sessionId, signal) is always preserved. Omitting `tools` inherits
+      // onPayload may replace or mutate request content, but harness-owned routing/lifecycle
+      // metadata (sessionId, signal, ephemeral) is always preserved. Omitting `tools` inherits
       // the original tools; passing `tools: []` explicitly disables them.
       const replacement = await options.onPayload?.(request, model)
-      if (replacement !== undefined) {
-        if (!isRecord(replacement)) {
-          throw new LlmError(
-            'onPayload must return a payload object or undefined',
-            'INVALID_PAYLOAD',
-          )
-        }
-        const candidate = replacement
-        if (
-          typeof candidate.model !== 'string' ||
-          candidate.model.trim().length === 0
-        ) {
-          throw new LlmError(
-            'onPayload replacement must include a non-empty string model',
-            'INVALID_PAYLOAD',
-          )
-        }
-        if (!Array.isArray(candidate.messages)) {
-          throw new LlmError(
-            'onPayload replacement must include a messages array',
-            'INVALID_PAYLOAD',
-          )
-        }
-        if (candidate.tools !== undefined && !Array.isArray(candidate.tools)) {
-          throw new LlmError(
-            'onPayload replacement tools must be an array when provided',
-            'INVALID_PAYLOAD',
-          )
-        }
-        if (
-          candidate.system !== undefined &&
-          typeof candidate.system !== 'string'
-        ) {
-          throw new LlmError(
-            'onPayload replacement system must be a string when provided',
-            'INVALID_PAYLOAD',
-          )
-        }
-        if (
-          candidate.reasoningEffort !== undefined &&
-          typeof candidate.reasoningEffort !== 'string'
-        ) {
-          throw new LlmError(
-            'onPayload replacement reasoningEffort must be a string when provided',
-            'INVALID_PAYLOAD',
-          )
-        }
-        request = {
-          model: candidate.model,
-          messages: candidate.messages as GenerateOptions['messages'],
-          system: candidate.system,
-          tools:
-            candidate.tools === undefined
-              ? request.tools
-              : (candidate.tools as GenerateOptions['tools']),
-          reasoningEffort: candidate.reasoningEffort,
-          sessionId: options.sessionId,
-          signal: options.signal,
-        }
+      const candidate: unknown = replacement !== undefined ? replacement : request
+      if (!isRecord(candidate)) {
+        throw new LlmError(
+          'onPayload must return a payload object or undefined',
+          'INVALID_PAYLOAD',
+        )
+      }
+      if (
+        typeof candidate.model !== 'string' ||
+        candidate.model.trim().length === 0
+      ) {
+        throw new LlmError(
+          'onPayload replacement must include a non-empty string model',
+          'INVALID_PAYLOAD',
+        )
+      }
+      if (!Array.isArray(candidate.messages)) {
+        throw new LlmError(
+          'onPayload replacement must include a messages array',
+          'INVALID_PAYLOAD',
+        )
+      }
+      if (candidate.tools !== undefined && !Array.isArray(candidate.tools)) {
+        throw new LlmError(
+          'onPayload replacement tools must be an array when provided',
+          'INVALID_PAYLOAD',
+        )
+      }
+      if (
+        candidate.system !== undefined &&
+        typeof candidate.system !== 'string'
+      ) {
+        throw new LlmError(
+          'onPayload replacement system must be a string when provided',
+          'INVALID_PAYLOAD',
+        )
+      }
+      if (
+        candidate.reasoningEffort !== undefined &&
+        typeof candidate.reasoningEffort !== 'string'
+      ) {
+        throw new LlmError(
+          'onPayload replacement reasoningEffort must be a string when provided',
+          'INVALID_PAYLOAD',
+        )
+      }
+      request = {
+        model: candidate.model,
+        messages: candidate.messages as GenerateOptions['messages'],
+        system: candidate.system,
+        tools:
+          candidate.tools === undefined
+            ? initialTools
+            : (candidate.tools as GenerateOptions['tools']),
+        reasoningEffort: candidate.reasoningEffort,
+        sessionId,
+        signal,
+        ephemeral,
       }
       stream.push({ type: 'start', partial: message })
       let finish: Extract<StreamChunk, { type: 'finish' }> | undefined
@@ -340,7 +348,7 @@ export function streamPi(
       }
       throw new Error('ACP stream ended without a finish event')
     } catch (error) {
-      message.stopReason = options.signal?.aborted ? 'aborted' : 'error'
+      message.stopReason = signal?.aborted ? 'aborted' : 'error'
       message.errorMessage = errorMessage(
         error instanceof Error ? error.message : String(error),
         error instanceof LlmError ? error.code : undefined,

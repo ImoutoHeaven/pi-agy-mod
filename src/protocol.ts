@@ -24,6 +24,7 @@ export interface GenerateOptions {
   signal?: AbortSignal
   sessionId?: string
   reasoningEffort?: string
+  readonly ephemeral?: boolean
 }
 export interface TokenUsage {
   inputTokens: number

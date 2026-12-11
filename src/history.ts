@@ -60,11 +60,14 @@ export function textOf(content: readonly ContentBlock[]): string {
 /** Bridge protocol instructions (appended after any Pi system prompt) sent via native `session/new` systemPrompt.append. */
 export function bridgeSystemPrompt(
   system?: string,
-  options?: { hasHistory?: boolean },
+  options?: { hasHistory?: boolean; hasTools?: boolean },
 ): string {
-  const protocolLines = [
-    `Every harness tool is declared directly by name. If a tool named \`X\` is absent from your direct tool declarations, invoke it via \`${CALL_TOOL_NAME}\` with \`{"name":"X","arguments":{...}}\`. Use only these tools; pass arguments as their schemas define.`,
-  ]
+  const protocolLines: string[] = []
+  if (options?.hasTools !== false) {
+    protocolLines.push(
+      `Every harness tool is declared directly by name. If a tool named \`X\` is absent from your direct tool declarations, invoke it via \`${CALL_TOOL_NAME}\` with \`{"name":"X","arguments":{...}}\`. Use only these tools; pass arguments as their schemas define.`,
+    )
+  }
   if (options?.hasHistory !== false) {
     protocolLines.push(
       'When the opening user message contains a <conversation_history> block, treat it as the earlier part of this conversation; continue from the newest input after it without repeating completed actions.',
@@ -72,6 +75,7 @@ export function bridgeSystemPrompt(
   }
   const protocol = protocolLines.join('\n')
   const trimmed = system?.trim() ?? ''
+  if (protocol.length === 0) return trimmed
   return trimmed.length > 0 ? `${trimmed}\n\n${protocol}` : protocol
 }
 
