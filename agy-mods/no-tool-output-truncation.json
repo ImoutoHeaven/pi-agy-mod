@@ -19,7 +19,7 @@
     {
       "symbol": "google3/third_party/jetski/cortex/core/tools/tools.newMcpToolRunner",
       "match_mode": "pattern",
-      "pattern": "48 85 f6 74 08 8b 76 ?? 48 85 d2 eb 08",
+      "pattern": "48 85 ff 74 08 8b 7f ?? 48 85 d2 eb 08",
       "patch_offset": 3,
       "patch": "eb"
     },

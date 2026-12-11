@@ -13,7 +13,7 @@
       "symbol": "google3/third_party/jetski/cli/acp/server/server.(*Server).contextWindowSize",
       "match_mode": "offset",
       "offset": 0,
-      "expected": "4c 8d a4 24 ?? ?? ?? ?? 4d 3b 66 10",
+      "expected": "4c 8d 64 24 ?? 4d 3b 66 10",
       "patch": "b8 40 42 0f 00 c3"
     }
   ]

@@ -37,7 +37,7 @@ with a streamlined TypeScript ACP extension (`src/`, `index.ts`).
 3. `enable-local-plugins.json`: Short-circuits `customizations.gateKinds` to pass through the caller's `disabled` map unchanged and bypasses the Mendel `enable-agent-plugins-spec` gate in `pluginSpecVersion` and `agentPluginsSpec1Point1Enabled` so local plugins (`host-bridge`) load without `listExperiments`.
 4. `no-agent-fallback.json`: Aborts the isolated worker (`ud2`) in `server.(*Server).resolveAgentCustomization` after logging if an explicit non-default `--agent` is missing, preventing fail-open fallback to the default agent.
 5. `no-autoupdate.json`: Short-circuits `updater.triggerUpdateShared` to return `nil`.
-6. `no-builtin-tools.json`: Short-circuits `core.constructMissing[...core.Tool]` to return `(nil, nil)` and NOPs the `list_resources`/`read_resource` append jump in `tools.GetDiscoveredMcpTools`.
+6. `no-builtin-tools.json`: Short-circuits `core.constructMissing[...core.Tool]` to return `(nil, nil)` and converts the `HasEnabledTools` `je` branch in `tools.GetDiscoveredMcpTools` into an unconditional `nop; jmp` to skip appending `list_resources`/`read_resource`.
 7. `no-checkpoint.json`: Short-circuits `checkpoint.shouldCheckpoint` and `oneharness/internal/hooks/hooks.checkpointNeeded` to return `(false, nil)`.
 8. `no-customization-truncation.json`: Short-circuits `customizations.truncateLeavesFromBreakdownWithExempt` to return `nil` so the 20,000-token customization budget never marks MCP tools as `STATUS_TRUNCATED`.
 9. `no-dynamic-reminders.json`: Short-circuits `prehooks.newWorkEfficientlyReminderHook`, `prehooks.NewExplorationBudgetHook`, `prehooks.newDirectoryCustomizationsHook`, and `prehooks.newSteerFramingHook` to return `(nil, nil)`.
