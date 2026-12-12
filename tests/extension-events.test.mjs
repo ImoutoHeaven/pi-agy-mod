@@ -3854,6 +3854,89 @@ test('§6 real SessionManager multi-candidate fallback forks earlier valid check
   assert.equal(mTree.trace.newCount, 1, 'compaction invalidates pre-compaction checkpoints -> single session/new')
   await mTree.shutdown('quit')
 
+  // 5b. Real Pi SessionManager legacy public v1 multi-turn checkpoint (no anchorEntryId/projectionDigest/trajectoryDigest/knownTools)
+  //     forks S2 via inspectCommittedBranch projectedStrictKeys + multi-turn verifyDurableTurnProof, and still enforces onPayload guard.
+  const cp1LineIdx = rawLines.findIndex((line) => line.includes(`"acpSessionId":"${s1}"`))
+  assert.ok(cp1LineIdx > 0)
+  const parsedCp1Entry = JSON.parse(rawLines[cp1LineIdx])
+  const legacyV1Entry = {
+    ...parsedCp2Entry,
+    data: {
+      version: 1,
+      acpSessionId: parsedCp2Entry.data.acpSessionId,
+      lastStepIdx: parsedCp2Entry.data.lastStepIdx,
+      lastGenMetaIdx: parsedCp2Entry.data.lastGenMetaIdx,
+      lastExecMetaIdx: parsedCp2Entry.data.lastExecMetaIdx,
+      systemHash: parsedCp2Entry.data.systemHash,
+      knownIds: parsedCp2Entry.data.knownIds,
+      issuedIds: parsedCp2Entry.data.issuedIds,
+      toolsDigest: parsedCp2Entry.data.toolsDigest,
+      hasHistory: parsedCp2Entry.data.hasHistory,
+    },
+  }
+  const legacyMultiFile = join(sessionDir, 'legacy-v1-multi.jsonl')
+  writeFileSync(
+    legacyMultiFile,
+    `${rawLines
+      .map((l, i) =>
+        i === cp1LineIdx
+          ? JSON.stringify({ ...parsedCp1Entry, customType: 'ignored-meta' })
+          : i === cp2LineIdx
+            ? JSON.stringify(legacyV1Entry)
+            : l,
+      )
+      .join('\n')}\n`,
+  )
+  const smLegV1 = SessionManager.open(legacyMultiFile, sessionDir)
+  const mLegV1 = mountOnSm(smLegV1)
+  await mLegV1.handlers.get('session_start')({ reason: 'resume' }, mLegV1.ctx)
+  assert.deepEqual(
+    mLegV1.runtime.branchStates.get(smLegV1.getSessionId())?.candidates.map((c) => c.acpSessionId),
+    [s2],
+  )
+  smLegV1.appendMessage(makeUserMsg('turn 3 legacy v1', 110))
+  const resLegV1 = await mLegV1.reg
+    .streamSimple(
+      model,
+      { messages: [sysWithEcho, ...convertToLlm(smLegV1.buildSessionContext().messages)] },
+      { sessionId: smLegV1.getSessionId() },
+    )
+    .result()
+  assert.equal(resLegV1.stopReason, 'stop')
+  assert.equal(mLegV1.trace.newCount, 0, 'real Pi legacy public v1 multi-turn must fork S2 with 0 session/new')
+  assert.deepEqual(mLegV1.trace.forks, [s2])
+  const legV1Prompt = promptText(mLegV1.trace.prompts[0])
+  assert.equal(legV1Prompt.includes('turn 1'), false)
+  assert.equal(legV1Prompt.includes('turn 2'), false)
+  assert.equal(legV1Prompt.includes('<conversation_history>'), false)
+  assert.equal(legV1Prompt.includes('turn 3 legacy v1'), true)
+  await mLegV1.shutdown('quit')
+
+  // onPayload mutation of first answer vs committed projectedStrictKeys must still be rejected (no guard bypass).
+  const smLegGuard = SessionManager.open(legacyMultiFile, sessionDir)
+  const mLegGuard = mountOnSm(smLegGuard)
+  await mLegGuard.handlers.get('session_start')({ reason: 'resume' }, mLegGuard.ctx)
+  smLegGuard.appendMessage(makeUserMsg('turn 3 legacy guard', 111))
+  const llmMsgs = convertToLlm(smLegGuard.buildSessionContext().messages)
+  const firstAssistantIdx = llmMsgs.findIndex((m) => m.role === 'assistant')
+  assert.ok(firstAssistantIdx > 0)
+  const mutatedLlmMsgs = llmMsgs.map((m, idx) =>
+    idx === firstAssistantIdx
+      ? { ...m, content: [{ type: 'text', text: 'onPayload-tampered a1' }] }
+      : m,
+  )
+  const resLegGuard = await mLegGuard.reg
+    .streamSimple(
+      model,
+      { messages: [sysWithEcho, ...mutatedLlmMsgs] },
+      { sessionId: smLegGuard.getSessionId() },
+    )
+    .result()
+  assert.equal(resLegGuard.stopReason, 'stop')
+  assert.equal(mLegGuard.trace.forks.length, 0, 'onPayload mutation on a1 must not bypass projectedStrictKeys guard')
+  assert.equal(mLegGuard.trace.newCount, 1)
+  await mLegGuard.shutdown('quit')
+
   // 6. Latest cp2 (S2) DB corrupt on disk -> falls back to earlier cp1 (S1) via fork, zero session/new.
   const s2DbPath = join(home, 'agy', 'conversations', `${s2}.db`)
   rmSync(`${s2DbPath}-wal`, { force: true })

@@ -4271,7 +4271,7 @@ test('lossless multimodal replay preserves user and tool result images, partial 
     assert.deepEqual(toolReplayBlocks, [
       {
         type: 'text',
-        text: '<conversation_history>\n<user>\nsetup\n</user>\n\n<tool_call id="call-img-1" name="screenshot">\n{}\n</tool_call>\n\n<tool_result id="call-img-1">\ncaptured\n',
+        text: '<conversation_history>\n<user>\nsetup\n</user>\n\n<tool_call id="call-img-1" name="screenshot" historical="true">\n{}\n</tool_call>\n\n<tool_result id="call-img-1" historical="true">\ncaptured\n',
       },
       { type: 'image', data: 'VE9PTF9JTUc=', mimeType: 'image/webp' },
       {
@@ -6856,11 +6856,11 @@ test('v0.4 §6: maxLiveSessions=1 blocks preemption while session A closeSession
   }
 })
 
-test('v0.4 §6: prefix content key rejects unchanged-id edits, multi-turn v1 refuses self-attestation, single-turn v1 restores', async (t) => {
+test('v0.5 §2.3: prefix content key rejects unchanged-id edits, multi-turn v1 verifies contiguous segments, single-turn v1 restores', async (t) => {
   const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-s6-v1-'))
   t.after(() => rmSync(logDir, { recursive: true, force: true }))
   const logFile = join(logDir, 'prompts.jsonl')
-  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile, FAKE_AGY_REALISTIC_STEPS: '1' } })
+  const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile, FAKE_AGY_REALISTIC_STEPS: '1' } })
 
   // 1. Unchanged message.id with edited content MUST NOT match live snapshot (triggers rebuild).
   const u1 = { id: 'same-id', role: 'user', content: [{ type: 'text', text: 'original text' }] }
@@ -6882,11 +6882,11 @@ test('v0.4 §6: prefix content key rejects unchanged-id edits, multi-turn v1 ref
     }),
   )
   assert.notEqual(runtime.conversations.get('S-EDIT-ID').session.sessionId, sid1)
-  const logLines = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+  let logLines = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
   assert.match(logLines.at(-1).text, /EDITED text behind same id/)
 
-  // 2. Multi-turn v1 checkpoint (lacking trajectoryDigest) refuses self-attestation -> full rebuild;
-  //    Single-turn v1 checkpoint with REALISTIC_TRAJECTORY restores via fork!
+  // 2. Real-shaped 2 Q&A multi-turn v1 checkpoint (lacking trajectoryDigest) verifies both segments,
+  //    forks + truncates + resumes on U3 with 0 session/new and only U3 sent.
   const uV1 = { id: 'uv1', role: 'user', content: [{ type: 'text', text: 'v1 single turn' }] }
   const cV1_1 = await collect(
     runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-V1-MULTI', system: 'Sys.', messages: [uV1] }),
@@ -6908,10 +6908,29 @@ test('v0.4 §6: prefix content key rejects unchanged-id edits, multi-turn v1 ref
   const cpMultiV1 = runtime.captureCheckpoint('S-V1-MULTI')
   assert.ok(cpMultiV1 && cpMultiV1.trajectoryDigest === undefined)
 
-  await runtime.resetConversation('S-V1-MULTI', { preserveArtifacts: true })
-  runtime.stageCheckpoint('S-V1-MULTI', cpMultiV1)
+  // Advance Turn 3 on the same session so source DB has extra steps past cpMultiV1.lastStepIdx (exercises fork+truncate+resume).
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-V1-MULTI',
+      system: 'Sys.',
+      messages: [
+        uV1,
+        aV1_1,
+        uV1_2,
+        aV1_2,
+        { id: 'uv-extra-3', role: 'user', content: [{ type: 'text', text: 'v1 third turn on branch' }] },
+      ],
+    }),
+  )
+
+  const newSpy = t.mock.method(AcpProcess.prototype, 'newSession')
   const forkSpy = t.mock.method(AcpProcess.prototype, 'forkSession')
+  const resumeSpy = t.mock.method(AcpProcess.prototype, 'resumeSession')
   try {
+    // Positive: 2 Q&A v1 -> U3 => 0 new, 1 fork + 1 resume, only U3 sent.
+    await runtime.resetConversation('S-V1-MULTI', { preserveArtifacts: true })
+    stageAnchoredCheckpoint(runtime, 'S-V1-MULTI', cpMultiV1, [uV1, aV1_1, uV1_2, aV1_2])
     await collect(
       runtime.stream({
         model: 'gemini-4-argon',
@@ -6920,11 +6939,81 @@ test('v0.4 §6: prefix content key rejects unchanged-id edits, multi-turn v1 ref
         messages: [uV1, aV1_1, uV1_2, aV1_2, { id: 'uv3', role: 'user', content: [{ type: 'text', text: 'after multi v1' }] }],
       }),
     )
-    assert.equal(forkSpy.mock.callCount(), 0, 'multi-turn v1 without trajectoryDigest must not self-attest')
+    assert.equal(newSpy.mock.callCount(), 0, '2 Q&A v1 -> U3 must not call session/new')
+    assert.equal(forkSpy.mock.callCount(), 1, '2 Q&A v1 -> U3 must fork')
+    assert.equal(resumeSpy.mock.callCount(), 1, '2 Q&A v1 -> U3 with trailing DB steps must truncate and resume')
+    logLines = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    assert.equal(logLines.at(-1).text, 'after multi v1')
+    assert.equal(logLines.at(-1).text.includes('<conversation_history>'), false)
 
-    // Single-turn v1 DOES verify via verifyDurableTurnProof and fork!
+    // Negative 1a (onPayload guard): First answer A1 mutated in payload vs committed projectedStrictKeys -> rejected, 0 fork.
+    newSpy.mock.resetCalls()
+    forkSpy.mock.resetCalls()
+    resumeSpy.mock.resetCalls()
+    const aV1_1Edited = { ...aV1_1, content: [{ type: 'text', text: 'EDITED first answer' }] }
     await runtime.resetConversation('S-V1-MULTI', { preserveArtifacts: true })
-    runtime.stageCheckpoint('S-V1-MULTI', cpSingleV1)
+    stageAnchoredCheckpoint(runtime, 'S-V1-MULTI', cpMultiV1, [uV1, aV1_1, uV1_2, aV1_2])
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-V1-MULTI',
+        system: 'Sys.',
+        messages: [uV1, aV1_1Edited, uV1_2, aV1_2, { id: 'uv3-edit', role: 'user', content: [{ type: 'text', text: 'after edited a1' }] }],
+      }),
+    )
+    assert.equal(forkSpy.mock.callCount(), 0, 'onPayload-edited first answer must reject multi-turn v1 reuse')
+    assert.equal(newSpy.mock.callCount(), 1, 'onPayload-edited first answer must fall back to session/new')
+
+    // Negative 1b (durable proof): Committed first answer A1 edited (same id/own-assistant key & matching committedStrictKeys) -> verifyDurableTurnProof rejects, 0 fork.
+    newSpy.mock.resetCalls()
+    forkSpy.mock.resetCalls()
+    resumeSpy.mock.resetCalls()
+    await runtime.resetConversation('S-V1-MULTI', { preserveArtifacts: true })
+    stageAnchoredCheckpoint(runtime, 'S-V1-MULTI', cpMultiV1, [uV1, aV1_1Edited, uV1_2, aV1_2])
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-V1-MULTI',
+        system: 'Sys.',
+        messages: [uV1, aV1_1Edited, uV1_2, aV1_2, { id: 'uv3-edit-committed', role: 'user', content: [{ type: 'text', text: 'after committed edited a1' }] }],
+      }),
+    )
+    assert.equal(forkSpy.mock.callCount(), 0, 'committed-edited first answer must fail durable proof and reject reuse')
+    assert.equal(newSpy.mock.callCount(), 1)
+
+    // Negative 2: Extra step inside source DB before cpMultiV1.lastStepIdx -> rejected, 0 fork.
+    newSpy.mock.resetCalls()
+    forkSpy.mock.resetCalls()
+    resumeSpy.mock.resetCalls()
+    const multiDb = new DatabaseSync(join(home, 'agy', 'conversations', `${cpMultiV1.acpSessionId}.db`))
+    try {
+      multiDb.prepare('DELETE FROM steps WHERE idx > ?').run(cpMultiV1.lastStepIdx)
+      const row = multiDb.prepare('SELECT metadata, step_payload FROM steps WHERE idx = ?').get(cpMultiV1.lastStepIdx)
+      multiDb
+        .prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, 3, 0, ?, ?)')
+        .run(cpMultiV1.lastStepIdx + 1, row.metadata, row.step_payload)
+    } finally {
+      multiDb.close()
+    }
+    await runtime.resetConversation('S-V1-MULTI', { preserveArtifacts: true })
+    stageAnchoredCheckpoint(runtime, 'S-V1-MULTI', { ...cpMultiV1, lastStepIdx: cpMultiV1.lastStepIdx + 1 }, [uV1, aV1_1, uV1_2, aV1_2])
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-V1-MULTI',
+        system: 'Sys.',
+        messages: [uV1, aV1_1, uV1_2, aV1_2, { id: 'uv3-extra', role: 'user', content: [{ type: 'text', text: 'after extra step' }] }],
+      }),
+    )
+    assert.equal(forkSpy.mock.callCount(), 0, 'extra step in DB must reject multi-turn v1 reuse')
+    assert.equal(newSpy.mock.callCount(), 1)
+
+    // Single-turn v1 STILL verifies via verifyDurableTurnProof and forks+resumes!
+    newSpy.mock.resetCalls()
+    forkSpy.mock.resetCalls()
+    resumeSpy.mock.resetCalls()
+    await runtime.resetConversation('S-V1-MULTI', { preserveArtifacts: true })
+    stageAnchoredCheckpoint(runtime, 'S-V1-MULTI', cpSingleV1, [uV1, aV1_1])
     await collect(
       runtime.stream({
         model: 'gemini-4-argon',
@@ -6933,8 +7022,172 @@ test('v0.4 §6: prefix content key rejects unchanged-id edits, multi-turn v1 ref
         messages: [uV1, aV1_1, { id: 'uv2b', role: 'user', content: [{ type: 'text', text: 'after single v1' }] }],
       }),
     )
+    assert.equal(newSpy.mock.callCount(), 0)
     assert.equal(forkSpy.mock.callCount(), 1, 'single-turn v1 must verify via verifyDurableTurnProof and fork')
+    assert.equal(resumeSpy.mock.callCount(), 1)
+    logLines = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    assert.equal(logLines.at(-1).text, 'after single v1')
   } finally {
+    newSpy.mock.restore()
+    forkSpy.mock.restore()
+    resumeSpy.mock.restore()
+  }
+})
+
+test('v0.5 §2.3: multi-turn v1 proves tool rounds and rejects hasHistory, schema delta, mixed media, and external assistant', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-s6-v1-tools-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logFile = join(logDir, 'prompts.jsonl')
+  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile, FAKE_AGY_REALISTIC_STEPS: '1' } })
+  const tools = [{ name: 'bash', description: 'Run', parameters: { type: 'object', properties: { cmd: { type: 'string' } } } }]
+
+  // Turn 1: user -> tool call -> tool result -> answer A1.
+  const u1 = { id: 'vt1', role: 'user', content: [{ type: 'text', text: 'INPLACE_CALL bash {"cmd":"echo"}' }] }
+  const step1 = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-V1-TOOLS', system: 'Sys.', tools, messages: [u1] }),
+  )
+  const callBlock = step1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  assert.ok(callBlock)
+  const aCall = { id: 'vt-acall', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [callBlock] }
+  const tRes = { id: 'vt-tr', role: 'tool', toolCallId: callBlock.id, isError: false, content: [{ type: 'text', text: 'ok' }] }
+  const step1Done = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-V1-TOOLS', system: 'Sys.', tools, messages: [u1, aCall, tRes] }),
+  )
+  const a1 = makeOwnAssistant('vt-a1', step1Done)
+
+  // Turn 2: plain Q&A -> capture legacy v1 checkpoint (no trajectoryDigest, no knownTools).
+  const u2 = { id: 'vt2', role: 'user', content: [{ type: 'text', text: 'follow up after tool' }] }
+  const step2Done = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-V1-TOOLS', system: 'Sys.', tools, messages: [u1, aCall, tRes, a1, u2] }),
+  )
+  const a2 = makeOwnAssistant('vt-a2', step2Done)
+  const cpToolsV1 = { ...runtime.captureCheckpoint('S-V1-TOOLS'), knownTools: undefined }
+  assert.ok(cpToolsV1 && cpToolsV1.trajectoryDigest === undefined)
+
+  const newSpy = t.mock.method(AcpProcess.prototype, 'newSession')
+  const forkSpy = t.mock.method(AcpProcess.prototype, 'forkSession')
+  try {
+    // 1. Positive: 2-turn v1 with Turn 1 tool call/result + Turn 2 plain Q&A -> U3 forks with 0 new and sends only U3.
+    await runtime.resetConversation('S-V1-TOOLS', { preserveArtifacts: true })
+    stageAnchoredCheckpoint(runtime, 'S-V1-TOOLS', cpToolsV1, [u1, aCall, tRes, a1, u2, a2])
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-V1-TOOLS',
+        system: 'Sys.',
+        tools,
+        messages: [u1, aCall, tRes, a1, u2, a2, { id: 'vt3', role: 'user', content: [{ type: 'text', text: 'turn 3' }] }],
+      }),
+    )
+    assert.equal(newSpy.mock.callCount(), 0)
+    assert.equal(forkSpy.mock.callCount(), 1)
+    const logLines = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    assert.equal(logLines.at(-1).text, 'turn 3')
+
+    // 2. Reject hasHistory: true on multi-turn v1 (ambiguous old history).
+    newSpy.mock.resetCalls()
+    forkSpy.mock.resetCalls()
+    await runtime.resetConversation('S-V1-TOOLS', { preserveArtifacts: true })
+    stageAnchoredCheckpoint(runtime, 'S-V1-TOOLS', { ...cpToolsV1, hasHistory: true }, [u1, aCall, tRes, a1, u2, a2])
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-V1-TOOLS',
+        system: 'Sys.',
+        tools,
+        messages: [u1, aCall, tRes, a1, u2, a2, { id: 'vt3-hist', role: 'user', content: [{ type: 'text', text: 't3 hist' }] }],
+      }),
+    )
+    assert.equal(forkSpy.mock.callCount(), 0)
+    assert.equal(newSpy.mock.callCount(), 1)
+
+    // 3. Reject unsupported schema delta: Turn 2 tool delta changes knownTools and injects <harness_tool_update>.
+    const uDelta1 = { id: 'vd1', role: 'user', content: [{ type: 'text', text: 'delta t1' }] }
+    const d1 = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-V1-DELTA', system: 'Sys.', tools, messages: [uDelta1] }),
+    )
+    const ad1 = makeOwnAssistant('vad1', d1)
+    const uDelta2 = { id: 'vd2', role: 'user', content: [{ type: 'text', text: 'delta t2 disable tools' }] }
+    const d2 = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-V1-DELTA', system: 'Sys.', tools: [], messages: [uDelta1, ad1, uDelta2] }),
+    )
+    const ad2 = makeOwnAssistant('vad2', d2)
+    const cpDeltaV1 = runtime.captureCheckpoint('S-V1-DELTA')
+    assert.ok(cpDeltaV1 && cpDeltaV1.trajectoryDigest === undefined)
+    newSpy.mock.resetCalls()
+    forkSpy.mock.resetCalls()
+    await runtime.resetConversation('S-V1-DELTA', { preserveArtifacts: true })
+    stageAnchoredCheckpoint(runtime, 'S-V1-DELTA', cpDeltaV1, [uDelta1, ad1, uDelta2, ad2])
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-V1-DELTA',
+        system: 'Sys.',
+        tools: [],
+        messages: [uDelta1, ad1, uDelta2, ad2, { id: 'vd3', role: 'user', content: [{ type: 'text', text: 'delta t3' }] }],
+      }),
+    )
+    assert.equal(forkSpy.mock.callCount(), 0, 'multi-turn v1 with tool schema delta must be rejected')
+    assert.equal(newSpy.mock.callCount(), 1)
+
+    // 4. Reject mixed text+image user input and external assistant in multi-turn v1.
+    const uMix1 = {
+      id: 'vm1',
+      role: 'user',
+      content: [
+        { type: 'text', text: 'look' },
+        { type: 'image', data: 'QUJD', mimeType: 'image/png' },
+      ],
+    }
+    const m1 = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-V1-MIX', system: 'Sys.', messages: [uMix1] }),
+    )
+    const am1 = makeOwnAssistant('vam1', m1)
+    const uMix2 = { id: 'vm2', role: 'user', content: [{ type: 'text', text: 'turn 2' }] }
+    const m2 = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-V1-MIX', system: 'Sys.', messages: [uMix1, am1, uMix2] }),
+    )
+    const am2 = makeOwnAssistant('vam2', m2)
+    const cpMixV1 = runtime.captureCheckpoint('S-V1-MIX')
+    newSpy.mock.resetCalls()
+    forkSpy.mock.resetCalls()
+    await runtime.resetConversation('S-V1-MIX', { preserveArtifacts: true })
+    stageAnchoredCheckpoint(runtime, 'S-V1-MIX', cpMixV1, [uMix1, am1, uMix2, am2])
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-V1-MIX',
+        system: 'Sys.',
+        messages: [uMix1, am1, uMix2, am2, { id: 'vm3', role: 'user', content: [{ type: 'text', text: 't3 mix' }] }],
+      }),
+    )
+    assert.equal(forkSpy.mock.callCount(), 0, 'mixed text+image input must reject multi-turn v1')
+    assert.equal(newSpy.mock.callCount(), 1)
+
+    // External assistant on Turn 1 (even if knownIds constructed to match) must be rejected.
+    const extA1 = { id: 'ext-a1', role: 'assistant', source: { kind: 'model', provider: 'other-provider' }, content: [{ type: 'text', text: 'ext' }] }
+    const extKnownIds = [
+      messagePrefixKey(u1, 0, 'antigravity-acp'),
+      messagePrefixKey(extA1, 1, 'antigravity-acp'),
+      messagePrefixKey(u2, 2, 'antigravity-acp'),
+    ]
+    newSpy.mock.resetCalls()
+    forkSpy.mock.resetCalls()
+    await runtime.resetConversation('S-V1-TOOLS', { preserveArtifacts: true })
+    stageAnchoredCheckpoint(runtime, 'S-V1-TOOLS', { ...cpToolsV1, knownIds: extKnownIds }, [u1, extA1, u2, a2])
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-V1-TOOLS',
+        system: 'Sys.',
+        tools,
+        messages: [u1, extA1, u2, a2, { id: 'vt3-ext', role: 'user', content: [{ type: 'text', text: 't3 ext' }] }],
+      }),
+    )
+    assert.equal(forkSpy.mock.callCount(), 0, 'external assistant in prefix must reject multi-turn v1')
+    assert.equal(newSpy.mock.callCount(), 1)
+  } finally {
+    newSpy.mock.restore()
     forkSpy.mock.restore()
   }
 })
@@ -7665,6 +7918,126 @@ test('CP3b #185, #183, #239: retained same-provider partial allows capture & rem
   const combinedWarns = warnLogs.join('\n')
   assert.match(combinedWarns, /recovery: path=fresh_new reason=recovery_failed/)
   assert.equal(combinedWarns.includes('SECRET_CREDENTIAL_999'), false)
+
+  // 3. §5.5 telemetry: isolating session A must NOT mislabel independent conversation B as explicit_isolation;
+  //    distinguishes explicit_isolation, initial_open, projection_changed, ephemeral, and logs bounded sanitized reasons on fallback.
+  warnLogs.length = 0
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-ISO-TELEM-A',
+      system: 'Sys.',
+      messages: [{ id: 'ua1', role: 'user', content: [{ type: 'text', text: 'iso A' }] }],
+    }),
+  )
+  const convIsoA = runtime.conversations.get('S-ISO-TELEM-A')
+  const sidIsoA = convIsoA.session.sessionId
+  convIsoA.session.process.onNotification('session/update', {
+    sessionId: sidIsoA,
+    update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'LATE_ISO_A' } },
+  })
+  // Clear in-memory lastCleanCheckpoint so A rebuilds via fresh_new with explicit_isolation.
+  convIsoA.lastCleanCheckpoint = undefined
+  convIsoA.lastCleanSnapshot = undefined
+  warnLogs.length = 0
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-ISO-TELEM-A',
+      system: 'Sys.',
+      messages: [{ id: 'ua1', role: 'user', content: [{ type: 'text', text: 'iso A' }] }, { id: 'ua2', role: 'user', content: [{ type: 'text', text: 'iso A retry' }] }],
+    }),
+  )
+  assert.match(warnLogs.join('\n'), /recovery: path=fresh_new reason=explicit_isolation/)
+
+  // Independent conversation B after A isolation -> initial_open, then projection_changed on system change, then ephemeral.
+  warnLogs.length = 0
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-INDEP-TELEM-B',
+      system: 'Sys. v1',
+      messages: [{ id: 'ub1', role: 'user', content: [{ type: 'text', text: 'indep B' }] }],
+    }),
+  )
+  assert.match(warnLogs.join('\n'), /recovery: path=fresh_new reason=initial_open/)
+
+  warnLogs.length = 0
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-INDEP-TELEM-B',
+      system: 'Sys. v2',
+      messages: [{ id: 'ub1', role: 'user', content: [{ type: 'text', text: 'indep B' }] }],
+    }),
+  )
+  assert.match(warnLogs.join('\n'), /recovery: path=fresh_new reason=projection_changed/)
+
+  warnLogs.length = 0
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      ephemeral: true,
+      tools: [],
+      messages: [{ id: 'ue1', role: 'user', content: [{ type: 'text', text: 'ephemeral telemetry' }] }],
+    }),
+  )
+  assert.match(warnLogs.join('\n'), /recovery: path=fresh_new reason=ephemeral/)
+
+  // Successful fallback after an eliminated candidate logs bounded sanitized reason categories without secret leaks.
+  const u1Fb = { id: 'u1fb', role: 'user', content: [{ type: 'text', text: 't1 fb' }] }
+  const c1Fb = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-FB-SRC', system: 'Sys.', messages: [u1Fb] }),
+  )
+  const a1Fb = makeOwnAssistant('a1-fb', c1Fb)
+  const cpFbShort = captureAnchoredCheckpoint(runtime, 'S-FB-SRC', [u1Fb], 'a1-fb', a1Fb)
+  assert.ok(cpFbShort)
+  const u2Fb = { id: 'u2fb', role: 'user', content: [{ type: 'text', text: 't2 fb' }] }
+  const c2Fb = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-FB-SRC-2', system: 'Sys.', messages: [u1Fb, a1Fb, u2Fb] }),
+  )
+  const a2Fb = makeOwnAssistant('a2-fb', c2Fb)
+  const cpFbLong = captureAnchoredCheckpoint(runtime, 'S-FB-SRC-2', [u1Fb, a1Fb, u2Fb], 'a2-fb', a2Fb)
+  assert.ok(cpFbLong)
+  assert.notEqual(cpFbLong.acpSessionId, cpFbShort.acpSessionId)
+  await runtime.resetConversation('S-FB-SRC', { preserveArtifacts: true })
+  await runtime.resetConversation('S-FB-SRC-2', { preserveArtifacts: true })
+
+  runtime.syncBranchState('S-FB-FALLBACK', {
+    sessionId: 'S-FB-FALLBACK',
+    leafId: null,
+    branchEntryIds: [],
+    committedToolCallIds: new Set(),
+    completedToolCallIds: new Set(),
+    pendingToolCallIds: new Set(),
+    projectedToolCallIds: new Set(),
+    projectedToolResultIds: new Set(),
+    projectedStrictKeys: [u1Fb, a1Fb, u2Fb, a2Fb].map((m) => prefixContentKey(m, 'antigravity-acp', 'strict')),
+    candidates: [cpFbShort, cpFbLong],
+  })
+  const origForkFallback = AcpProcess.prototype.forkSession
+  const forkFallbackHook = t.mock.method(AcpProcess.prototype, 'forkSession', async function (params, listener, timeout) {
+    if (params.sessionId === cpFbLong.acpSessionId) {
+      throw new Error('upstream leaked SECRET_FALLBACK_TOKEN_777 and prompt params')
+    }
+    return origForkFallback.call(this, params, listener, timeout)
+  })
+  warnLogs.length = 0
+  try {
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-FB-FALLBACK',
+        system: 'Sys.',
+        messages: [u1Fb, a1Fb, u2Fb, a2Fb, { id: 'u4d', role: 'user', content: [{ type: 'text', text: 't4d fallback' }] }],
+      }),
+    )
+  } finally {
+    forkFallbackHook.mock.restore()
+  }
+  const fallbackWarns = warnLogs.join('\n')
+  assert.match(fallbackWarns, /recovery: path=branch_checkpoint .* eliminated=1 reasons=\[[^\]\s]+:unknown_error\]/)
+  assert.equal(fallbackWarns.includes('SECRET_FALLBACK_TOKEN_777'), false)
 })
 
 test('CP3b §4: actual ACP disconnect while parked halts permanently via streamPi when results missing, surfaces transient error when results present, and recovers cleanly on next turn', async (t) => {
@@ -11640,4 +12013,177 @@ test('CP3b r3 (#314): non-steered parked batch followed by max_tokens continuati
   assert.equal(pNeg2.at(-1)?.reason.kind, 'stop')
   assert.equal(rNeg.conversations.get('S-MAXTOK-NEG').liveDirty, true, 'stray unproved row in continuation must block clean advancement')
   assert.equal(rNeg.captureCheckpoint('S-MAXTOK-NEG'), undefined)
+})
+
+test('CP4 #335.2: non-clean completed paths (length/refusal/no-15) promote verified tool snapshot and keep unproved rows unpromoted', async (t) => {
+  const { PassThrough } = await import('node:stream')
+  const { DatabaseSync } = await import('node:sqlite')
+  const { mkdirSync } = await import('node:fs')
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-nonclean-comp-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logFile = join(logDir, 'prompts.jsonl')
+
+  const tools = [{ name: 'bash', description: 'Run', parameters: { type: 'object' } }]
+
+  // 1. MAXTOK with longDecodeContinuations=0 (length) and STOP refusal both promote verifiedToolSnapshot and avoid replay on next turn.
+  for (const variant of [
+    { sidKey: 'S-LEN0', prompt: 'INPLACE_CALL bash {"cmd":"len0"}\nMAXTOK', longDecodeContinuations: 0, expectReason: 'max-tokens', prefixMarker: 'len0', partialText: 'part-one' },
+    { sidKey: 'S-REFUSAL', prompt: 'INPLACE_CALL bash {"cmd":"ref"}\nSAY refused\nSTOP refusal', longDecodeContinuations: 3, expectReason: 'stop', prefixMarker: 'INPLACE_CALL bash {"cmd":"ref"}', partialText: 'refused' },
+  ]) {
+    const { runtime } = makeRuntime(t, {
+      config: { longDecodeContinuations: variant.longDecodeContinuations },
+      env: { FAKE_AGY_LOG: logFile, FAKE_AGY_REALISTIC_STEPS: '1' },
+    })
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: variant.prompt }] }
+    const r1a = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: variant.sidKey, system: 'Sys.', tools, messages: [u1] }),
+    )
+    const tc1 = r1a.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    assert.ok(tc1)
+    const conv = runtime.conversations.get(variant.sidKey)
+    const sid = conv.session.sessionId
+    const msgs1b = [
+      u1,
+      { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tc1] },
+      { id: 'tr1', role: 'tool', toolCallId: tc1.id, content: [{ type: 'text', text: 'TOOL_OUT' }] },
+    ]
+    const r1b = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: variant.sidKey, system: 'Sys.', tools, messages: msgs1b }),
+    )
+    assert.equal(r1b.at(-1)?.reason.kind, variant.expectReason)
+    assert.equal(conv.liveDirty, true, `${variant.sidKey}: non-clean completed must keep liveDirty=true`)
+    assert.equal(runtime.captureCheckpoint(variant.sidKey), undefined, `${variant.sidKey}: must not publish clean checkpoint`)
+    assert.equal(conv.verifiedToolSnapshot?.prefixKeys?.length, 3, `${variant.sidKey}: must promote verifiedToolSnapshot`)
+    assert.equal(conv.verifiedToolSnapshot?.cursors?.lastStepIdx, 2, `${variant.sidKey}: snapshot must stop at verified 132`)
+
+    const r2 = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: variant.sidKey,
+        system: 'Sys.',
+        tools,
+        messages: [...msgs1b, makeOwnAssistant('a2', r1b), { id: 'u2', role: 'user', content: [{ type: 'text', text: 'SAY follow_ok' }] }],
+      }),
+    )
+    assert.equal(r2.at(-1)?.reason.kind, 'stop')
+    assert.equal(conv.session?.sessionId, sid)
+    const prompts = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    assert.equal(prompts.at(-1).text.includes(variant.prefixMarker), false, `${variant.sidKey}: proven user prompt stays in prefix`)
+    assert.equal(prompts.at(-1).text.includes('TOOL_OUT'), false, `${variant.sidKey}: proven tool output stays in prefix`)
+    assert.equal(prompts.at(-1).text.includes(variant.partialText), true, `${variant.sidKey}: uncovered partial stays in delta tail`)
+  }
+
+  // 2. Unproved 132 (status=9) on SAY partial + STOP end_turn must NOT promote verifiedToolSnapshot.
+  const homeUnp = mkdtempSync(join(tmpdir(), 'pi-agy-nonclean-unp-'))
+  const openDbs = []
+  const varint = (n) => {
+    const out = []
+    let v = BigInt(n)
+    while (v >= 0x80n) {
+      out.push(Number((v & 0x7fn) | 0x80n))
+      v >>= 7n
+    }
+    out.push(Number(v))
+    return Buffer.from(out)
+  }
+  const strField = (num, text) => {
+    const b = Buffer.from(text, 'utf8')
+    return Buffer.concat([varint((num << 3) | 2), varint(b.length), b])
+  }
+  const bytesField = (num, buf) => Buffer.concat([varint((num << 3) | 2), varint(buf.length), buf])
+  const varintField = (num, val) => Buffer.concat([varint((num << 3) | 0), varint(val)])
+  const chatCall = (tc) => Buffer.concat([strField(1, tc.id), strField(2, tc.name), strField(3, tc.argumentsJson)])
+  const stepMeta = (execId, tc) => Buffer.concat([...(tc ? [bytesField(4, chatCall(tc))] : []), strField(12, execId)])
+  const planner15 = (text, sr, toolCalls = []) =>
+    Buffer.concat([...(text ? [strField(1, text)] : []), ...toolCalls.map((tc) => bytesField(7, chatCall(tc))), varintField(12, sr)])
+  const genericCall = (id, name) =>
+    bytesField(3, Buffer.concat([strField(1, id), bytesField(6, Buffer.concat([strField(1, name), strField(2, 'host'), bytesField(3, Buffer.alloc(0))]))]))
+
+  const rUnp = new AntigravityRuntime({
+    config: { ...DEFAULT_CONFIG, command: fakeAgy, home: homeUnp, requireDoorstop: false, parkSettleMs: 30 },
+    spawnAcp: () => {
+      const stdin = new PassThrough()
+      const stdout = new PassThrough()
+      const exited = Promise.withResolvers()
+      const sid = 's-unp-nonclean'
+      let db
+      let sIdx = 0
+      let mcp = null
+      const terminate = () => {
+        for (const d of openDbs) { try { d.close() } catch {} }
+        stdin.destroy()
+        stdout.end()
+        exited.resolve({ code: 0, signal: null })
+      }
+      stdin.on('data', (chunk) => {
+        for (const line of String(chunk).split('\n').filter(Boolean)) {
+          const req = JSON.parse(line)
+          if (req.method === 'initialize') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentInfo: { name: 'fake', version: '1.5.29' } } })}\n`)
+          } else if (req.method === 'session/new') {
+            mcp = req.params.mcpServers?.[0] ?? null
+            const convDir = join(homeUnp, 'agy', 'conversations')
+            mkdirSync(convDir, { recursive: true })
+            db = new DatabaseSync(join(convDir, `${sid}.db`))
+            openDbs.push(db)
+            db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, has_subtrajectory INTEGER NOT NULL DEFAULT 0, metadata BLOB, error_details BLOB, task_details BLOB, step_payload BLOB); CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL, size INTEGER NOT NULL DEFAULT 0); CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);')
+            sIdx = 0
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: sid, configOptions: [] } })}\n`)
+          } else if (req.method === 'session/set_config_option') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { configOptions: [] } })}\n`)
+          } else if (req.method === 'session/prompt') {
+            const text = req.params.prompt.filter((b) => b.type === 'text').map((b) => b.text).join('')
+            const tc = { id: 'agy-unp1', name: 'bash', argumentsJson: '{}' }
+            db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 14, 3, 0, ?, ?)').run(sIdx++, stepMeta('exec-1'), strField(1, text))
+            db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, 3, 0, ?, ?)').run(sIdx++, stepMeta('exec-1'), planner15(undefined, 2, [tc]))
+            db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 132, 9, 0, ?, ?)').run(sIdx++, stepMeta('exec-1', tc), genericCall(tc.id, 'bash'))
+            const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }
+            for (const h of mcp?.headers ?? []) headers[h.name.toLowerCase()] = h.value
+            void fetch(mcp.url, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'bash', arguments: {}, _meta: { 'antigravity.google/conversation_id': sid } } }),
+            }).then(async (res) => {
+              await res.text()
+              // Leave 132 status=9 unproved and return end_turn without final 15.
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'partial' } } } })}\n`)
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } })}\n`)
+            }).catch(() => {})
+          } else if (req.method === 'session/close') {
+            db?.close()
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: {} })}\n`)
+          }
+        }
+      })
+      return { stdin, stdout, exited: exited.promise, terminate, stderrTail: () => '' }
+    },
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+    log: { info() {}, warn() {} },
+    onModelsChanged() {},
+  })
+  t.after(async () => {
+    await rUnp.dispose()
+    rmSync(homeUnp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  })
+
+  const uUnp = { id: 'uunp', role: 'user', content: [{ type: 'text', text: 'run' }] }
+  const rU1 = await collect(rUnp.stream({ model: 'gemini-4-argon', sessionId: 'S-UNP-NC', tools, messages: [uUnp] }))
+  const tcUnp = rU1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  const rU2 = await collect(
+    rUnp.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-UNP-NC',
+      tools,
+      messages: [
+        uUnp,
+        { id: 'aunp', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tcUnp] },
+        { id: 'trunp', role: 'tool', toolCallId: tcUnp.id, content: [{ type: 'text', text: 'OK' }] },
+      ],
+    }),
+  )
+  assert.equal(rU2.at(-1)?.reason.kind, 'stop')
+  const convUnp = rUnp.conversations.get('S-UNP-NC')
+  assert.equal(convUnp.liveDirty, true)
+  assert.equal(convUnp.verifiedToolSnapshot, undefined, 'unproved 132 must never promote verifiedToolSnapshot')
+  assert.equal(rUnp.captureCheckpoint('S-UNP-NC'), undefined)
 })

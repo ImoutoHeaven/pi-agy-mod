@@ -35,7 +35,9 @@ import { requestMessages } from './pi-stream.ts'
 import type { ContentBlock, RequestMessage } from './protocol.ts'
 import {
   parseSessionCheckpoint,
+  parseSessionRecoveryRef,
   type SessionCheckpoint,
+  type SessionRecoveryRef,
 } from './runtime.ts'
 import {
   digest,
@@ -46,6 +48,7 @@ import {
 } from './util.ts'
 
 export const CHECKPOINT_ENTRY_TYPE = 'pi-agy-checkpoint'
+export const RECOVERY_REF_ENTRY_TYPE = 'pi-agy-recovery-ref'
 
 const MAX_FORK_PARENT_BYTES = 32 * 1024 * 1024
 const BOUNDARY_REWRITE_TYPES = new Set(['compaction', 'context_edit'])
@@ -102,6 +105,7 @@ export interface CommittedBranchState {
   readonly projectedToolResultIds: ReadonlySet<string>
   readonly projectedStrictKeys?: readonly string[]
   readonly candidates: readonly SessionCheckpoint[]
+  readonly recoveryRefs?: readonly SessionRecoveryRef[]
 }
 
 export interface CheckpointAnchorEvidence {
@@ -114,6 +118,15 @@ export interface CheckpointAnchorEvidence {
   readonly anchorHasImage?: boolean
 }
 
+export interface ToolAnchorEvidence {
+  readonly anchorEntryId: string
+  readonly leafId: string | null
+  readonly compactionId?: string
+  readonly coveredCount: number
+  readonly prefixIds: readonly string[]
+  readonly branchPayloadDigest: string
+}
+
 export interface RetainedForkCandidate {
   readonly anchorEntryId: string
   readonly cp: SessionCheckpoint
@@ -122,7 +135,9 @@ export interface RetainedForkCandidate {
 export interface BranchInspection {
   readonly state: CommittedBranchState
   readonly candidates: readonly SessionCheckpoint[]
+  readonly recoveryRefs: readonly SessionRecoveryRef[]
   readonly anchorEvidence?: CheckpointAnchorEvidence
+  readonly toolAnchors: readonly ToolAnchorEvidence[]
   readonly latestRewriteId?: string
   readonly hasRewriteAfterLastAssistant: boolean
   readonly retainedForkCandidates: readonly RetainedForkCandidate[]
@@ -290,10 +305,17 @@ interface AnchorSnapshot {
   readonly anchorHasImage: boolean
 }
 
+interface ToolAnchorSnapshot {
+  readonly prefixCount: number
+  readonly branchPayloadDigest: string
+}
+
 interface LinearProjectionScan {
   readonly sharedPrefixIds: readonly string[]
   readonly projectedStrictKeys: readonly string[]
+  readonly strictPrefixIds: readonly string[]
   readonly anchorSnapshots: ReadonlyMap<string, AnchorSnapshot>
+  readonly toolAnchorSnapshots: ReadonlyMap<string, ToolAnchorSnapshot>
   readonly lastProjectedEntryId: string | undefined
   readonly projectedToolCallIds: ReadonlySet<string>
   readonly projectedToolResultIds: ReadonlySet<string>
@@ -369,9 +391,12 @@ function scanProjectionLinear(
 ): LinearProjectionScan {
   const sharedPrefixIds: string[] = []
   const projectedStrictKeys: string[] = []
+  const strictPrefixIds: string[] = []
   const anchorSnapshots = new Map<string, AnchorSnapshot>()
+  const toolAnchorSnapshots = new Map<string, ToolAnchorSnapshot>()
   const projectedTools = new ToolBatchTracker()
   const hasher = new BranchPayloadHasher()
+  const strictHasher = new BranchPayloadHasher()
 
   let seenNonSystem = false
   let pendingOrder: string[] | undefined
@@ -458,6 +483,7 @@ function scanProjectionLinear(
     }
 
     for (const m of reqMsgs) {
+      let completedToolAnchorDigest: string | undefined
       if (!pairingError) {
         if (m.role === 'tool') {
           if (
@@ -471,6 +497,16 @@ function scanProjectionLinear(
             if (pendingCursor === pendingOrder.length) {
               pendingOrder = undefined
               pendingCursor = 0
+              if (
+                sourceEntry.type === 'message' &&
+                sourceEntry.message?.role === 'toolResult' &&
+                typeof sourceEntry.id === 'string' &&
+                sourceEntry.id.length > 0 &&
+                !editedEntryIds.has(sourceEntry.id) &&
+                reqMsgs.length === 1
+              ) {
+                completedToolAnchorDigest = strictHasher.digestWithAnchor(m, provider, false)
+              }
             }
           }
         } else {
@@ -494,14 +530,24 @@ function scanProjectionLinear(
       const key = messagePrefixKey(m, sharedPrefixIds.length, provider, isConfirmedPrefixOwn)
       sharedPrefixIds.push(key)
       projectedStrictKeys.push(prefixContentKey(m, provider, 'strict'))
+      strictPrefixIds.push(messagePrefixKey(m, strictPrefixIds.length, provider, false))
       hasher.pushPrefixMessage(m, provider, isConfirmedPrefixOwn)
+      strictHasher.pushPrefixMessage(m, provider, false)
+      if (completedToolAnchorDigest !== undefined) {
+        toolAnchorSnapshots.set(sourceEntry.id as string, {
+          prefixCount: strictPrefixIds.length,
+          branchPayloadDigest: completedToolAnchorDigest,
+        })
+      }
     }
   }
 
   return {
     sharedPrefixIds,
     projectedStrictKeys,
+    strictPrefixIds,
     anchorSnapshots,
+    toolAnchorSnapshots,
     lastProjectedEntryId,
     projectedToolCallIds: projectedTools.committed,
     projectedToolResultIds: projectedTools.completed(),
@@ -512,6 +558,69 @@ function extractRawCheckpoint(entry: BranchEntryLike | undefined): SessionCheckp
   return entry?.type === 'custom' && entry.customType === CHECKPOINT_ENTRY_TYPE
     ? parseSessionCheckpoint(entry.data)
     : undefined
+}
+
+function extractRawRecoveryRef(entry: BranchEntryLike | undefined): SessionRecoveryRef | undefined {
+  return entry?.type === 'custom' && entry.customType === RECOVERY_REF_ENTRY_TYPE
+    ? parseSessionRecoveryRef(entry.data)
+    : undefined
+}
+
+function validateRecoveryRef(
+  ref: SessionRecoveryRef,
+  branch: readonly BranchEntryLike[],
+  branchIndexById: ReadonlyMap<string, number>,
+  refBranchIdx: number,
+  compactionIdx: number,
+  minEditedTargetIdx: number,
+  sessionId: string,
+  compactionId: string | undefined,
+  scan: LinearProjectionScan | undefined,
+): boolean {
+  if (scan === undefined || sessionId.length === 0) return false
+  if (ref.piSessionId !== sessionId) return false
+  if ((ref.compactionId ?? undefined) !== compactionId) return false
+  if (minEditedTargetIdx < 0) return false
+  const anchorIdx = branchIndexById.get(ref.anchorEntryId)
+  if (
+    anchorIdx === undefined ||
+    anchorIdx <= compactionIdx ||
+    anchorIdx >= refBranchIdx ||
+    anchorIdx >= minEditedTargetIdx
+  ) {
+    return false
+  }
+  for (let k = anchorIdx + 1; k < refBranchIdx; k++) {
+    const mid = branch[k]
+    if (mid?.type === 'context_edit') {
+      const targetIdx =
+        typeof mid.targetId === 'string' && mid.targetId.length > 0
+          ? branchIndexById.get(mid.targetId)
+          : undefined
+      if (targetIdx === undefined || targetIdx <= anchorIdx) {
+        return false
+      }
+    }
+  }
+  const anchorEntry = branch[anchorIdx]
+  if (anchorEntry?.type !== 'message' || anchorEntry.message?.role !== 'toolResult') {
+    return false
+  }
+  const snapshot = scan.toolAnchorSnapshots.get(ref.anchorEntryId)
+  if (snapshot === undefined || ref.coveredCount !== snapshot.prefixCount) {
+    return false
+  }
+  if (!prefixMatchesCount(ref.knownIds, scan.strictPrefixIds, snapshot.prefixCount)) {
+    return false
+  }
+  const expected = computeCheckpointProjectionDigest({
+    systemHash: ref.systemHash,
+    branchPayloadDigest: snapshot.branchPayloadDigest,
+    toolsDigest: ref.toolsDigest,
+    knownTools: ref.knownTools,
+    anchorEntryId: ref.anchorEntryId,
+  })
+  return expected === ref.projectionDigest
 }
 
 function prefixMatchesCount(
@@ -837,9 +946,15 @@ function verifyForkCommonChain(
   return true
 }
 
-export function checkpointDedupKey(cp: SessionCheckpoint, anchorEntryId: string): string {
+export function checkpointDedupKey(
+  cp: SessionCheckpoint | SessionRecoveryRef,
+  anchorEntryId: string,
+): string {
   const resolvedToolsDigest =
-    cp.toolsDigest ?? (cp.advertisedTools !== undefined ? digest(cp.advertisedTools) : '')
+    cp.toolsDigest ??
+    ('advertisedTools' in cp && cp.advertisedTools !== undefined
+      ? digest(cp.advertisedTools)
+      : '')
   const canonicalKnownTools =
     cp.knownTools !== undefined
       ? digest(
@@ -857,7 +972,9 @@ export function checkpointDedupKey(cp: SessionCheckpoint, anchorEntryId: string)
     canonicalKnownTools,
     cp.projectionDigest ?? '',
     cp.trajectoryDigest ?? '',
-    digest(cp.issuedIds),
+    'issuedIds' in cp ? digest(cp.issuedIds) : '',
+    'piSessionId' in cp ? cp.piSessionId : '',
+    'compactionId' in cp ? (cp.compactionId ?? '') : '',
     cp.model ?? '',
     cp.effort ?? '',
     String(cp.hasHistory),
@@ -982,6 +1099,8 @@ export function inspectCommittedBranch(
   const childrenByParent = allEntries.length > 0 ? buildChildrenIndex(allEntries) : undefined
   const dedup = new Set<string>()
   const ordered: { branchIdx: number; cp: SessionCheckpoint }[] = []
+  const refDedup = new Set<string>()
+  const orderedRefs: SessionRecoveryRef[] = []
   const coveredAnchors = new Set<string>()
   const visitedMetadata = new Set<string>()
 
@@ -1023,6 +1142,29 @@ export function inspectCommittedBranch(
       continue
     }
     minEditedAtIdx[i] = minEditedTargetIdx
+
+    const directRef = extractRawRecoveryRef(entry)
+    if (
+      directRef !== undefined &&
+      validateRecoveryRef(
+        directRef,
+        branch,
+        branchIndexById,
+        i,
+        compactionIdx,
+        minEditedTargetIdx,
+        sessionId,
+        compactionId,
+        scan,
+      )
+    ) {
+      const refKey = checkpointDedupKey(directRef, directRef.anchorEntryId)
+      if (!refDedup.has(refKey)) {
+        refDedup.add(refKey)
+        orderedRefs.push(directRef)
+      }
+    }
+
     if (i >= minEditedTargetIdx) continue
 
     const directCp = extractRawCheckpoint(entry)
@@ -1144,7 +1286,35 @@ export function inspectCommittedBranch(
     }
   }
 
+  const toolAnchors: ToolAnchorEvidence[] = []
+  if (!hasRewriteAfterLastAssistant && scan !== undefined) {
+    for (let i = branch.length - 1; i > compactionIdx; i--) {
+      const bound = minEditedAtIdx[i]!
+      if (bound < 0) break
+      if (i >= bound) continue
+      const entry = branch[i]!
+      if (
+        entry.type === 'message' &&
+        entry.message?.role === 'toolResult' &&
+        typeof entry.id === 'string'
+      ) {
+        const snapshot = scan.toolAnchorSnapshots.get(entry.id)
+        if (snapshot !== undefined) {
+          toolAnchors.push({
+            anchorEntryId: entry.id,
+            leafId,
+            ...(compactionId !== undefined ? { compactionId } : {}),
+            coveredCount: snapshot.prefixCount,
+            prefixIds: scan.strictPrefixIds,
+            branchPayloadDigest: snapshot.branchPayloadDigest,
+          })
+        }
+      }
+    }
+  }
+
   const candidates = ordered.map((item) => item.cp)
+  const recoveryRefs = orderedRefs
   const state: CommittedBranchState = {
     sessionId,
     leafId,
@@ -1157,11 +1327,14 @@ export function inspectCommittedBranch(
     projectedToolResultIds: scan?.projectedToolResultIds ?? new Set<string>(),
     ...(scan !== undefined ? { projectedStrictKeys: scan.projectedStrictKeys } : {}),
     candidates,
+    recoveryRefs,
   }
   return {
     state,
     candidates,
+    recoveryRefs,
     ...(anchorEvidence !== undefined ? { anchorEvidence } : {}),
+    toolAnchors,
     ...(latestRewriteId !== undefined ? { latestRewriteId } : {}),
     hasRewriteAfterLastAssistant,
     retainedForkCandidates,

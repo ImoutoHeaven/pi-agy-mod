@@ -10,6 +10,7 @@ import {
 } from './src/runtime.ts'
 import {
   CHECKPOINT_ENTRY_TYPE,
+  RECOVERY_REF_ENTRY_TYPE,
   checkpointDedupKey,
   inspectCommittedBranch,
   type BranchInspection,
@@ -213,6 +214,7 @@ export default function (
       )
   }
   const lastPersistedCheckpoint = new Map<string, string>()
+  const lastPersistedRecoveryRef = new Map<string, string>()
   const lastHandledRewriteId = new Map<string, string>()
   const retainedForkBySession = new Map<
     string,
@@ -230,12 +232,14 @@ export default function (
   const clearBranchTracking = (sid?: string): void => {
     if (!sid) {
       lastPersistedCheckpoint.clear()
+      lastPersistedRecoveryRef.clear()
       lastHandledRewriteId.clear()
       retainedForkBySession.clear()
       inspectionCacheBySession.clear()
       return
     }
     lastPersistedCheckpoint.delete(sid)
+    lastPersistedRecoveryRef.delete(sid)
     lastHandledRewriteId.delete(sid)
     retainedForkBySession.delete(sid)
     inspectionCacheBySession.delete(sid)
@@ -373,6 +377,7 @@ export default function (
     const sid = ctx?.sessionManager?.getSessionId?.()
     if (sid) {
       lastPersistedCheckpoint.delete(sid)
+      lastPersistedRecoveryRef.delete(sid)
       inspectionCacheBySession.delete(sid)
     }
     const current = activeRuntime()
@@ -384,6 +389,7 @@ export default function (
     const sid = ctx?.sessionManager?.getSessionId?.()
     if (sid) {
       lastPersistedCheckpoint.delete(sid)
+      lastPersistedRecoveryRef.delete(sid)
       retainedForkBySession.delete(sid)
       inspectionCacheBySession.delete(sid)
     }
@@ -404,6 +410,7 @@ export default function (
     ) {
       lastHandledRewriteId.set(sid, rewriteId)
       lastPersistedCheckpoint.delete(sid)
+      lastPersistedRecoveryRef.delete(sid)
       await resetAndSyncBranch(current, sid, ctx?.sessionManager)
       return
     }
@@ -450,7 +457,11 @@ export default function (
       ) {
         current.syncBranchState(sid, inspection.state)
       } else {
-        current.syncBranchState(sid, { ...inspection.state, candidates: [] })
+        current.syncBranchState(sid, {
+          ...inspection.state,
+          candidates: [],
+          recoveryRefs: [],
+        })
       }
     }
     if (ctx?.hasUI && activeRuntime() === current && epoch === uiEpoch)
@@ -536,7 +547,10 @@ export default function (
       rewriteId !== undefined &&
       (!sid || lastHandledRewriteId.get(sid) !== rewriteId)
     if (hasUnhandledRewrite || inspection.hasRewriteAfterLastAssistant) {
-      if (sid) lastPersistedCheckpoint.delete(sid)
+      if (sid) {
+        lastPersistedCheckpoint.delete(sid)
+        lastPersistedRecoveryRef.delete(sid)
+      }
       if (hasUnhandledRewrite) {
         if (sid && rewriteId !== undefined) {
           lastHandledRewriteId.set(sid, rewriteId)
@@ -547,6 +561,7 @@ export default function (
       }
     } else {
       if (sid) current.syncBranchState(sid, inspection.state)
+      let capturedClean = false
       if (
         sid &&
         event?.aborted !== true &&
@@ -556,6 +571,7 @@ export default function (
       ) {
         const cp = current.captureCheckpoint(sid, inspection.anchorEvidence)
         const anchorId = inspection.anchorEvidence.anchorEntryId
+        if (cp !== undefined) capturedClean = true
         const alreadyOnBranch =
           cp !== undefined &&
           inspection.candidates.some(
@@ -569,6 +585,32 @@ export default function (
           if (lastPersistedCheckpoint.get(sid) !== marker) {
             lastPersistedCheckpoint.set(sid, marker)
             pi.appendEntry(CHECKPOINT_ENTRY_TYPE, cp)
+            inspectionCacheBySession.delete(sid)
+            const updated = inspectSessionBranch(sid, ctx?.sessionManager)
+            current.syncBranchState(sid, updated.state)
+          }
+        }
+      }
+      if (
+        !capturedClean &&
+        sid &&
+        ctx?.model?.provider === config.provider &&
+        typeof pi.appendEntry === 'function' &&
+        inspection.toolAnchors.length > 0
+      ) {
+        const ref = current.captureRecoveryRef(sid, inspection)
+        const alreadyOnBranch =
+          ref !== undefined &&
+          inspection.recoveryRefs.some(
+            (existing) =>
+              checkpointDedupKey(existing, existing.anchorEntryId) ===
+              checkpointDedupKey(ref, ref.anchorEntryId),
+          )
+        if (ref !== undefined && !alreadyOnBranch) {
+          const marker = checkpointDedupKey(ref, ref.anchorEntryId)
+          if (lastPersistedRecoveryRef.get(sid) !== marker) {
+            lastPersistedRecoveryRef.set(sid, marker)
+            pi.appendEntry(RECOVERY_REF_ENTRY_TYPE, ref)
             inspectionCacheBySession.delete(sid)
             const updated = inspectSessionBranch(sid, ctx?.sessionManager)
             current.syncBranchState(sid, updated.state)

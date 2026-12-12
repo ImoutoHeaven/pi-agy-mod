@@ -4305,6 +4305,113 @@ test('regression (#228): calibrated agy 1.5.29 outer19/outer20/outer140 schema, 
     'missing_or_mismatched_tool_step',
   )
   dbFail.close()
+
+  // 4. Multi-turn verifyDurableTurnProof segments: contiguous 1.5.29 turns pass; edited A1, extra/incomplete/trailing steps fail closed.
+  const dbMulti = new DatabaseSync(join(convDir, 'real-multi.db'))
+  t.after(() => { try { dbMulti.close() } catch {} })
+  dbMulti.exec(CREATE_STEPS_1529 + metaTables)
+  dbMulti.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (0, 14, 3, ?, ?), (1, 15, 3, ?, ?), (2, 132, 3, ?, ?), (3, 15, 3, ?, ?), (4, 14, 3, ?, ?), (5, 15, 3, ?, ?)').run(
+    makeRealMeta('exec-m1'),
+    makeRealUser14Outer('exec-m1', 'turn1', ['turn1']),
+    makeRealMeta('exec-m1'),
+    makeRealPlanner15Outer('exec-m1', { stopReason: 2, toolCalls: [fCallA] }),
+    makeRealMeta('exec-m1', fCallA),
+    makeReal132Outer('exec-m1', fCallA, { argEntries: [['path', 'a']], resultText: 'res1' }),
+    makeRealMeta('exec-m1'),
+    makeRealPlanner15Outer('exec-m1', { response: 'ans1', stopReason: 2 }),
+    makeRealMeta('exec-m2'),
+    makeRealUser14Outer('exec-m2', 'turn2', ['turn2']),
+    makeRealMeta('exec-m2'),
+    makeRealPlanner15Outer('exec-m2', { response: 'ans2', stopReason: 2 }),
+  )
+  const multiOk = verifyDurableTurnProof(home, 'real-multi', {
+    afterStepIdx: -1,
+    endStepIdx: 5,
+    segments: [
+      {
+        expectedInputTexts: ['turn1'],
+        expectedAnswerText: 'ans1',
+        expectedToolCalls: [{ name: 'read', argumentsJson: '{"path":"a"}', isError: false, expectedResultText: 'res1' }],
+      },
+      {
+        expectedInputTexts: ['turn2'],
+        expectedAnswerText: 'ans2',
+      },
+    ],
+  })
+  assert.deepEqual(multiOk, { ok: true, answerStepIdx: 5, inputStepIdx: 0 })
+
+  // Edited first answer -> answer_text_mismatch
+  assert.equal(
+    verifyDurableTurnProof(home, 'real-multi', {
+      afterStepIdx: -1,
+      endStepIdx: 5,
+      segments: [
+        {
+          expectedInputTexts: ['turn1'],
+          expectedAnswerText: 'tampered ans1',
+          expectedToolCalls: [{ name: 'read', argumentsJson: '{"path":"a"}', isError: false, expectedResultText: 'res1' }],
+        },
+        { expectedInputTexts: ['turn2'], expectedAnswerText: 'ans2' },
+      ],
+    }).reason,
+    'answer_text_mismatch',
+  )
+
+  // Missing second segment when DB ends at step 3 -> missing_or_mismatched_input
+  assert.equal(
+    verifyDurableTurnProof(home, 'real-multi', {
+      afterStepIdx: -1,
+      endStepIdx: 3,
+      segments: [
+        {
+          expectedInputTexts: ['turn1'],
+          expectedAnswerText: 'ans1',
+          expectedToolCalls: [{ name: 'read', argumentsJson: '{"path":"a"}', isError: false, expectedResultText: 'res1' }],
+        },
+        { expectedInputTexts: ['turn2'], expectedAnswerText: 'ans2' },
+      ],
+    }).reason,
+    'missing_or_mismatched_input',
+  )
+
+  // Extra trailing step after segment 2 -> trailing_step_after_answer; extra step between turns -> reordered_or_extra_step.
+  dbMulti.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (6, 15, 3, ?, ?)').run(
+    makeRealMeta('exec-m2'),
+    makeRealPlanner15Outer('exec-m2', { response: 'extra', stopReason: 2 }),
+  )
+  assert.equal(
+    verifyDurableTurnProof(home, 'real-multi', {
+      afterStepIdx: -1,
+      endStepIdx: 6,
+      segments: [
+        {
+          expectedInputTexts: ['turn1'],
+          expectedAnswerText: 'ans1',
+          expectedToolCalls: [{ name: 'read', argumentsJson: '{"path":"a"}', isError: false, expectedResultText: 'res1' }],
+        },
+        { expectedInputTexts: ['turn2'], expectedAnswerText: 'ans2' },
+      ],
+    }).reason,
+    'trailing_step_after_answer',
+  )
+  assert.equal(
+    verifyDurableTurnProof(home, 'real-multi', {
+      afterStepIdx: -1,
+      endStepIdx: 6,
+      segments: [
+        {
+          expectedInputTexts: ['turn1'],
+          expectedAnswerText: 'ans1',
+          expectedToolCalls: [{ name: 'read', argumentsJson: '{"path":"a"}', isError: false, expectedResultText: 'res1' }],
+        },
+        { expectedInputTexts: ['turn2'], expectedAnswerText: 'ans2' },
+        { expectedInputTexts: ['turn3'], expectedAnswerText: 'extra' },
+      ],
+    }).reason,
+    'reordered_or_extra_step',
+  )
+  dbMulti.close()
 })
 
 test('regression (#279 part2): observed 132 metadata.4 rejects standalone without 15.f7, enforces ID/args/order, prevents unproven skips, keeps self-contained genai 132', (t) => {
