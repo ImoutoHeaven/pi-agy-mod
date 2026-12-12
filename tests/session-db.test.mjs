@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { spawnSync } from 'node:child_process'
+import { spawn, spawnSync } from 'node:child_process'
 import {
   existsSync,
   mkdirSync,
@@ -15,12 +15,16 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { fileURLToPath } from 'node:url'
 import { isContextOverflow, isRetryableAssistantError } from '@earendil-works/pi-ai'
+import { AcpProcess } from '../src/acp-process.ts'
+import { McpBridge } from '../src/mcp-bridge.ts'
 import { prepareHome } from '../src/preflight.ts'
 import {
   claimLiveSession,
   classifyFailure,
   classifyStepErrorPayload,
+  computeSessionTrajectoryDigests,
   extractContextWindowMetadata,
   formatSafeFailureDiagnostic,
   hasAnyLiveSessionOwner,
@@ -37,9 +41,13 @@ import {
   resolveSessionDbPath,
   resolveStepRollbackCursors,
   touchSessionDb,
+  TRAJECTORY_DIGEST_RE,
   truncateSessionDb,
+  verifyDurableTurnProof,
+  verifyToolBatchInTrajectory,
   writeSessionToolsSidecar,
 } from '../src/session-db.ts'
+import { extractVerifiedToolStep } from '../src/trajectory-proof.ts'
 
 function makeTempHome(t) {
   const root = mkdtempSync(join(tmpdir(), 'pi-session-db-'))
@@ -389,6 +397,191 @@ test('classifyStepErrorPayload classifies hidden 400 context overflow, 401/UNAUT
   )
 })
 
+function pbVarint(n) {
+  const out = []
+  let v = BigInt(n)
+  while (v >= 0x80n) {
+    out.push(Number((v & 0x7fn) | 0x80n))
+    v >>= 7n
+  }
+  out.push(Number(v))
+  return Uint8Array.from(out)
+}
+
+function pbVarintField(fieldNum, n) {
+  return Buffer.concat([pbVarint((fieldNum << 3) | 0), pbVarint(n)])
+}
+
+function pbBytesField(fieldNum, bytes) {
+  return Buffer.concat([pbVarint((fieldNum << 3) | 2), pbVarint(bytes.length), bytes])
+}
+
+function pbStringField(fieldNum, str) {
+  return pbBytesField(fieldNum, Buffer.from(str, 'utf8'))
+}
+
+const CREATE_STEPS_1529 = `
+  CREATE TABLE steps (
+    idx integer PRIMARY KEY,
+    step_type integer NOT NULL,
+    status integer NOT NULL DEFAULT 3,
+    has_subtrajectory integer NOT NULL DEFAULT 0,
+    metadata blob,
+    error_details blob,
+    task_details blob,
+    step_payload blob
+  );
+`
+
+function makePlannerPayload(response, stopReason = 2, toolCalls = []) {
+  const parts = []
+  if (response !== undefined) parts.push(pbStringField(1, response))
+  for (const tc of toolCalls) {
+    const tcParts = []
+    if (tc.id) tcParts.push(pbStringField(1, tc.id))
+    if (tc.name) tcParts.push(pbStringField(2, tc.name))
+    if (tc.argumentsJson) tcParts.push(pbStringField(3, tc.argumentsJson))
+    parts.push(pbBytesField(7, Buffer.concat(tcParts)))
+  }
+  if (stopReason !== undefined) parts.push(pbVarintField(12, stopReason))
+  return Buffer.concat(parts)
+}
+
+function makeUserInputPayload(query, images = [], media = []) {
+  const parts = []
+  if (query !== undefined) parts.push(pbStringField(1, query))
+  for (const img of images) {
+    const imgParts = []
+    if (img.data !== undefined) imgParts.push(pbStringField(1, img.data))
+    if (img.mimeType !== undefined) imgParts.push(pbStringField(2, img.mimeType))
+    if (img.uri !== undefined) imgParts.push(pbStringField(4, img.uri))
+    parts.push(pbBytesField(5, Buffer.concat(imgParts)))
+  }
+  for (const m of media) {
+    const mParts = []
+    if (m.mimeType !== undefined) mParts.push(pbStringField(1, m.mimeType))
+    if (m.inlineData !== undefined) mParts.push(pbBytesField(2, m.inlineData))
+    if (m.blobref !== undefined) mParts.push(pbBytesField(3, m.blobref))
+    if (m.uri !== undefined) mParts.push(pbStringField(5, m.uri))
+    parts.push(pbBytesField(9, Buffer.concat(mParts)))
+  }
+  return Buffer.concat(parts)
+}
+
+function makeErrorDetailsPayload({ fullError, modelErrorMessage, rpcErrorDetails = [], isBenign = false }) {
+  const parts = []
+  if (fullError !== undefined) parts.push(pbStringField(3, fullError))
+  if (isBenign) parts.push(pbVarintField(4, 1))
+  if (modelErrorMessage !== undefined) parts.push(pbStringField(9, modelErrorMessage))
+  for (const r of rpcErrorDetails) parts.push(pbStringField(10, r))
+  return Buffer.concat(parts)
+}
+
+function makeErrorMessagePayload(detailsBuf) {
+  return pbBytesField(3, detailsBuf)
+}
+
+function makeGenericToolCallOnly(callId, name, serverName = 'host') {
+  const mcpCall = Buffer.concat([
+    pbStringField(1, name),
+    pbStringField(2, serverName),
+  ])
+  return pbBytesField(3, Buffer.concat([pbStringField(1, callId), pbBytesField(6, mcpCall)]))
+}
+
+function makeGenericToolDonePayload({
+  callId,
+  resultCallId = callId,
+  name,
+  serverName = 'host',
+  resultText = 'ok',
+  isError = false,
+  useFunctionResult = false,
+  errorText,
+  images = [],
+}) {
+  const callBuf = makeGenericToolCallOnly(callId, name, serverName)
+  let valBuf
+  if (images.length > 0) {
+    const contentParts = []
+    if (resultText) contentParts.push(pbBytesField(10, pbStringField(3, resultText)))
+    for (const img of images) {
+      const ip = []
+      if (img.bytes) ip.push(pbBytesField(2, img.bytes))
+      if (img.mimeType) ip.push(pbStringField(8, img.mimeType))
+      contentParts.push(pbBytesField(11, Buffer.concat(ip)))
+    }
+    valBuf = pbBytesField(7, Buffer.concat(contentParts))
+  } else {
+    valBuf = pbStringField(3, resultText)
+  }
+  const trParts = [pbStringField(1, resultCallId)]
+  if (useFunctionResult) {
+    trParts.push(
+      pbBytesField(
+        3,
+        Buffer.concat([
+          pbStringField(2, name),
+          pbVarintField(3, isError ? 1 : 0),
+          pbBytesField(7, valBuf),
+        ]),
+      ),
+    )
+  } else {
+    trParts.push(
+      pbBytesField(
+        7,
+        Buffer.concat([
+          pbStringField(1, name),
+          pbStringField(2, serverName),
+          pbBytesField(7, valBuf),
+        ]),
+      ),
+    )
+  }
+  if (errorText !== undefined) trParts.push(pbStringField(20, errorText))
+  return Buffer.concat([pbBytesField(2, pbBytesField(9, Buffer.concat(trParts))), callBuf])
+}
+
+function makeMcpToolStepPayload({ serverName = 'host', id, name, argumentsJson = '{}', resultString = 'ok', userRejected = false }) {
+  const tc = Buffer.concat([
+    pbStringField(1, id),
+    pbStringField(2, name),
+    pbStringField(3, argumentsJson),
+  ])
+  const parts = [pbStringField(1, serverName), pbBytesField(2, tc), pbStringField(3, resultString)]
+  if (userRejected) parts.push(pbVarintField(7, 1))
+  return Buffer.concat(parts)
+}
+
+function makeStepOuter(stepType, status, oneofField, innerBuf) {
+  return Buffer.concat([
+    pbVarintField(1, stepType),
+    pbVarintField(4, status),
+    pbBytesField(oneofField, innerBuf),
+  ])
+}
+
+function makeGenMetadataWithRefs(stepIndices, packed = true, execId = 'exec-1') {
+  const parts = [BLOB_512K.subarray(0)] // starts with field 1 chatModel
+  if (stepIndices.length > 0) {
+    if (packed) {
+      parts.push(pbBytesField(2, Buffer.concat(stepIndices.map((i) => pbVarint(i)))))
+    } else {
+      for (const i of stepIndices) parts.push(pbVarintField(2, i))
+    }
+  }
+  if (execId) parts.push(pbStringField(4, execId))
+  return Buffer.concat(parts)
+}
+
+function makeExecutorMetadata(lastStepIdx, execId = 'exec-1') {
+  const parts = [pbVarintField(1, 4)]
+  if (lastStepIdx >= 0) parts.push(pbVarintField(3, lastStepIdx))
+  if (execId) parts.push(pbStringField(9, execId))
+  return Buffer.concat(parts)
+}
+
 test('readSessionCursors and readSessionTurnData handle missing DBs, idx=0 steps, BLOB/TEXT payloads, and stamp gating', (t) => {
   const home = makeTempHome(t)
   assert.deepEqual(readSessionCursors(home, 'missing'), {
@@ -413,7 +606,8 @@ test('readSessionCursors and readSessionTurnData handle missing DBs, idx=0 steps
   db.exec(`
     PRAGMA journal_mode=WAL;
     CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
-    CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL, step_payload blob);
+    CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
+    ${CREATE_STEPS_1529}
   `)
 
   // Empty tables yield initial cursors (nextMetaIdx = 0, lastStepIdx = -1, lastExecMetaIdx = -1).
@@ -426,8 +620,8 @@ test('readSessionCursors and readSessionTurnData handle missing DBs, idx=0 steps
   // Step at idx = 0 (TEXT payload) must be caught when lastStepIdx = -1.
   db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(0, BLOB_BOTH)
   db.prepare(
-    'INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)',
-  ).run(0, 17, '{"reason":"QUOTA_EXHAUSTED","quotaResetDelay":"500ms"}')
+    'INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)',
+  ).run(0, 17, 7, '{"reason":"QUOTA_EXHAUSTED","quotaResetDelay":"500ms"}')
 
   const first = readSessionTurnData(home, 'sess-1', {
     metaFloorIdx: 0,
@@ -439,6 +633,7 @@ test('readSessionCursors and readSessionTurnData handle missing DBs, idx=0 steps
   assert.equal(first?.estimatedTokensUsed, 1234)
   assert.equal(first?.hiddenError?.kind, 'quota')
   assert.equal(first?.hiddenError?.retryAfterSeconds, 0.5)
+  assert.equal(first?.segmentState, 'error')
   assert.equal(typeof first?.stamp, 'string')
 
   // Unchanged stamp skips opening SQLite and returns { unchanged: true, stamp }.
@@ -473,11 +668,11 @@ test('readSessionCursors and readSessionTurnData handle missing DBs, idx=0 steps
     lastExecMetaIdx: -1,
   })
   db.prepare(
-    'INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)',
-  ).run(1, 15, Buffer.from('model output', 'utf8'))
+    'INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)',
+  ).run(1, 15, 3, makePlannerPayload('model output', 2))
   db.prepare(
-    'INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)',
-  ).run(2, 17, Buffer.from('upstream HTTP 404 NOT_FOUND', 'utf8'))
+    'INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)',
+  ).run(2, 17, 7, Buffer.from('upstream HTTP 404 NOT_FOUND', 'utf8'))
 
   const afterModel = readSessionTurnData(home, 'sess-1', {
     metaFloorIdx: 0,
@@ -486,17 +681,19 @@ test('readSessionCursors and readSessionTurnData handle missing DBs, idx=0 steps
   })
   assert.equal(afterModel?.hiddenError?.kind, 'transient_not_found')
   assert.equal(afterModel?.hiddenError?.code, 'SERVER')
+  assert.equal(afterModel?.reachedModel, true)
 
-  // Retried step_type = 17 followed by step_type = 15 yields no hiddenError.
+  // Retried step_type = 17 followed by verified DONE step_type = 15 (STOP_PATTERN) clears hiddenError.
   db.prepare(
-    'INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)',
-  ).run(3, 15, Buffer.from('recovered reply', 'utf8'))
+    'INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)',
+  ).run(3, 15, 3, makePlannerPayload('recovered reply', 2))
   const recovered = readSessionTurnData(home, 'sess-1', {
     metaFloorIdx: 0,
     lastStepIdx: 0,
     checkStepsError: true,
   })
   assert.equal(recovered?.hiddenError, undefined)
+  assert.equal(recovered?.segmentState, 'complete')
   db.close()
 })
 
@@ -727,18 +924,22 @@ test('truncateSessionDb truncates steps, gen_metadata, and executor_metadata ato
   const db = new DatabaseSync(dbPath)
   db.exec(`
     PRAGMA journal_mode=WAL;
-    CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL, step_payload blob);
+    ${CREATE_STEPS_1529}
     CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
     CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
   `)
   for (let i = 0; i < 6; i++) {
-    db.prepare('INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)').run(i, 15, Buffer.from(`s${i}`))
+    db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, 3, ?)').run(
+      i,
+      15,
+      makePlannerPayload(`s${i}`, 2),
+    )
   }
   for (let i = 0; i < 4; i++) {
-    db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(i, Buffer.from(`g${i}`))
+    db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)').run(i, makeGenMetadataWithRefs([i]))
   }
   for (let i = 0; i < 3; i++) {
-    db.prepare('INSERT INTO executor_metadata (idx, data) VALUES (?, ?)').run(i, Buffer.from(`e${i}`))
+    db.prepare('INSERT INTO executor_metadata (idx, data) VALUES (?, ?)').run(i, makeExecutorMetadata(i))
   }
   db.close()
 
@@ -1143,9 +1344,13 @@ test('classifyStepErrorPayload classifies network/transport errors, native trunc
   const convDir = join(home, 'agy', 'conversations')
   mkdirSync(convDir, { recursive: true })
   const db = new DatabaseSync(join(convDir, 'empty-err.db'))
-  db.exec('CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL, step_payload blob);')
-  db.prepare('INSERT INTO steps (idx, step_type, step_payload) VALUES (0, 14, ?), (1, 17, ?)').run(
-    Buffer.from('hi'),
+  db.exec(`
+    CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
+    CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
+    ${CREATE_STEPS_1529}
+  `)
+  db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 14, 3, ?), (1, 17, 7, ?)').run(
+    makeUserInputPayload('hi'),
     Buffer.alloc(0),
   )
   db.close()
@@ -1169,12 +1374,21 @@ test('resolveStepRollbackCursors preserves completed MCP_TOOL steps and fails cl
   const home = makeTempHome(t)
   const convDir = join(home, 'agy', 'conversations')
   mkdirSync(convDir, { recursive: true })
+  const metaTables = `
+    CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
+    CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
+  `
 
   // Case 1: in-place MCP_TOOL at idx=2, failed PLANNER_RESPONSE at idx=3, ERROR_MESSAGE at idx=4.
   const db1 = new DatabaseSync(join(convDir, 'rb-1.db'))
-  db1.exec('CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL, step_payload blob);')
-  db1.prepare('INSERT INTO steps (idx, step_type, step_payload) VALUES (0, 14, ?), (1, 15, ?), (2, 132, ?), (3, 15, ?), (4, 17, ?)').run(
-    Buffer.from('u'), Buffer.from('p1'), Buffer.from('mcp'), Buffer.from('p2-partial'), Buffer.from('err'),
+  db1.exec(CREATE_STEPS_1529 + metaTables)
+  db1.prepare('INSERT INTO gen_metadata (idx, data) VALUES (0, ?)').run(makeGenMetadataWithRefs([0, 1, 2]))
+  db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 14, 3, ?), (1, 15, 3, ?), (2, 132, 3, ?), (3, 15, 8, ?), (4, 17, 7, ?)').run(
+    makeUserInputPayload('u'),
+    makePlannerPayload('p1', 10),
+    makeGenericToolDonePayload({ callId: 'tc1', name: 'bash' }),
+    makePlannerPayload('p2-partial', 9),
+    Buffer.from('err'),
   )
   db1.close()
   assert.deepEqual(
@@ -1184,9 +1398,15 @@ test('resolveStepRollbackCursors preserves completed MCP_TOOL steps and fails cl
 
   // Case 2: parallel/appended MCP_TOOL at idx=3 after baseline=2, then failed PLANNER_RESPONSE at idx=4.
   const db2 = new DatabaseSync(join(convDir, 'rb-2.db'))
-  db2.exec('CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL, step_payload blob);')
-  db2.prepare('INSERT INTO steps (idx, step_type, step_payload) VALUES (0, 14, ?), (1, 15, ?), (2, 132, ?), (3, 132, ?), (4, 15, ?)').run(
-    Buffer.from('u'), Buffer.from('p1'), Buffer.from('m1'), Buffer.from('m2'), Buffer.from('p2'),
+  db2.exec(CREATE_STEPS_1529 + metaTables)
+  db2.prepare('INSERT INTO gen_metadata (idx, data) VALUES (0, ?), (1, ?)').run(BLOB_512K, BLOB_512K)
+  db2.prepare('INSERT INTO executor_metadata (idx, data) VALUES (0, ?)').run(makeExecutorMetadata(2))
+  db2.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 14, 3, ?), (1, 15, 3, ?), (2, 132, 3, ?), (3, 132, 3, ?), (4, 15, 8, ?)').run(
+    makeUserInputPayload('u'),
+    makePlannerPayload('p1', 10),
+    makeGenericToolDonePayload({ callId: 'tc1', name: 'bash' }),
+    makeGenericToolDonePayload({ callId: 'tc2', name: 'read' }),
+    makePlannerPayload('p2', 9),
   )
   db2.close()
   assert.deepEqual(
@@ -1194,11 +1414,16 @@ test('resolveStepRollbackCursors preserves completed MCP_TOOL steps and fails cl
     { lastStepIdx: 3, lastGenMetaIdx: 1, lastExecMetaIdx: 0 },
   )
 
-  // Case 3: no 15/17 after baseline, preserves appended MCP_TOOL idx=3.
+  // Case 3: no 15/17 after baseline, preserves appended DONE MCP_TOOL idx=3, stops before incomplete idx=4 (status=9 WAITING).
   const db3 = new DatabaseSync(join(convDir, 'rb-3.db'))
-  db3.exec('CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL, step_payload blob);')
-  db3.prepare('INSERT INTO steps (idx, step_type, step_payload) VALUES (0, 14, ?), (1, 15, ?), (2, 132, ?), (3, 132, ?)').run(
-    Buffer.from('u'), Buffer.from('p1'), Buffer.from('m1'), Buffer.from('m2'),
+  db3.exec(CREATE_STEPS_1529 + metaTables)
+  db3.prepare('INSERT INTO gen_metadata (idx, data) VALUES (0, ?)').run(BLOB_512K)
+  db3.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 14, 3, ?), (1, 15, 3, ?), (2, 132, 3, ?), (3, 132, 3, ?), (4, 132, 9, ?)').run(
+    makeUserInputPayload('u'),
+    makePlannerPayload('p1', 10),
+    makeGenericToolDonePayload({ callId: 'tc1', name: 'bash' }),
+    makeGenericToolDonePayload({ callId: 'tc2', name: 'read' }),
+    makeGenericToolCallOnly('tc3', 'write'),
   )
   db3.close()
   assert.deepEqual(
@@ -1472,4 +1697,1724 @@ test('classifyFailure unifies RPC code/data, priority over wrapper transient wor
     }),
     'failure code=QUOTA kind=quota disposition=permanent retryAfter=900s',
   )
+})
+
+test('readSessionTurnData keeps 17 error across auxiliary rows and incomplete/truncated/corrupt 15, clearing only on verified DONE 15', (t) => {
+  const home = makeTempHome(t)
+  const convDir = join(home, 'agy', 'conversations')
+  mkdirSync(convDir, { recursive: true })
+  const db = new DatabaseSync(join(convDir, 'aux-17.db'))
+  t.after(() => { try { db.close() } catch {} })
+  db.exec(`
+    PRAGMA journal_mode=WAL;
+    CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
+    CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
+    ${CREATE_STEPS_1529}
+  `)
+
+  const errDet = makeErrorDetailsPayload({
+    fullError: 'UNAVAILABLE (code 503): Service temporarily unavailable',
+    rpcErrorDetails: ['retryDelay:"5s"'],
+  })
+  db.prepare(
+    'INSERT INTO steps (idx, step_type, status, error_details, step_payload) VALUES (?, ?, ?, ?, ?)',
+  ).run(0, 17, 7, errDet, makeErrorMessagePayload(errDet))
+
+  // Auxiliary steps (132 Generic, 23 Checkpoint) after 17 MUST NOT clear error.
+  db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (1, 132, 3, ?), (2, 23, 3, ?)').run(
+    makeGenericToolDonePayload({ callId: 'tc1', name: 'bash' }),
+    makeStepOuter(23, 3, 30, Buffer.from('ckpt')),
+  )
+  const afterAux = readSessionTurnData(home, 'aux-17', {
+    metaFloorIdx: null,
+    lastStepIdx: -1,
+    checkStepsError: true,
+  })
+  assert.equal(afterAux?.segmentState, 'error')
+  assert.equal(afterAux?.hiddenError?.kind, 'server_unavailable')
+
+  // Incomplete 15 (status=8 GENERATING, or PARTIAL stop_reason=9, or UNSPECIFIED stop_reason=0, or corrupt bytes, or >256KiB truncated) MUST NOT clear 17.
+  db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (4, 15, 8, ?)').run(
+    makePlannerPayload('generating', 2),
+  )
+  assert.equal(
+    readSessionTurnData(home, 'aux-17', { metaFloorIdx: null, lastStepIdx: -1, checkStepsError: true })?.hiddenError?.kind,
+    'server_unavailable',
+  )
+  db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (5, 15, 3, ?)').run(
+    makePlannerPayload('partial', 9),
+  )
+  assert.equal(
+    readSessionTurnData(home, 'aux-17', { metaFloorIdx: null, lastStepIdx: -1, checkStepsError: true })?.hiddenError?.kind,
+    'server_unavailable',
+  )
+  db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (6, 15, 3, ?)').run(
+    makePlannerPayload('unspecified', 0),
+  )
+  assert.equal(
+    readSessionTurnData(home, 'aux-17', { metaFloorIdx: null, lastStepIdx: -1, checkStepsError: true })?.hiddenError?.kind,
+    'server_unavailable',
+  )
+  db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (7, 15, 3, ?)').run(
+    Buffer.from([0xff, 0xff, 0xff]),
+  )
+  assert.equal(
+    readSessionTurnData(home, 'aux-17', { metaFloorIdx: null, lastStepIdx: -1, checkStepsError: true })?.hiddenError?.kind,
+    'server_unavailable',
+  )
+  db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (8, 15, 3, ?)').run(
+    makePlannerPayload('x'.repeat(270_000), 2),
+  )
+  assert.equal(
+    readSessionTurnData(home, 'aux-17', { metaFloorIdx: null, lastStepIdx: -1, checkStepsError: true })?.hiddenError?.kind,
+    'server_unavailable',
+  )
+
+  // Verified DONE 15 with outer Step framing and safe stop_reason=2 clears 17.
+  db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (9, 15, 3, ?)').run(
+    makeStepOuter(15, 3, 20, makePlannerPayload('final ok', 2)),
+  )
+  const cleared = readSessionTurnData(home, 'aux-17', {
+    metaFloorIdx: null,
+    lastStepIdx: -1,
+    checkStepsError: true,
+  })
+  assert.equal(cleared?.hiddenError, undefined)
+  assert.equal(cleared?.segmentState, 'complete')
+  assert.equal(cleared?.lastSignificantStep?.idx, 9)
+  assert.equal(cleared?.lastSignificantStep?.stopReason, 2)
+
+  // Missing 1.5.29 columns yields missing_tables cleanly.
+  const badDb = new DatabaseSync(join(convDir, 'bad-schema.db'))
+  badDb.exec('CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, step_payload blob);')
+  badDb.close()
+  assert.equal(
+    readSessionTurnData(home, 'bad-schema', { metaFloorIdx: null, lastStepIdx: -1, checkStepsError: true })?.segmentState,
+    'missing_tables',
+  )
+  db.close()
+})
+
+test('computeSessionTrajectoryDigests, reference validation, and strict atomic truncateSessionDb', (t) => {
+  const home = makeTempHome(t)
+  const convDir = join(home, 'agy', 'conversations')
+  mkdirSync(convDir, { recursive: true })
+  const dbPath = join(convDir, 'traj-1.db')
+  const db = new DatabaseSync(dbPath)
+  t.after(() => { try { db.close() } catch {} })
+  db.exec(`
+    PRAGMA journal_mode=WAL;
+    ${CREATE_STEPS_1529}
+    CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
+    CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
+  `)
+  db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 14, 3, ?), (1, 15, 3, ?), (2, 14, 3, ?), (3, 15, 3, ?)').run(
+    makeUserInputPayload('u1'),
+    makePlannerPayload('a1', 2),
+    makeUserInputPayload('u2'),
+    makePlannerPayload('a2', 2),
+  )
+  db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (0, ?), (1, ?)').run(
+    makeGenMetadataWithRefs([0, 1], true),
+    makeGenMetadataWithRefs([2, 3], false),
+  )
+  db.prepare('INSERT INTO executor_metadata (idx, data) VALUES (0, ?), (1, ?)').run(
+    makeExecutorMetadata(1),
+    makeExecutorMetadata(3),
+  )
+
+  // Multi-boundary single-scan digest computation.
+  const t1 = { lastStepIdx: 1, lastGenMetaIdx: 0, lastExecMetaIdx: 0 }
+  const t2 = { lastStepIdx: 3, lastGenMetaIdx: 1, lastExecMetaIdx: 1 }
+  const multi = computeSessionTrajectoryDigests(home, 'traj-1', [t1, t2])
+  assert.equal(multi[0]?.ok, true)
+  assert.equal(multi[1]?.ok, true)
+  assert.match(multi[0].proof.digest, TRAJECTORY_DIGEST_RE)
+  assert.match(multi[1].proof.digest, TRAJECTORY_DIGEST_RE)
+  assert.notEqual(multi[0].proof.digest, multi[1].proof.digest)
+
+  // Version mismatch / bare hex rejected fail-closed.
+  assert.equal(
+    computeSessionTrajectoryDigests(home, 'traj-1', [t1], ['sha256:v0:' + 'a'.repeat(64)])[0]?.reason,
+    'incompatible_digest_version',
+  )
+
+  // Tamper 1 byte in step_payload at idx=1 -> digest_mismatch even at same cursors/mtime!
+  db.prepare('UPDATE steps SET step_payload = ? WHERE idx = 1').run(
+    makePlannerPayload('a1-tampered', 2),
+  )
+  assert.equal(
+    computeSessionTrajectoryDigests(home, 'traj-1', [t1], [multi[0].proof.digest])[0]?.reason,
+    'digest_mismatch',
+  )
+  // Restore idx=1.
+  db.prepare('UPDATE steps SET step_payload = ? WHERE idx = 1').run(
+    makePlannerPayload('a1', 2),
+  )
+
+  // Dangling gen_metadata.step_indices reference -> rejected.
+  db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (2, ?)').run(
+    makeGenMetadataWithRefs([0, 99], true),
+  )
+  assert.equal(
+    computeSessionTrajectoryDigests(home, 'traj-1', [{ lastStepIdx: 3, lastGenMetaIdx: 2, lastExecMetaIdx: 1 }])[0]?.reason,
+    'dangling_gen_step_reference',
+  )
+  db.prepare('DELETE FROM gen_metadata WHERE idx = 2').run()
+
+  // Dangling executor_metadata.last_step_idx reference -> rejected.
+  db.prepare('INSERT INTO executor_metadata (idx, data) VALUES (2, ?)').run(
+    makeExecutorMetadata(42),
+  )
+  assert.equal(
+    computeSessionTrajectoryDigests(home, 'traj-1', [{ lastStepIdx: 3, lastGenMetaIdx: 1, lastExecMetaIdx: 2 }])[0]?.reason,
+    'dangling_executor_step_reference',
+  )
+  db.prepare('DELETE FROM executor_metadata WHERE idx = 2').run()
+
+  // Mid-transaction trigger failure rolls back entire truncation (zero partial commit across tables).
+  db.exec(`
+    CREATE TRIGGER fail_exec_delete BEFORE DELETE ON executor_metadata
+    BEGIN
+      SELECT RAISE(ABORT, 'simulated mid-tx failure');
+    END;
+  `)
+  assert.equal(
+    truncateSessionDb(home, 'traj-1', t1, multi[0].proof.digest),
+    false,
+  )
+  assert.deepEqual(readSessionCursors(home, 'traj-1'), {
+    nextMetaIdx: 2,
+    lastStepIdx: 3,
+    lastExecMetaIdx: 1,
+  })
+  db.exec('DROP TRIGGER fail_exec_delete;')
+
+  // Wrong expectedTrajectoryDigest refuses truncation and preserves suffix.
+  assert.equal(
+    truncateSessionDb(home, 'traj-1', t1, 'sha256:v1:' + '0'.repeat(64)),
+    false,
+  )
+  assert.equal(readSessionCursors(home, 'traj-1')?.lastStepIdx, 3)
+
+  // Valid expectedTrajectoryDigest truncates atomically.
+  assert.equal(
+    truncateSessionDb(home, 'traj-1', t1, multi[0].proof.digest),
+    true,
+  )
+  assert.deepEqual(readSessionCursors(home, 'traj-1'), {
+    nextMetaIdx: 1,
+    lastStepIdx: 1,
+    lastExecMetaIdx: 0,
+  })
+  db.close()
+})
+
+test('verifyDurableTurnProof and verifyToolBatchInTrajectory prove inputs, exact images, answers, and in-place tool updates', (t) => {
+  const home = makeTempHome(t)
+  const convDir = join(home, 'agy', 'conversations')
+  mkdirSync(convDir, { recursive: true })
+  const db = new DatabaseSync(join(convDir, 'proof-1.db'))
+  t.after(() => { try { db.close() } catch {} })
+  db.exec(`PRAGMA journal_mode=WAL; ${CREATE_STEPS_1529}`)
+
+  const imgBytes = Buffer.from('png-exact-bytes-1234', 'utf8')
+  const imgB64 = imgBytes.toString('base64')
+  const otherB64 = Buffer.from('png-different-bytes', 'utf8').toString('base64')
+
+  // Step 0: UserInput with exact inline image (image-only, unambiguous order, outer framing).
+  // Step 1: Generic 132 initially WAITING (status=9), then updated in-place to DONE (status=3) with result image!
+  // Step 2: McpTool 38 DONE.
+  // Step 3: PlannerResponse DONE (STOP_PATTERN=2).
+  db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 14, 3, ?)').run(
+    makeStepOuter(14, 3, 19, makeUserInputPayload(undefined, [{ data: imgB64, mimeType: 'image/png' }])),
+  )
+  db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (1, 132, 9, ?)').run(
+    makeGenericToolCallOnly('tc-in-place', 'read'),
+  )
+  // Incomplete batch must fail closed before in-place update!
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'proof-1', {
+      fromStepIdx: 1,
+      expectedCalls: [{ name: 'read' }],
+    }).ok,
+    false,
+  )
+
+  // In-place update on idx=1 to DONE with correlated call_id and image result.
+  const toolImgBytes = Buffer.from('tool-img-999', 'utf8')
+  db.prepare('UPDATE steps SET status = 3, step_payload = ? WHERE idx = 1').run(
+    makeStepOuter(
+      132,
+      3,
+      140,
+      makeGenericToolDonePayload({
+        callId: 'tc-in-place',
+        name: 'read',
+        resultText: '',
+        images: [{ bytes: toolImgBytes, mimeType: 'image/webp' }],
+      }),
+    ),
+  )
+  db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (2, 38, 3, ?)').run(
+    makeMcpToolStepPayload({ id: 'tc-38', name: 'bash', argumentsJson: '{"cmd":"pwd"}', resultString: '/tmp' }),
+  )
+  db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (3, 15, 3, ?)').run(
+    makePlannerPayload('all verified', 2),
+  )
+
+  const batchOk = verifyToolBatchInTrajectory(home, 'proof-1', {
+    fromStepIdx: 1,
+    expectedCalls: [
+      {
+        name: 'read',
+        expectedResultImages: [{ data: toolImgBytes.toString('base64'), mimeType: 'image/webp' }],
+      },
+      { name: 'bash', argumentsJson: '{ "cmd": "pwd" }', expectedResultText: '/tmp' },
+    ],
+  })
+  assert.equal(batchOk.ok, true)
+  assert.equal(batchOk.batchEndStepIdx, 2)
+
+  // Mismatched tool image bytes fail closed!
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'proof-1', {
+      fromStepIdx: 1,
+      expectedCalls: [
+        { name: 'read', expectedResultImages: [{ data: otherB64, mimeType: 'image/webp' }] },
+      ],
+    }).ok,
+    false,
+  )
+
+  // v1 durable turn proof succeeds for exact image and answer.
+  const turnOk = verifyDurableTurnProof(home, 'proof-1', {
+    afterStepIdx: -1,
+    endStepIdx: 3,
+    expectedInputImages: [{ data: imgB64, mimeType: 'image/png' }],
+    expectedAnswerText: 'all verified',
+    expectedToolCalls: [{ name: 'read' }, { name: 'bash' }],
+  })
+  assert.equal(turnOk.ok, true)
+  assert.equal(turnOk.inputStepIdx, 0)
+  assert.equal(turnOk.answerStepIdx, 3)
+
+  // v1 proof rejects mismatched image bytes and rejects uri/blobref-only images without inline bytes!
+  assert.equal(
+    verifyDurableTurnProof(home, 'proof-1', {
+      afterStepIdx: -1,
+      endStepIdx: 3,
+      expectedInputImages: [{ data: otherB64, mimeType: 'image/png' }],
+    }).reason,
+    'missing_or_mismatched_input',
+  )
+  db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (5, 14, 3, ?), (6, 15, 3, ?)').run(
+    makeUserInputPayload(undefined, [], [{ mimeType: 'image/png', uri: 'file:///tmp/x.png' }]),
+    makePlannerPayload('ans2', 2),
+  )
+  assert.equal(
+    verifyDurableTurnProof(home, 'proof-1', {
+      afterStepIdx: 3,
+      endStepIdx: 6,
+      expectedInputImages: [{ data: imgB64, mimeType: 'image/png' }],
+      expectedAnswerText: 'ans2',
+    }).reason,
+    'missing_or_mismatched_input',
+  )
+
+  // Mismatched internal call_id on Generic 132 fails closed!
+  db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (7, 132, 3, ?)').run(
+    makeGenericToolDonePayload({ callId: 'tc-a', resultCallId: 'tc-b', name: 'bash' }),
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'proof-1', {
+      fromStepIdx: 7,
+      expectedCalls: [{ name: 'bash' }],
+    }).ok,
+    false,
+  )
+  db.close()
+})
+
+test('fake-agy realistic 1.5.29 step model writes in-place tool updates, outer framing, and passes trajectory proof + atomic fork truncate', async (t) => {
+  const home = makeTempHome(t)
+  const fakeAgy = fileURLToPath(new URL('./fake-agy.mjs', import.meta.url))
+  const bridge = new McpBridge(
+    {
+      authorize: () => true,
+      listTools: () => [
+        { name: 'read', description: 'Read', inputSchema: { type: 'object' } },
+        { name: 'bash', description: 'Bash', inputSchema: { type: 'object' } },
+      ],
+      callTool: async (req) => ({
+        content: [{ type: 'text', text: `${req.name}:ok` }],
+      }),
+    },
+    { keepAliveMs: 5_000 },
+  )
+  await bridge.start()
+  const proc = new AcpProcess({
+    argv: [fakeAgy, '--gemini-dir', home],
+    cwd: home,
+    clientName: 'test',
+    clientVersion: '0',
+    spawn: (argv, cwd) => {
+      const child = spawn(process.execPath, argv, { cwd, stdio: ['pipe', 'pipe', 'pipe'] })
+      let stderr = ''
+      child.stderr.on('data', (d) => { stderr += d })
+      return {
+        stdin: child.stdin,
+        stdout: child.stdout,
+        exited: new Promise((resolve) => child.on('exit', (code, signal) => resolve({ code, signal }))),
+        terminate: () => child.kill(),
+        stderrTail: () => stderr,
+      }
+    },
+  })
+  try {
+    await proc.start(10_000)
+
+    const mcpServers = [{
+      type: 'http',
+      name: 'host',
+      url: `${bridge.url}/t1`,
+      headers: [{ name: 'Authorization', value: 'Bearer secret' }],
+    }]
+    const created = await proc.newSession(
+      { cwd: home, mcpServers },
+      { onUpdate: () => {}, onPermission: () => ({ outcome: 'selected', optionId: 'allow-once' }) },
+      10_000,
+    )
+    const promptText =
+      'REALISTIC_TRAJECTORY\nOUTER_FRAMING\nINPLACE_CALL read {"path":"a.txt"}\nMCP38_CALL bash {"cmd":"echo 1"}'
+    const res1 = await proc.prompt(created.sessionId, [
+      { type: 'text', text: promptText },
+    ])
+    assert.equal(res1.stopReason, 'end_turn')
+
+    const cursors1 = readSessionCursors(home, created.sessionId)
+    assert.ok(cursors1 && cursors1.lastStepIdx >= 3)
+    const turnData1 = readSessionTurnData(home, created.sessionId, {
+      metaFloorIdx: 0,
+      lastStepIdx: -1,
+      checkStepsError: true,
+    })
+    assert.equal(turnData1?.segmentState, 'complete')
+
+    const batch1 = verifyToolBatchInTrajectory(home, created.sessionId, {
+      fromStepIdx: 1,
+      toStepIdx: cursors1.lastStepIdx,
+      expectedCalls: [
+        { name: 'read', expectedResultText: 'read:ok' },
+        { name: 'bash', expectedResultText: 'bash:ok' },
+      ],
+    })
+    assert.equal(batch1.ok, true)
+
+    const durable1 = verifyDurableTurnProof(home, created.sessionId, {
+      afterStepIdx: -1,
+      endStepIdx: cursors1.lastStepIdx,
+      expectedInputTexts: [promptText],
+      expectedAnswerText: 'RESULT(read)=read:ok | RESULT(bash)=bash:ok',
+      expectedToolCalls: [
+        { name: 'read', expectedResultText: 'read:ok' },
+        { name: 'bash', expectedResultText: 'bash:ok' },
+      ],
+    })
+    assert.equal(durable1.ok, true)
+
+    // Negative checks: partial/swapped input text or extra tool step fails closed.
+    assert.equal(
+      verifyDurableTurnProof(home, created.sessionId, {
+        afterStepIdx: -1,
+        endStepIdx: cursors1.lastStepIdx,
+        expectedInputTexts: ['REALISTIC_TRAJECTORY'],
+      }).reason,
+      'missing_or_mismatched_input',
+    )
+    assert.equal(
+      verifyToolBatchInTrajectory(home, created.sessionId, {
+        fromStepIdx: 1,
+        toStepIdx: cursors1.lastStepIdx,
+        expectedCalls: [{ name: 'read', expectedResultText: 'read:ok' }],
+      }).reason,
+      'missing_or_mismatched_tool_step',
+    )
+
+    const target1 = {
+      lastStepIdx: cursors1.lastStepIdx,
+      lastGenMetaIdx: cursors1.nextMetaIdx - 1,
+      lastExecMetaIdx: cursors1.lastExecMetaIdx,
+    }
+    const digest1 = computeSessionTrajectoryDigests(home, created.sessionId, [target1])[0]
+    assert.equal(digest1?.ok, true)
+
+    // Turn 2 advances DB; fork + atomic truncate back to target1 succeeds with expectedTrajectoryDigest.
+    await proc.prompt(created.sessionId, [{ type: 'text', text: 'REALISTIC_TRAJECTORY\nturn 2' }])
+    const forked = await proc.forkSession(
+      { sessionId: created.sessionId, cwd: home, mcpServers },
+      { onUpdate: () => {}, onPermission: () => ({ outcome: 'cancelled' }) },
+      10_000,
+    )
+    await proc.closeSession(forked.sessionId)
+    assert.equal(truncateSessionDb(home, forked.sessionId, target1, digest1.proof.digest), true)
+    assert.deepEqual(readSessionCursors(home, forked.sessionId), cursors1)
+  } finally {
+    await proc.stopAndWait()
+    await bridge.close()
+  }
+})
+
+test('regression: contradictory proofs, execution_id mismatches, step ordering, mixed media ambiguity, missing/shorter DBs, post-delete trigger, and multi-target isolation', (t) => {
+  const home = makeTempHome(t)
+  const convDir = join(home, 'agy', 'conversations')
+  mkdirSync(convDir, { recursive: true })
+  const metaTables = `
+    CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
+    CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
+  `
+
+  // 1. Contradictory tool step metadata/topCall/resCall/resTool, 38 resultUri alone, malformed args, outerErrorBytes.
+  const db1 = new DatabaseSync(join(convDir, 'contra.db'))
+  t.after(() => { try { db1.close() } catch {} })
+  db1.exec(CREATE_STEPS_1529 + metaTables)
+  const badMeta = pbBytesField(
+    4,
+    Buffer.concat([pbStringField(1, 'tc-meta'), pbStringField(2, 'read'), pbStringField(3, '{"a":1}')]),
+  )
+  // id mismatch between metadata ('tc-meta') and payload ('tc-pay').
+  db1.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (0, 132, 3, ?, ?)').run(
+    badMeta,
+    makeGenericToolDonePayload({ callId: 'tc-pay', name: 'read' }),
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'contra', { fromStepIdx: 0, toStepIdx: 0, expectedCalls: [{ name: 'read' }] }).ok,
+    false,
+  )
+  // 38 resultUri alone without inline content fails closed.
+  const tc38 = Buffer.concat([pbStringField(1, 'tc-uri'), pbStringField(2, 'read'), pbStringField(3, '{}')])
+  db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (1, 38, 3, ?)').run(
+    Buffer.concat([pbStringField(1, 'host'), pbBytesField(2, tc38), pbStringField(8, 'file:///tmp/out.txt')]),
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'contra', { fromStepIdx: 1, toStepIdx: 1, expectedCalls: [{ name: 'read' }] }).ok,
+    false,
+  )
+  // Malformed JSON args in both DB and expected MUST NOT match!
+  const tcBadJson = Buffer.concat([pbStringField(1, 'tc-badj'), pbStringField(2, 'read'), pbStringField(3, '{bad')])
+  db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (2, 38, 3, ?)').run(
+    Buffer.concat([pbStringField(1, 'host'), pbBytesField(2, tcBadJson), pbStringField(3, 'ok')]),
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'contra', { fromStepIdx: 2, toStepIdx: 2, expectedCalls: [{ name: 'read', argumentsJson: '{bad' }] }).ok,
+    false,
+  )
+  // Non-benign outer Step:31 error_details on 132 DONE fails closed.
+  const nonBenignErr = makeErrorDetailsPayload({ fullError: 'outer boom' })
+  db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (3, 132, 3, ?)').run(
+    Buffer.concat([
+      pbVarintField(1, 132),
+      pbVarintField(4, 3),
+      pbBytesField(31, nonBenignErr),
+      pbBytesField(140, makeGenericToolDonePayload({ callId: 'tc-oe', name: 'read' })),
+    ]),
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'contra', { fromStepIdx: 3, toStepIdx: 3, expectedCalls: [{ name: 'read' }] }).ok,
+    false,
+  )
+  // Undecodable DONE 38 is never skipped in verifyToolBatchInTrajectory.
+  db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (4, 132, 3, ?), (5, 38, 3, ?)').run(
+    makeGenericToolDonePayload({ callId: 'tc-ok', name: 'read', resultText: 'ok' }),
+    Buffer.from([0xff, 0xff]),
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'contra', { fromStepIdx: 4, toStepIdx: 5, expectedCalls: [{ name: 'read' }] }).reason,
+    'undecodable_or_invalid_tool_step',
+  )
+  db1.close()
+
+  // 2. Incompatible execution_id or intervening UserInput prevents 15 from clearing 17; missing tables & shorter cursor fail closed.
+  const db2 = new DatabaseSync(join(convDir, 'exec-id.db'))
+  t.after(() => { try { db2.close() } catch {} })
+  db2.exec(CREATE_STEPS_1529 + metaTables)
+  const errDet = makeErrorDetailsPayload({ fullError: 'UNAVAILABLE (code 503): down' })
+  db2.prepare('INSERT INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (0, 17, 7, ?, ?, ?)').run(
+    pbStringField(12, 'exec-1'),
+    errDet,
+    makeErrorMessagePayload(errDet),
+  )
+  // Different execution_id ('exec-2') on DONE 15 MUST NOT clear 17 ('exec-1')!
+  db2.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (1, 15, 3, ?, ?)').run(
+    pbStringField(12, 'exec-2'),
+    makePlannerPayload('wrong-exec', 2),
+  )
+  assert.equal(
+    readSessionTurnData(home, 'exec-id', { metaFloorIdx: null, lastStepIdx: -1, checkStepsError: true })?.hiddenError?.kind,
+    'server_unavailable',
+  )
+  // Same execution_id ('exec-1') after an intervening 14 UserInput ALSO must not clear 17!
+  db2.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (2, 14, 3, ?, ?), (3, 15, 3, ?, ?)').run(
+    pbStringField(12, 'exec-1'),
+    makeUserInputPayload('new input'),
+    pbStringField(12, 'exec-1'),
+    makePlannerPayload('ans-after-input', 2),
+  )
+  assert.equal(
+    readSessionTurnData(home, 'exec-id', { metaFloorIdx: null, lastStepIdx: -1, checkStepsError: true })?.hiddenError?.kind,
+    'server_unavailable',
+  )
+  // Shorter cursor MAX(steps.idx)=3 when caller passes lastStepIdx=10 -> truncated_or_undecodable (never no_new_steps).
+  assert.equal(
+    readSessionTurnData(home, 'exec-id', { metaFloorIdx: null, lastStepIdx: 10, checkStepsError: true })?.segmentState,
+    'truncated_or_undecodable',
+  )
+  // Missing executor_metadata -> missing_tables (never complete/no_new_steps).
+  db2.exec('DROP TABLE executor_metadata;')
+  assert.equal(
+    readSessionTurnData(home, 'exec-id', { metaFloorIdx: null, lastStepIdx: 3, checkStepsError: true })?.segmentState,
+    'missing_tables',
+  )
+  db2.close()
+
+  // 3. verifyDurableTurnProof rejects reordered (15, 14), extra 15, planner-only fallback when result expected, and mixed input.
+  const db3 = new DatabaseSync(join(convDir, 'order.db'))
+  t.after(() => { try { db3.close() } catch {} })
+  db3.exec(CREATE_STEPS_1529 + metaTables)
+  db3.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 15, 3, ?), (1, 14, 3, ?)').run(
+    makePlannerPayload('A', 2),
+    makeUserInputPayload('U'),
+  )
+  assert.equal(
+    verifyDurableTurnProof(home, 'order', { afterStepIdx: -1, endStepIdx: 1, expectedInputTexts: ['U'], expectedAnswerText: 'A' }).reason,
+    'reordered_or_extra_step',
+  )
+  db3.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (2, 14, 3, ?), (3, 15, 3, ?), (4, 15, 3, ?)').run(
+    makeUserInputPayload('U2'),
+    makePlannerPayload('extra', 2),
+    makePlannerPayload('A2', 2),
+  )
+  assert.equal(
+    verifyDurableTurnProof(home, 'order', { afterStepIdx: 1, endStepIdx: 4, expectedInputTexts: ['U2'], expectedAnswerText: 'A2' }).reason,
+    'trailing_step_after_answer',
+  )
+  // Planner FUNCTION_CALL without executed tool step cannot satisfy expectedResultText!
+  db3.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (5, 14, 3, ?), (6, 15, 3, ?)').run(
+    makeUserInputPayload('U3'),
+    makePlannerPayload('call', 10, [{ id: 'c1', name: 'read', argumentsJson: '{}' }]),
+  )
+  assert.equal(
+    verifyDurableTurnProof(home, 'order', {
+      afterStepIdx: 4,
+      endStepIdx: 6,
+      expectedInputTexts: ['U3'],
+      expectedToolCalls: [{ name: 'read', expectedResultText: 'ok' }],
+    }).reason,
+    'missing_or_mismatched_tool_proof',
+  )
+  // Ambiguous mixed text+image UserInput fails closed.
+  const imgB64 = Buffer.from('img-bytes', 'utf8').toString('base64')
+  db3.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (7, 14, 3, ?), (8, 15, 3, ?)').run(
+    makeUserInputPayload('mixed', [{ data: imgB64, mimeType: 'image/png' }]),
+    makePlannerPayload('ans', 2),
+  )
+  assert.equal(
+    verifyDurableTurnProof(home, 'order', {
+      afterStepIdx: 6,
+      endStepIdx: 8,
+      expectedInputTexts: ['mixed'],
+      expectedInputImages: [{ data: imgB64, mimeType: 'image/png' }],
+      expectedAnswerText: 'ans',
+    }).reason,
+    'ambiguous_mixed_input_order',
+  )
+  db3.close()
+
+  // 4. Multi-target computeSessionTrajectoryDigests keeps earlier valid target intact when later suffix is corrupt; DELETE trigger mutating retained row rolls back truncation.
+  const db4 = new DatabaseSync(join(convDir, 'multi-iso.db'))
+  t.after(() => { try { db4.close() } catch {} })
+  db4.exec(CREATE_STEPS_1529 + metaTables)
+  db4.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 14, 3, ?), (1, 15, 3, ?), (2, 14, 3, ?), (3, 15, 8, ?)').run(
+    makeUserInputPayload('u1'),
+    makePlannerPayload('a1', 2),
+    makeUserInputPayload('u2'),
+    makePlannerPayload('incomplete', 9),
+  )
+  db4.prepare('INSERT INTO gen_metadata (idx, data) VALUES (0, ?), (1, ?)').run(
+    makeGenMetadataWithRefs([0, 1]),
+    Buffer.from([0xff, 0xff]),
+  )
+  db4.prepare('INSERT INTO executor_metadata (idx, data) VALUES (0, ?), (1, ?)').run(
+    makeExecutorMetadata(1),
+    makeExecutorMetadata(99),
+  )
+  const resMulti = computeSessionTrajectoryDigests(home, 'multi-iso', [
+    { lastStepIdx: 1, lastGenMetaIdx: 0, lastExecMetaIdx: 0 },
+    { lastStepIdx: 3, lastGenMetaIdx: 1, lastExecMetaIdx: 1 },
+  ])
+  assert.equal(resMulti[0]?.ok, true)
+  assert.equal(resMulti[1]?.ok, false)
+
+  // DELETE trigger mutating retained step idx=1 while keeping MAX(idx)=1 fails post-delete reverification & rolls back!
+  db4.exec(`
+    CREATE TRIGGER mutate_retained AFTER DELETE ON steps
+    BEGIN
+      UPDATE steps SET step_payload = X'00' WHERE idx = 1;
+    END;
+  `)
+  assert.equal(
+    truncateSessionDb(home, 'multi-iso', { lastStepIdx: 1, lastGenMetaIdx: 0, lastExecMetaIdx: 0 }, resMulti[0].proof.digest),
+    false,
+  )
+  assert.equal(readSessionCursors(home, 'multi-iso')?.lastStepIdx, 3)
+  db4.close()
+})
+
+test('regression (#106): 101 SYSTEM_MESSAGE invalidates verification, rowLimitExceeded outranks 17, non-benign 15 errors fail, startStepIndex(-1) rejected, strict base64', (t) => {
+  const home = makeTempHome(t)
+  const convDir = join(home, 'agy', 'conversations')
+  mkdirSync(convDir, { recursive: true })
+  const metaTables = `
+    CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
+    CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
+  `
+
+  // 1. SYSTEM_MESSAGE=101 (outer oneof field 114) invalidates verifyDurableTurnProof, verifyToolBatchInTrajectory, and blocks 17->15 clearing.
+  const db1 = new DatabaseSync(join(convDir, 'sys-101.db'))
+  t.after(() => { try { db1.close() } catch {} })
+  db1.exec(CREATE_STEPS_1529 + metaTables)
+  const sysPayload = makeStepOuter(101, 3, 114, pbStringField(1, 'injected system'))
+  db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 14, 3, ?), (1, 101, 3, ?), (2, 15, 3, ?)').run(
+    makeUserInputPayload('hi'),
+    sysPayload,
+    makePlannerPayload('ok', 2),
+  )
+  assert.equal(
+    verifyDurableTurnProof(home, 'sys-101', {
+      afterStepIdx: -1,
+      endStepIdx: 2,
+      expectedInputTexts: ['hi'],
+      expectedAnswerText: 'ok',
+    }).reason,
+    'unexpected_step_type',
+  )
+  db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (3, 132, 3, ?), (4, 101, 3, ?)').run(
+    makeGenericToolDonePayload({ callId: 'tc-sys', name: 'bash' }),
+    sysPayload,
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'sys-101', {
+      fromStepIdx: 3,
+      toStepIdx: 4,
+      expectedCalls: [{ name: 'bash' }],
+    }).reason,
+    'unexpected_prompt_in_batch',
+  )
+  const err503 = makeErrorDetailsPayload({ fullError: 'UNAVAILABLE (code 503): down' })
+  db1.prepare('INSERT INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (5, 17, 7, ?, ?, ?), (6, 101, 3, ?, ?, ?), (7, 15, 3, ?, NULL, ?)').run(
+    pbStringField(12, 'exec-sys'),
+    err503,
+    makeErrorMessagePayload(err503),
+    pbStringField(12, 'exec-sys'),
+    sysPayload,
+    pbStringField(12, 'exec-sys'),
+    makePlannerPayload('recovered?', 2),
+  )
+  assert.equal(
+    readSessionTurnData(home, 'sys-101', { metaFloorIdx: null, lastStepIdx: 4, checkStepsError: true })?.hiddenError?.kind,
+    'server_unavailable',
+  )
+  db1.close()
+
+  // 2. Non-benign 15 error_details (column or outer Step:31) classifies as failure without 17, and never clears 17 in batch verification.
+  const db2 = new DatabaseSync(join(convDir, 'err-15.db'))
+  t.after(() => { try { db2.close() } catch {} })
+  db2.exec(CREATE_STEPS_1529 + metaTables)
+  const err429 = makeErrorDetailsPayload({ fullError: 'HTTP 429 RESOURCE_EXHAUSTED: rate limit' })
+  // Column error_details on 15 without separate 17.
+  db2.prepare('INSERT INTO steps (idx, step_type, status, error_details, step_payload) VALUES (0, 15, 7, ?, ?)').run(
+    err429,
+    makePlannerPayload('partial', 9),
+  )
+  const colErr15 = readSessionTurnData(home, 'err-15', { metaFloorIdx: null, lastStepIdx: -1, checkStepsError: true })
+  assert.equal(colErr15?.segmentState, 'error')
+  assert.equal(colErr15?.hiddenError?.kind, 'rate_limit')
+  assert.equal(colErr15?.lastSignificantStep?.stepType, 15)
+
+  // Outer Step:31 error_details on 15 without separate 17.
+  db2.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (1, 15, 3, ?)').run(
+    Buffer.concat([
+      pbVarintField(1, 15),
+      pbVarintField(4, 3),
+      pbBytesField(31, err503),
+      pbBytesField(20, makePlannerPayload('outer-err', 2)),
+    ]),
+  )
+  const outerErr15 = readSessionTurnData(home, 'err-15', { metaFloorIdx: null, lastStepIdx: 0, checkStepsError: true })
+  assert.equal(outerErr15?.segmentState, 'error')
+  assert.equal(outerErr15?.hiddenError?.kind, 'server_unavailable')
+
+  // Benign error_details on 15 does not fail.
+  const benignDet = makeErrorDetailsPayload({ fullError: 'benign note', isBenign: true })
+  db2.prepare('INSERT INTO steps (idx, step_type, status, error_details, step_payload) VALUES (2, 15, 3, ?, ?)').run(
+    benignDet,
+    makePlannerPayload('clean', 2),
+  )
+  const benignRes = readSessionTurnData(home, 'err-15', { metaFloorIdx: null, lastStepIdx: 1, checkStepsError: true })
+  assert.equal(benignRes?.segmentState, 'complete')
+  assert.equal(benignRes?.hiddenError, undefined)
+
+  // Batch verification: 15 with non-benign column or outer error MUST NOT clear 17.
+  db2.prepare('INSERT INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (3, 17, 7, ?, ?, ?), (4, 132, 3, ?, NULL, ?), (5, 15, 3, ?, ?, ?)').run(
+    pbStringField(12, 'exec-b'),
+    err503,
+    makeErrorMessagePayload(err503),
+    pbStringField(12, 'exec-b'),
+    makeGenericToolDonePayload({ callId: 'tc-b1', name: 'bash' }),
+    pbStringField(12, 'exec-b'),
+    err429,
+    makePlannerPayload('done-with-err', 2),
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'err-15', {
+      fromStepIdx: 3,
+      toStepIdx: 5,
+      expectedCalls: [{ name: 'bash' }],
+    }).reason,
+    'unrecovered_step_error',
+  )
+  db2.prepare('INSERT INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (6, 17, 7, ?, ?, ?), (7, 132, 3, ?, NULL, ?), (8, 15, 3, ?, NULL, ?)').run(
+    pbStringField(12, 'exec-b2'),
+    err503,
+    makeErrorMessagePayload(err503),
+    pbStringField(12, 'exec-b2'),
+    makeGenericToolDonePayload({ callId: 'tc-b2', name: 'bash' }),
+    pbStringField(12, 'exec-b2'),
+    Buffer.concat([
+      pbVarintField(1, 15),
+      pbVarintField(4, 3),
+      pbBytesField(31, err429),
+      pbBytesField(20, makePlannerPayload('done-outer-err', 2)),
+    ]),
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'err-15', {
+      fromStepIdx: 6,
+      toStepIdx: 8,
+      expectedCalls: [{ name: 'bash' }],
+    }).reason,
+    'unrecovered_step_error',
+  )
+  db2.close()
+
+  // 3. readSessionTurnData rowLimitExceeded outranks earlier lastSignificant=error.
+  const db3 = new DatabaseSync(join(convDir, 'trunc-17.db'))
+  t.after(() => { try { db3.close() } catch {} })
+  db3.exec(CREATE_STEPS_1529 + metaTables)
+  db3.prepare('INSERT INTO steps (idx, step_type, status, error_details, step_payload) VALUES (0, 17, 7, ?, ?)').run(
+    err503,
+    makeErrorMessagePayload(err503),
+  )
+  const insAux = db3.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 23, 3, ?)')
+  for (let i = 1; i <= 515; i++) {
+    insAux.run(i, Buffer.from('a'))
+  }
+  const truncOut = readSessionTurnData(home, 'trunc-17', {
+    metaFloorIdx: null,
+    lastStepIdx: -1,
+    checkStepsError: true,
+  })
+  assert.equal(truncOut?.segmentState, 'truncated_or_undecodable')
+  assert.equal(truncOut?.hiddenError, undefined)
+  db3.close()
+
+  // 4. computeSessionTrajectoryDigests rejects startStepIndex when lastStepIdx=-1 (no maxAllowed>=0 bypass).
+  const db4 = new DatabaseSync(join(convDir, 'start-neg1.db'))
+  t.after(() => { try { db4.close() } catch {} })
+  db4.exec(CREATE_STEPS_1529 + metaTables)
+  db4.prepare('INSERT INTO gen_metadata (idx, data) VALUES (0, ?)').run(
+    pbBytesField(1, pbBytesField(9, pbVarintField(1, 0))),
+  )
+  assert.equal(
+    computeSessionTrajectoryDigests(home, 'start-neg1', [
+      { lastStepIdx: -1, lastGenMetaIdx: 0, lastExecMetaIdx: -1 },
+    ])[0]?.reason,
+    'dangling_gen_start_reference',
+  )
+  db4.close()
+
+  // 5. Strict base64 validation rejects non-canonical/malformed encodings before decoding.
+  const db5 = new DatabaseSync(join(convDir, 'b64-strict.db'))
+  t.after(() => { try { db5.close() } catch {} })
+  db5.exec(CREATE_STEPS_1529 + metaTables)
+  const expectedGood = Buffer.from('f', 'utf8').toString('base64') // 'Zg=='
+  const badBase64s = [
+    'Zg==!', // non-base64 char
+    'Zg', // missing padding
+    'Z=g=', // misplaced '='
+    'Zg ==', // whitespace
+    'Zh==', // non-zero trailing padding bits decoding to same 'f'
+  ]
+  for (let i = 0; i < badBase64s.length; i++) {
+    const uIdx = i * 2
+    const aIdx = uIdx + 1
+    db5.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 14, 3, ?), (?, 15, 3, ?)').run(
+      uIdx,
+      makeUserInputPayload(undefined, [{ data: badBase64s[i], mimeType: 'image/png' }]),
+      aIdx,
+      makePlannerPayload('ans', 2),
+    )
+    assert.equal(
+      verifyDurableTurnProof(home, 'b64-strict', {
+        afterStepIdx: uIdx - 1,
+        endStepIdx: aIdx,
+        expectedInputImages: [{ data: expectedGood, mimeType: 'image/png' }],
+        expectedAnswerText: 'ans',
+      }).reason,
+      'missing_or_mismatched_input',
+      `expected strict base64 rejection for ${JSON.stringify(badBase64s[i])}`,
+    )
+  }
+  db5.close()
+})
+
+test('regression (CP2 r2): await_tools reconciliation, invalid executionId non-clearable in readSessionTurnData, and resolved Generic mixed media ambiguity', (t) => {
+  const home = makeTempHome(t)
+  const convDir = join(home, 'agy', 'conversations')
+  mkdirSync(convDir, { recursive: true })
+  const metaTables = `
+    CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
+    CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
+  `
+
+  // 1. verifyDurableTurnProof enforces await_tools reconciliation in order.
+  const db1 = new DatabaseSync(join(convDir, 'await-tools.db'))
+  t.after(() => { try { db1.close() } catch {} })
+  db1.exec(CREATE_STEPS_1529 + metaTables)
+
+  // 14(U) -> DONE 15(FUNCTION_CALL x) -> DONE 15(STOP 'A') with no execution MUST fail for both no-tools and x!
+  db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 14, 3, ?), (1, 15, 3, ?), (2, 15, 3, ?)').run(
+    makeUserInputPayload('U1'),
+    makePlannerPayload('', 10, [{ id: 'cx', name: 'x', argumentsJson: '{"k":1}' }]),
+    makePlannerPayload('A', 2),
+  )
+  assert.equal(
+    verifyDurableTurnProof(home, 'await-tools', {
+      afterStepIdx: -1,
+      endStepIdx: 2,
+      expectedInputTexts: ['U1'],
+      expectedAnswerText: 'A',
+    }).reason,
+    'missing_or_mismatched_tool_proof',
+  )
+  assert.equal(
+    verifyDurableTurnProof(home, 'await-tools', {
+      afterStepIdx: -1,
+      endStepIdx: 2,
+      expectedInputTexts: ['U1'],
+      expectedAnswerText: 'A',
+      expectedToolCalls: [{ name: 'x' }],
+    }).reason,
+    'missing_or_mismatched_tool_proof',
+  )
+
+  // 14(U) -> DONE 15(FUNCTION_CALL x) -> 132(y) -> DONE 15(STOP 'A') MUST fail even when expectedToolCalls=[y]!
+  db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (3, 14, 3, ?), (4, 15, 3, ?), (5, 132, 3, ?), (6, 15, 3, ?)').run(
+    makeUserInputPayload('U2'),
+    makePlannerPayload('', 10, [{ id: 'cx', name: 'x', argumentsJson: '{}' }]),
+    makeGenericToolDonePayload({ callId: 'cy', name: 'y', resultText: 'ok' }),
+    makePlannerPayload('A', 2),
+  )
+  assert.equal(
+    verifyDurableTurnProof(home, 'await-tools', {
+      afterStepIdx: 2,
+      endStepIdx: 6,
+      expectedInputTexts: ['U2'],
+      expectedAnswerText: 'A',
+      expectedToolCalls: [{ name: 'y' }],
+    }).reason,
+    'missing_or_mismatched_tool_proof',
+  )
+
+  // 14(U) -> DONE 15(FUNCTION_CALL x) -> 132(y) without trailing 15 also fails reconciliation.
+  assert.equal(
+    verifyDurableTurnProof(home, 'await-tools', {
+      afterStepIdx: 2,
+      endStepIdx: 5,
+      expectedInputTexts: ['U2'],
+      expectedToolCalls: [{ name: 'y' }],
+    }).reason,
+    'missing_or_mismatched_tool_proof',
+  )
+
+  // Reversed execution order [x2, x1] against planner [x1, x2] fails.
+  db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (7, 14, 3, ?), (8, 15, 3, ?), (9, 132, 3, ?), (10, 132, 3, ?), (11, 15, 3, ?)').run(
+    makeUserInputPayload('U3'),
+    makePlannerPayload('', 10, [
+      { id: 'c1', name: 'read', argumentsJson: '{}' },
+      { id: 'c2', name: 'bash', argumentsJson: '{}' },
+    ]),
+    makeGenericToolDonePayload({ callId: 'c2', name: 'bash', resultText: 'b' }),
+    makeGenericToolDonePayload({ callId: 'c1', name: 'read', resultText: 'r' }),
+    makePlannerPayload('A3', 2),
+  )
+  assert.equal(
+    verifyDurableTurnProof(home, 'await-tools', {
+      afterStepIdx: 6,
+      endStepIdx: 11,
+      expectedInputTexts: ['U3'],
+      expectedAnswerText: 'A3',
+      expectedToolCalls: [{ name: 'bash' }, { name: 'read' }],
+    }).reason,
+    'missing_or_mismatched_tool_proof',
+  )
+
+  // FUNCTION_CALL with 0 toolCalls followed by STOP fails.
+  db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (12, 14, 3, ?), (13, 15, 3, ?), (14, 15, 3, ?)').run(
+    makeUserInputPayload('U4'),
+    makePlannerPayload('', 10, []),
+    makePlannerPayload('A4', 2),
+  )
+  assert.equal(
+    verifyDurableTurnProof(home, 'await-tools', {
+      afterStepIdx: 11,
+      endStepIdx: 14,
+      expectedInputTexts: ['U4'],
+      expectedAnswerText: 'A4',
+    }).reason,
+    'missing_or_mismatched_tool_proof',
+  )
+
+  // Valid multi-round 14 -> 15(FUNCTION_CALL [read]) -> 132(read) -> 15(FUNCTION_CALL [bash]) -> 38(bash) -> 15(STOP 'A5') passes!
+  const readMeta = pbBytesField(
+    4,
+    Buffer.concat([pbStringField(1, 'cr'), pbStringField(2, 'read'), pbStringField(3, '{}')]),
+  )
+  db1.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (15, 14, 3, NULL, ?), (16, 15, 3, NULL, ?), (17, 132, 3, ?, ?), (18, 15, 3, NULL, ?), (19, 38, 3, NULL, ?), (20, 15, 3, NULL, ?)').run(
+    makeUserInputPayload('U5'),
+    makePlannerPayload('', 10, [{ id: 'cr', name: 'read', argumentsJson: '{}' }]),
+    readMeta,
+    makeGenericToolDonePayload({ callId: 'cr', name: 'read', resultText: 'r-ok' }),
+    makePlannerPayload('', 10, [{ id: 'cb', name: 'bash', argumentsJson: '{"cmd":"ls"}' }]),
+    makeMcpToolStepPayload({ id: 'cb', name: 'bash', argumentsJson: '{ "cmd": "ls" }', resultString: 'b-ok' }),
+    makePlannerPayload('A5', 2),
+  )
+  const validMultiRound = verifyDurableTurnProof(home, 'await-tools', {
+    afterStepIdx: 14,
+    endStepIdx: 20,
+    expectedInputTexts: ['U5'],
+    expectedAnswerText: 'A5',
+    expectedToolCalls: [
+      { name: 'read', agyToolCallId: 'cr', expectedResultText: 'r-ok' },
+      { name: 'bash', agyToolCallId: 'cb', expectedResultText: 'b-ok' },
+    ],
+  })
+  assert.equal(validMultiRound.ok, true)
+  db1.close()
+
+  // 2. readSessionTurnData preserves invalid executionId evidence as non-clearable across contradictory/truncated/malformed IDs.
+  const errDet = makeErrorDetailsPayload({ fullError: 'UNAVAILABLE (code 503): down' })
+  const checkInvalid17CannotClear = (name, rowSetup) => {
+    const db = new DatabaseSync(join(convDir, `${name}.db`))
+    t.after(() => { try { db.close() } catch {} })
+    db.exec(CREATE_STEPS_1529 + metaTables)
+    rowSetup(db)
+    db.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (1, 15, 3, NULL, ?)').run(
+      makePlannerPayload('recovered?', 2),
+    )
+    const out = readSessionTurnData(home, name, {
+      metaFloorIdx: null,
+      lastStepIdx: -1,
+      checkStepsError: true,
+    })
+    assert.equal(out?.segmentState, 'error', `${name} must remain error`)
+    assert.equal(out?.hiddenError?.kind, 'server_unavailable', `${name} hiddenError must persist`)
+    db.close()
+  }
+
+  // Contradictory col metadata vs outer Step metadata on 17.
+  checkInvalid17CannotClear('exec-contra-17', (db) => {
+    const outer17 = Buffer.concat([
+      pbVarintField(1, 17),
+      pbVarintField(4, 7),
+      pbBytesField(5, pbStringField(12, 'exec-outer')),
+      pbBytesField(24, makeErrorMessagePayload(errDet)),
+    ])
+    db.prepare('INSERT INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (0, 17, 7, ?, ?, ?)').run(
+      pbStringField(12, 'exec-col'),
+      errDet,
+      outer17,
+    )
+  })
+  // Malformed protobuf metadata on 17.
+  checkInvalid17CannotClear('exec-badproto-17', (db) => {
+    db.prepare('INSERT INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (0, 17, 7, ?, ?, ?)').run(
+      Buffer.from([0xff, 0xff]),
+      errDet,
+      makeErrorMessagePayload(errDet),
+    )
+  })
+  // Empty executionId string on 17.
+  checkInvalid17CannotClear('exec-empty-17', (db) => {
+    db.prepare('INSERT INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (0, 17, 7, ?, ?, ?)').run(
+      pbStringField(12, ''),
+      errDet,
+      makeErrorMessagePayload(errDet),
+    )
+  })
+  // Truncated metadata (>262144 bytes) on 17.
+  checkInvalid17CannotClear('exec-truncmeta-17', (db) => {
+    db.prepare('INSERT INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (0, 17, 7, ?, ?, ?)').run(
+      pbStringField(12, 'x'.repeat(270_000)),
+      errDet,
+      makeErrorMessagePayload(errDet),
+    )
+  })
+  // Truncated step_payload (>262144 bytes) on 17 (outer metadata unreadable).
+  checkInvalid17CannotClear('exec-truncpay-17', (db) => {
+    const bigErr = makeErrorDetailsPayload({ fullError: `UNAVAILABLE (code 503): ${'a'.repeat(270_000)}` })
+    db.prepare('INSERT INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (0, 17, 7, NULL, ?, ?)').run(
+      errDet,
+      makeStepOuter(17, 7, 24, makeErrorMessagePayload(bigErr)),
+    )
+  })
+  // 15 with non-benign error AND malformed metadata MUST NOT be cleared by later DONE 15 without ID.
+  checkInvalid17CannotClear('exec-err15-badmeta', (db) => {
+    db.prepare('INSERT INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (0, 15, 7, ?, ?, ?)').run(
+      Buffer.from([0xff, 0xff]),
+      errDet,
+      makePlannerPayload('partial', 9),
+    )
+  })
+
+  // Malformed/contradictory/empty executionId on DONE 15 itself never clears 17 and never yields complete.
+  const dbPlannerBad = new DatabaseSync(join(convDir, 'exec-bad-planner.db'))
+  t.after(() => { try { dbPlannerBad.close() } catch {} })
+  dbPlannerBad.exec(CREATE_STEPS_1529 + metaTables)
+  dbPlannerBad.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (0, 15, 3, ?, ?)').run(
+    pbStringField(12, ''),
+    makePlannerPayload('ok?', 2),
+  )
+  assert.equal(
+    readSessionTurnData(home, 'exec-bad-planner', { metaFloorIdx: null, lastStepIdx: -1, checkStepsError: true })?.segmentState,
+    'truncated_or_undecodable',
+  )
+  dbPlannerBad.prepare('INSERT INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (1, 17, 7, NULL, ?, ?), (2, 15, 3, ?, NULL, ?)').run(
+    errDet,
+    makeErrorMessagePayload(errDet),
+    Buffer.from([0xff, 0xff]),
+    makePlannerPayload('bad-meta-clear?', 2),
+  )
+  assert.equal(
+    readSessionTurnData(home, 'exec-bad-planner', { metaFloorIdx: null, lastStepIdx: 0, checkStepsError: true })?.segmentState,
+    'error',
+  )
+  dbPlannerBad.close()
+
+  // 3. Generic 132 mixed result across outer resText + resTool.images (or resTool.resultText/error + outer resImages) sets ambiguousMixedOrder=true and fails verification.
+  const imgBytes = Buffer.from('generic-mixed-img', 'utf8')
+  const imgB64 = imgBytes.toString('base64')
+  const imgMedia = Buffer.concat([pbStringField(1, 'image/png'), pbBytesField(2, imgBytes)])
+  const callBuf = makeGenericToolCallOnly('tc-mix', 'read')
+  const genaiImgVal = pbBytesField(
+    7,
+    pbBytesField(11, Buffer.concat([pbBytesField(2, imgBytes), pbStringField(8, 'image/png')])),
+  )
+
+  // 3a: outer resText (field 2->1) + resTool.images (field 2->9->7->7->images).
+  const payload3a = Buffer.concat([
+    pbBytesField(
+      2,
+      Buffer.concat([
+        pbStringField(1, 'caption'),
+        pbBytesField(
+          9,
+          Buffer.concat([
+            pbStringField(1, 'tc-mix'),
+            pbBytesField(7, Buffer.concat([pbStringField(1, 'read'), pbStringField(2, 'host'), pbBytesField(7, genaiImgVal)])),
+          ]),
+        ),
+      ]),
+    ),
+    callBuf,
+  ])
+  const parsed3a = extractVerifiedToolStep({
+    idx: 0,
+    stepType: 132,
+    status: 3,
+    metadataBytes: null,
+    errorDetailsBytes: null,
+    payloadBytes: payload3a,
+  })
+  assert.equal(parsed3a?.ambiguousMixedOrder, true)
+
+  // 3b: resTool.resultText (field 2->9->7->7->text) + outer resImages (field 2->4).
+  const payload3b = Buffer.concat([
+    pbBytesField(
+      2,
+      Buffer.concat([
+        pbBytesField(4, imgMedia),
+        pbBytesField(
+          9,
+          Buffer.concat([
+            pbStringField(1, 'tc-mix'),
+            pbBytesField(7, Buffer.concat([pbStringField(1, 'read'), pbStringField(2, 'host'), pbBytesField(7, pbStringField(3, 'caption'))])),
+          ]),
+        ),
+      ]),
+    ),
+    callBuf,
+  ])
+  const parsed3b = extractVerifiedToolStep({
+    idx: 1,
+    stepType: 132,
+    status: 3,
+    metadataBytes: null,
+    errorDetailsBytes: null,
+    payloadBytes: payload3b,
+  })
+  assert.equal(parsed3b?.ambiguousMixedOrder, true)
+
+  // 3c: resTool.error (field 2->9->20) + outer resImages (field 2->4).
+  const payload3c = Buffer.concat([
+    pbBytesField(
+      2,
+      Buffer.concat([
+        pbBytesField(4, imgMedia),
+        pbBytesField(
+          9,
+          Buffer.concat([
+            pbStringField(1, 'tc-mix'),
+            pbBytesField(7, Buffer.concat([pbStringField(1, 'read'), pbStringField(2, 'host')])),
+            pbStringField(20, 'boom'),
+          ]),
+        ),
+      ]),
+    ),
+    callBuf,
+  ])
+  const parsed3c = extractVerifiedToolStep({
+    idx: 2,
+    stepType: 132,
+    status: 3,
+    metadataBytes: null,
+    errorDetailsBytes: null,
+    payloadBytes: payload3c,
+  })
+  assert.equal(parsed3c?.ambiguousMixedOrder, true)
+
+  const dbMix = new DatabaseSync(join(convDir, 'gen-mix.db'))
+  t.after(() => { try { dbMix.close() } catch {} })
+  dbMix.exec(CREATE_STEPS_1529 + metaTables)
+  dbMix.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 132, 3, ?), (1, 132, 3, ?), (2, 132, 3, ?)').run(
+    payload3a,
+    payload3b,
+    payload3c,
+  )
+  for (const idx of [0, 1, 2]) {
+    const expectedText = idx === 2 ? 'boom' : 'caption'
+    assert.equal(
+      verifyToolBatchInTrajectory(home, 'gen-mix', {
+        fromStepIdx: idx,
+        toStepIdx: idx,
+        expectedCalls: [
+          {
+            name: 'read',
+            expectedResultText: expectedText,
+            expectedResultImages: [{ data: imgB64, mimeType: 'image/png' }],
+          },
+        ],
+      }).ok,
+      false,
+      `mixed text+image idx=${idx} must fail verification`,
+    )
+    assert.equal(
+      verifyToolBatchInTrajectory(home, 'gen-mix', {
+        fromStepIdx: idx,
+        toStepIdx: idx,
+        expectedCalls: [{ name: 'read', expectedResultText: expectedText }],
+      }).ok,
+      false,
+      `mixed text-only check idx=${idx} must fail verification`,
+    )
+    assert.equal(
+      verifyToolBatchInTrajectory(home, 'gen-mix', {
+        fromStepIdx: idx,
+        toStepIdx: idx,
+        expectedCalls: [{ name: 'read', expectedResultImages: [{ data: imgB64, mimeType: 'image/png' }] }],
+      }).ok,
+      false,
+      `mixed image-only check idx=${idx} must fail verification`,
+    )
+  }
+  dbMix.close()
+})
+
+test('regression (#125): verifyToolBatchInTrajectory verified leading DONE 14 and empty resultText matching without faking no-result', (t) => {
+  const home = makeTempHome(t)
+  const convDir = join(home, 'agy', 'conversations')
+  mkdirSync(convDir, { recursive: true })
+  const metaTables = `
+    CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
+    CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
+  `
+
+  // 1. Leading DONE 14 verification in verifyToolBatchInTrajectory.
+  const db1 = new DatabaseSync(join(convDir, 'lead-14.db'))
+  t.after(() => { try { db1.close() } catch {} })
+  db1.exec(CREATE_STEPS_1529 + metaTables)
+  db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 14, 3, ?), (1, 132, 3, ?)').run(
+    makeUserInputPayload('turn 1 prompt'),
+    makeGenericToolDonePayload({ callId: 'tc1', name: 'read', resultText: 'ok' }),
+  )
+  // Without expectedLeadingInput*, leading 14 is rejected.
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'lead-14', {
+      fromStepIdx: 0,
+      toStepIdx: 1,
+      expectedCalls: [{ name: 'read', expectedResultText: 'ok' }],
+    }).reason,
+    'unexpected_prompt_in_batch',
+  )
+  // With matching expectedLeadingInputTexts, leading DONE 14 succeeds and returns leadingInputStepIdx.
+  const okLead = verifyToolBatchInTrajectory(home, 'lead-14', {
+    fromStepIdx: 0,
+    toStepIdx: 1,
+    expectedLeadingInputTexts: ['turn 1 prompt'],
+    expectedCalls: [{ name: 'read', expectedResultText: 'ok' }],
+  })
+  assert.equal(okLead.ok, true)
+  assert.equal(okLead.leadingInputStepIdx, 0)
+  assert.equal(okLead.batchEndStepIdx, 1)
+
+  // Mismatched leading text fails; mixed text+image leading expectation fails.
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'lead-14', {
+      fromStepIdx: 0,
+      toStepIdx: 1,
+      expectedLeadingInputTexts: ['wrong prompt'],
+      expectedCalls: [{ name: 'read', expectedResultText: 'ok' }],
+    }).reason,
+    'missing_or_mismatched_input',
+  )
+  const imgBytes = Buffer.from('lead-img-bytes', 'utf8')
+  const imgB64 = imgBytes.toString('base64')
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'lead-14', {
+      fromStepIdx: 0,
+      toStepIdx: 1,
+      expectedLeadingInputTexts: ['turn 1 prompt'],
+      expectedLeadingInputImages: [{ data: imgB64, mimeType: 'image/png' }],
+      expectedCalls: [{ name: 'read' }],
+    }).reason,
+    'ambiguous_mixed_input_order',
+  )
+  // Missing leading 14 (starting directly at tool idx=1) fails when expectedLeadingInputTexts is supplied.
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'lead-14', {
+      fromStepIdx: 1,
+      toStepIdx: 1,
+      expectedLeadingInputTexts: ['turn 1 prompt'],
+      expectedCalls: [{ name: 'read', expectedResultText: 'ok' }],
+    }).reason,
+    'missing_or_mismatched_input',
+  )
+
+  // Leading image-only DONE 14 verifies exact image bytes.
+  db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (2, 14, 3, ?), (3, 132, 3, ?)').run(
+    makeUserInputPayload(undefined, [{ data: imgB64, mimeType: 'image/png' }]),
+    makeGenericToolDonePayload({ callId: 'tc2', name: 'bash', resultText: 'done' }),
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'lead-14', {
+      fromStepIdx: 2,
+      toStepIdx: 3,
+      expectedLeadingInputImages: [{ data: imgB64, mimeType: 'image/png' }],
+      expectedCalls: [{ name: 'bash', expectedResultText: 'done' }],
+    }).ok,
+    true,
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'lead-14', {
+      fromStepIdx: 2,
+      toStepIdx: 3,
+      expectedLeadingInputImages: [{ data: Buffer.from('other', 'utf8').toString('base64'), mimeType: 'image/png' }],
+      expectedCalls: [{ name: 'bash', expectedResultText: 'done' }],
+    }).reason,
+    'missing_or_mismatched_input',
+  )
+
+  // Rejects 14 following a tool, second 14, non-DONE 14, and 101 SYSTEM_MESSAGE.
+  db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (4, 132, 3, ?), (5, 14, 3, ?)').run(
+    makeGenericToolDonePayload({ callId: 'tc3', name: 'read', resultText: 'ok' }),
+    makeUserInputPayload('after-tool'),
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'lead-14', {
+      fromStepIdx: 4,
+      toStepIdx: 5,
+      expectedLeadingInputTexts: ['after-tool'],
+      expectedCalls: [{ name: 'read' }],
+    }).reason,
+    'unexpected_prompt_in_batch',
+  )
+  db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (6, 14, 3, ?), (7, 14, 3, ?), (8, 132, 3, ?)').run(
+    makeUserInputPayload('first'),
+    makeUserInputPayload('second'),
+    makeGenericToolDonePayload({ callId: 'tc4', name: 'read', resultText: 'ok' }),
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'lead-14', {
+      fromStepIdx: 6,
+      toStepIdx: 8,
+      expectedLeadingInputTexts: ['first'],
+      expectedCalls: [{ name: 'read' }],
+    }).reason,
+    'unexpected_prompt_in_batch',
+  )
+  db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (9, 14, 8, ?), (10, 132, 3, ?)').run(
+    makeUserInputPayload('pending'),
+    makeGenericToolDonePayload({ callId: 'tc5', name: 'read', resultText: 'ok' }),
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'lead-14', {
+      fromStepIdx: 9,
+      toStepIdx: 10,
+      expectedLeadingInputTexts: ['pending'],
+      expectedCalls: [{ name: 'read' }],
+    }).reason,
+    'user_input_not_done',
+  )
+  db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (11, 101, 3, ?), (12, 132, 3, ?)').run(
+    makeStepOuter(101, 3, 114, pbStringField(1, 'sys')),
+    makeGenericToolDonePayload({ callId: 'tc6', name: 'read', resultText: 'ok' }),
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'lead-14', {
+      fromStepIdx: 11,
+      toStepIdx: 12,
+      expectedLeadingInputTexts: ['sys'],
+      expectedCalls: [{ name: 'read' }],
+    }).reason,
+    'unexpected_prompt_in_batch',
+  )
+  db1.close()
+
+  // 2. Empty resultText matching ((actual.resultText ?? '') === expectedResultText) & rejecting faked no-result rows.
+  const db2 = new DatabaseSync(join(convDir, 'empty-tool-res.db'))
+  t.after(() => { try { db2.close() } catch {} })
+  db2.exec(CREATE_STEPS_1529 + metaTables)
+  const toolImg = Buffer.from('tool-only-img', 'utf8')
+  const toolImgB64 = toolImg.toString('base64')
+
+  // idx 0: 132 image-only (GenaiContent with image, no text -> actual.resultText is undefined).
+  // idx 1: 132 explicit empty string result (GenaiValue field 3 = '').
+  // idx 2: 38 image-only (no field 3, field 6 Media).
+  // idx 3: 38 explicit empty string result (field 3 = '').
+  // idx 4: 132 non-empty text 'extra' (must fail expectedResultText: '').
+  // idx 5: 132 call-only (no resTool at all).
+  // idx 6: 132 resTool with empty GenaiValue (sf=7 empty bytes).
+  // idx 7: 132 resTool with null_value GenaiValue (sf=7 field 1=0).
+  // idx 8: 132 resTool with empty GenaiContent (sf=7 field 7 empty bytes).
+  // idx 9: 38 with no field 3 and no images.
+  db2.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 132, 3, ?)').run(
+    makeGenericToolDonePayload({
+      callId: 't-img',
+      name: 'read',
+      resultText: '',
+      images: [{ bytes: toolImg, mimeType: 'image/png' }],
+    }),
+  )
+  db2.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (1, 132, 3, ?)').run(
+    makeGenericToolDonePayload({ callId: 't-empty', name: 'read', resultText: '' }),
+  )
+  db2.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (2, 38, 3, ?)').run(
+    Buffer.concat([
+      pbStringField(1, 'host'),
+      pbBytesField(2, Buffer.concat([pbStringField(1, 't-38img'), pbStringField(2, 'read'), pbStringField(3, '{}')])),
+      pbBytesField(6, Buffer.concat([pbStringField(1, 'image/png'), pbBytesField(2, toolImg)])),
+    ]),
+  )
+  db2.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (3, 38, 3, ?)').run(
+    makeMcpToolStepPayload({ id: 't-38empty', name: 'read', resultString: '' }),
+  )
+  db2.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (4, 132, 3, ?)').run(
+    makeGenericToolDonePayload({ callId: 't-extra', name: 'read', resultText: 'extra' }),
+  )
+  const mk132WithVal = (id, valBuf) => {
+    const tr = Buffer.concat([
+      pbStringField(1, id),
+      pbBytesField(7, Buffer.concat([pbStringField(1, 'read'), pbStringField(2, 'host'), pbBytesField(7, valBuf)])),
+    ])
+    return Buffer.concat([pbBytesField(2, pbBytesField(9, tr)), makeGenericToolCallOnly(id, 'read')])
+  }
+  db2.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (5, 132, 3, ?), (6, 132, 3, ?), (7, 132, 3, ?), (8, 132, 3, ?), (9, 38, 3, ?)').run(
+    makeGenericToolCallOnly('t-nores', 'read'),
+    mk132WithVal('t-emptygv', Buffer.alloc(0)),
+    mk132WithVal('t-nullgv', pbVarintField(1, 0)),
+    mk132WithVal('t-emptygc', pbBytesField(7, Buffer.alloc(0))),
+    Buffer.concat([
+      pbStringField(1, 'host'),
+      pbBytesField(2, Buffer.concat([pbStringField(1, 't-38nores'), pbStringField(2, 'read'), pbStringField(3, '{}')])),
+    ]),
+  )
+
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'empty-tool-res', {
+      fromStepIdx: 0,
+      toStepIdx: 0,
+      expectedCalls: [
+        {
+          name: 'read',
+          expectedResultText: '',
+          expectedResultImages: [{ data: toolImgB64, mimeType: 'image/png' }],
+        },
+      ],
+    }).ok,
+    true,
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'empty-tool-res', {
+      fromStepIdx: 1,
+      toStepIdx: 1,
+      expectedCalls: [{ name: 'read', expectedResultText: '', expectedResultImages: [] }],
+    }).ok,
+    true,
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'empty-tool-res', {
+      fromStepIdx: 2,
+      toStepIdx: 2,
+      expectedCalls: [
+        {
+          name: 'read',
+          expectedResultText: '',
+          expectedResultImages: [{ data: toolImgB64, mimeType: 'image/png' }],
+        },
+      ],
+    }).ok,
+    true,
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'empty-tool-res', {
+      fromStepIdx: 3,
+      toStepIdx: 3,
+      expectedCalls: [{ name: 'read', expectedResultText: '', expectedResultImages: [] }],
+    }).ok,
+    true,
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'empty-tool-res', {
+      fromStepIdx: 4,
+      toStepIdx: 4,
+      expectedCalls: [{ name: 'read', expectedResultText: '', expectedResultImages: [] }],
+    }).ok,
+    false,
+  )
+  for (const noResIdx of [5, 6, 7, 8, 9]) {
+    assert.equal(
+      verifyToolBatchInTrajectory(home, 'empty-tool-res', {
+        fromStepIdx: noResIdx,
+        toStepIdx: noResIdx,
+        expectedCalls: [{ name: 'read', expectedResultText: '', expectedResultImages: [] }],
+      }).ok,
+      false,
+      `no-result row idx=${noResIdx} must NOT pass expectedResultText: ''`,
+    )
+  }
+  db2.close()
+})
+
+test('regression (CP2 r3): trailing unmatched FUNCTION_CALL after executed tools, STOP/CONTENT_FILTER with toolCalls, and error_details-only truncated 17 non-clearable', (t) => {
+  const home = makeTempHome(t)
+  const convDir = join(home, 'agy', 'conversations')
+  mkdirSync(convDir, { recursive: true })
+  const metaTables = `
+    CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
+    CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
+  `
+
+  // 1. 14(U) -> 15(FUNCTION_CALL x) -> 132(x) -> 15(FUNCTION_CALL y) MUST fail even when expectedToolCalls=[x].
+  const db1 = new DatabaseSync(join(convDir, 'r3-trail.db'))
+  t.after(() => { try { db1.close() } catch {} })
+  db1.exec(CREATE_STEPS_1529 + metaTables)
+  const xMeta = pbBytesField(
+    4,
+    Buffer.concat([pbStringField(1, 'cx'), pbStringField(2, 'x'), pbStringField(3, '{}')]),
+  )
+  db1.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (0, 14, 3, NULL, ?), (1, 15, 3, NULL, ?), (2, 132, 3, ?, ?), (3, 15, 3, NULL, ?)').run(
+    makeUserInputPayload('U1'),
+    makePlannerPayload('', 10, [{ id: 'cx', name: 'x', argumentsJson: '{}' }]),
+    xMeta,
+    makeGenericToolDonePayload({ callId: 'cx', name: 'x', resultText: 'ok' }),
+    makePlannerPayload('', 10, [{ id: 'cy', name: 'y', argumentsJson: '{}' }]),
+  )
+  assert.equal(
+    verifyDurableTurnProof(home, 'r3-trail', {
+      afterStepIdx: -1,
+      endStepIdx: 3,
+      expectedInputTexts: ['U1'],
+      expectedToolCalls: [{ name: 'x', agyToolCallId: 'cx' }],
+    }).reason,
+    'missing_or_mismatched_tool_proof',
+  )
+  assert.equal(
+    verifyDurableTurnProof(home, 'r3-trail', {
+      afterStepIdx: -1,
+      endStepIdx: 3,
+      expectedInputTexts: ['U1'],
+      expectedToolCalls: [{ name: 'x' }, { name: 'y' }],
+    }).reason,
+    'missing_or_mismatched_tool_proof',
+  )
+
+  // Also 14(U) -> 132(x) -> 15(FUNCTION_CALL y) rejects expected=[x].
+  const x2Meta = pbBytesField(
+    4,
+    Buffer.concat([pbStringField(1, 'cx2'), pbStringField(2, 'x'), pbStringField(3, '{}')]),
+  )
+  db1.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (4, 14, 3, NULL, ?), (5, 132, 3, ?, ?), (6, 15, 3, NULL, ?)').run(
+    makeUserInputPayload('U2'),
+    x2Meta,
+    makeGenericToolDonePayload({ callId: 'cx2', name: 'x', resultText: 'ok' }),
+    makePlannerPayload('', 10, [{ id: 'cy2', name: 'y', argumentsJson: '{}' }]),
+  )
+  assert.equal(
+    verifyDurableTurnProof(home, 'r3-trail', {
+      afterStepIdx: 3,
+      endStepIdx: 6,
+      expectedInputTexts: ['U2'],
+      expectedToolCalls: [{ name: 'x' }],
+    }).reason,
+    'missing_or_mismatched_tool_proof',
+  )
+
+  // Planner-only proof still works for explicitly expected unexecuted calls, and rejects empty id / malformed args.
+  db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (7, 14, 3, ?), (8, 15, 3, ?)').run(
+    makeUserInputPayload('U3'),
+    makePlannerPayload('', 10, [{ id: 'cx3', name: 'x', argumentsJson: '{"a":1}' }]),
+  )
+  assert.equal(
+    verifyDurableTurnProof(home, 'r3-trail', {
+      afterStepIdx: 6,
+      endStepIdx: 8,
+      expectedInputTexts: ['U3'],
+      expectedToolCalls: [{ name: 'x', agyToolCallId: 'cx3', argumentsJson: '{"a": 1}' }],
+    }).ok,
+    true,
+  )
+  db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (9, 14, 3, ?), (10, 15, 3, ?)').run(
+    makeUserInputPayload('U4'),
+    Buffer.concat([
+      pbBytesField(7, Buffer.concat([pbStringField(1, ''), pbStringField(2, 'x'), pbStringField(3, '{}')])),
+      pbVarintField(12, 10),
+    ]),
+  )
+  assert.equal(
+    verifyDurableTurnProof(home, 'r3-trail', {
+      afterStepIdx: 8,
+      endStepIdx: 10,
+      expectedInputTexts: ['U4'],
+      expectedToolCalls: [{ name: 'x' }],
+    }).reason,
+    'missing_or_mismatched_tool_proof',
+  )
+
+  // 2. Final STOP_PATTERN=2 or CONTENT_FILTER=11 with unexpected toolCalls (or nestedToolCalls) rejected even when executedTools.length > 0.
+  db1.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (11, 14, 3, NULL, ?), (12, 132, 3, ?, ?), (13, 15, 3, NULL, ?)').run(
+    makeUserInputPayload('U5'),
+    xMeta,
+    makeGenericToolDonePayload({ callId: 'cx', name: 'x', resultText: 'ok' }),
+    makePlannerPayload('done', 2, [{ id: 'cy', name: 'y', argumentsJson: '{}' }]),
+  )
+  assert.equal(
+    verifyDurableTurnProof(home, 'r3-trail', {
+      afterStepIdx: 10,
+      endStepIdx: 13,
+      expectedInputTexts: ['U5'],
+      expectedAnswerText: 'done',
+      expectedToolCalls: [{ name: 'x' }],
+    }).reason,
+    'unexpected_tool_calls',
+  )
+  db1.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (14, 14, 3, NULL, ?), (15, 132, 3, ?, ?), (16, 15, 3, NULL, ?)').run(
+    makeUserInputPayload('U6'),
+    xMeta,
+    makeGenericToolDonePayload({ callId: 'cx', name: 'x', resultText: 'ok' }),
+    makePlannerPayload('filtered', 11, [{ id: 'cy', name: 'y', argumentsJson: '{}' }]),
+  )
+  assert.equal(
+    verifyDurableTurnProof(home, 'r3-trail', {
+      afterStepIdx: 13,
+      endStepIdx: 16,
+      expectedInputTexts: ['U6'],
+      expectedAnswerText: 'filtered',
+      expectedToolCalls: [{ name: 'x' }],
+    }).reason,
+    'unexpected_tool_calls',
+  )
+  db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (17, 14, 3, ?), (18, 15, 3, ?)').run(
+    makeUserInputPayload('U7'),
+    Buffer.concat([
+      pbStringField(1, 'clean?'),
+      pbVarintField(12, 2),
+      pbBytesField(
+        21,
+        pbBytesField(4, Buffer.concat([pbStringField(1, 'nc1'), pbBytesField(3, pbStringField(1, 'y'))])),
+      ),
+    ]),
+  )
+  assert.equal(
+    verifyDurableTurnProof(home, 'r3-trail', {
+      afterStepIdx: 16,
+      endStepIdx: 18,
+      expectedInputTexts: ['U7'],
+      expectedAnswerText: 'clean?',
+    }).reason,
+    'unexpected_tool_calls',
+  )
+  db1.close()
+
+  // 3. readSessionTurnData: 17 where only error_details > 256 KiB (outerMetadataBytes has exec-A in small step_payload) MUST NOT be cleared by ID-less or same-ID DONE 15.
+  const db2 = new DatabaseSync(join(convDir, 'r3-errdet-trunc.db'))
+  t.after(() => { try { db2.close() } catch {} })
+  db2.exec(CREATE_STEPS_1529 + metaTables)
+  const bigErrDetails = makeErrorDetailsPayload({
+    fullError: `UNAVAILABLE (code 503): ${'e'.repeat(270_000)}`,
+  })
+  const smallErrMsg = makeErrorMessagePayload(
+    makeErrorDetailsPayload({ fullError: 'UNAVAILABLE (code 503): down' }),
+  )
+  const outer17WithExecA = Buffer.concat([
+    pbVarintField(1, 17),
+    pbVarintField(4, 7),
+    pbBytesField(5, pbStringField(12, 'exec-A')),
+    pbBytesField(24, smallErrMsg),
+  ])
+  db2.prepare('INSERT INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (0, 17, 7, NULL, ?, ?), (1, 15, 3, NULL, NULL, ?)').run(
+    bigErrDetails,
+    outer17WithExecA,
+    makePlannerPayload('idless-clear?', 2),
+  )
+  const outIdless = readSessionTurnData(home, 'r3-errdet-trunc', {
+    metaFloorIdx: null,
+    lastStepIdx: -1,
+    checkStepsError: true,
+  })
+  assert.equal(outIdless?.segmentState, 'error')
+  assert.equal(outIdless?.hiddenError?.kind, 'server_unavailable')
+
+  // Even a subsequent DONE 15 claiming exec-A does NOT clear truncated 17.
+  db2.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (2, 15, 3, ?, ?)').run(
+    pbStringField(12, 'exec-A'),
+    makePlannerPayload('same-id-clear?', 2),
+  )
+  const outSameId = readSessionTurnData(home, 'r3-errdet-trunc', {
+    metaFloorIdx: null,
+    lastStepIdx: -1,
+    checkStepsError: true,
+  })
+  assert.equal(outSameId?.segmentState, 'error')
+  assert.equal(outSameId?.hiddenError?.kind, 'server_unavailable')
+  db2.close()
 })

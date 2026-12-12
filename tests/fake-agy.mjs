@@ -10,7 +10,12 @@
 //   MAXCTX <n>              record max_context_tokens = <n> in gen_metadata
 //   NOMAXCTX                skip writing gen_metadata for this prompt
 //   PROMPT_ERR              fail session/prompt after recording gen_metadata
-//   STEP <type> <payload>   record a row in steps(idx, step_type, step_payload)
+//   STEP <type> <payload>   record a row in steps (8-column 1.5.29 schema)
+//   STEP_STATUS <type> <status> <stopReason> <payload>  record explicit status/stop_reason
+//   INPLACE_CALL <tool> <json>  record 132 WAITING before MCP, UPDATE in-place to DONE after
+//   MCP38_CALL <tool> <json>    record 38 McpTool WAITING before MCP, UPDATE in-place to DONE
+//   REALISTIC_TRAJECTORY        record 14 UserInput, in-place 132 tools, 15 PlannerResponse, and gen_metadata refs
+//   OUTER_FRAMING               wrap step_payload in outer Step proto (or FAKE_AGY_STEP_FRAMING=outer)
 //   STOP <reason>           return the given stopReason from session/prompt
 //   DENYCALL <tool> <json>  native tool whose rawInput merely embeds "mcp_host_<tool>"
 //   SPOOFCALL <tool> <json> title fakes "mcp_host_<tool>" but no structured metadata
@@ -304,6 +309,48 @@ async function runToolCall(s, name, args, opts = {}) {
       return `PERMISSION_${selected.startsWith('reject') ? 'REJECTED' : 'CANCELLED'}`
     }
   }
+  let stepIdx
+  const recordStepType =
+    opts.recordStep ?? (s.realisticSteps ? 132 : undefined)
+  if (s.db && recordStepType === 132) {
+    stepIdx = s.stepSeq++
+    s.stepIndicesThisTurn?.push(stepIdx)
+    const callPayload = wrapStepPayload(
+      s,
+      132,
+      9,
+      encodeGenericToolCall(toolCallId, name, 'host', args),
+    )
+    const metaPayload = encodeStepMetadata(s.execId, {
+      id: toolCallId,
+      name,
+      argumentsJson: JSON.stringify(args),
+    })
+    s.db
+      .prepare(
+        'INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, ?, ?, 0, ?, ?)',
+      )
+      .run(stepIdx, 132, 9, metaPayload, callPayload)
+  } else if (s.db && recordStepType === 38) {
+    stepIdx = s.stepSeq++
+    s.stepIndicesThisTurn?.push(stepIdx)
+    const callPayload = wrapStepPayload(
+      s,
+      38,
+      9,
+      encodeMcpToolStep('host', toolCallId, name, JSON.stringify(args), undefined, false),
+    )
+    const metaPayload = encodeStepMetadata(s.execId, {
+      id: toolCallId,
+      name,
+      argumentsJson: JSON.stringify(args),
+    })
+    s.db
+      .prepare(
+        'INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, ?, ?, 0, ?, ?)',
+      )
+      .run(stepIdx, 38, 9, metaPayload, callPayload)
+  }
   const res = await mcp(s.mcp, {
     jsonrpc: '2.0',
     id: ++rpcId,
@@ -318,6 +365,43 @@ async function runToolCall(s, name, args, opts = {}) {
     },
   })
   let text = res.result.content.map((c) => c.text ?? `[${c.type}]`).join('')
+  const resultImages = res.result.content.filter((c) => c.type === 'image')
+  const isToolError = res.result.isError === true
+  if (s.db && stepIdx !== undefined) {
+    const donePayload =
+      recordStepType === 38
+        ? wrapStepPayload(
+            s,
+            38,
+            3,
+            encodeMcpToolStep(
+              'host',
+              toolCallId,
+              name,
+              JSON.stringify(args),
+              text || 'ok',
+              false,
+              resultImages,
+            ),
+          )
+        : wrapStepPayload(
+            s,
+            132,
+            3,
+            encodeGenericToolDone(
+              toolCallId,
+              name,
+              'host',
+              args,
+              text,
+              isToolError,
+              resultImages,
+            ),
+          )
+    s.db
+      .prepare('UPDATE steps SET status = 3, step_payload = ? WHERE idx = ?')
+      .run(donePayload, stepIdx)
+  }
   recordEvent({ event: 'mcp_result', session: s.id, tool: name, text })
   // Follow still-running notices the way the instructed agent does.
   if (!opts.noAwaitRelay) {
@@ -365,7 +449,217 @@ function encodeBytesField(fieldNum, payload) {
   ])
 }
 
-function encodeGenMetadataContextWindow(maxTokens, estimatedUsed) {
+function encodeVarintField(fieldNum, n) {
+  return Buffer.concat([encodeVarint((fieldNum << 3) | 0), encodeVarint(n)])
+}
+
+function encodeStringField(fieldNum, str) {
+  return encodeBytesField(fieldNum, Buffer.from(String(str), 'utf8'))
+}
+
+function encodeGenaiValueString(str) {
+  return encodeStringField(3, str)
+}
+
+function encodeGenaiContentResult(text, images = []) {
+  const parts = []
+  if (text.length > 0) {
+    parts.push(encodeBytesField(10, encodeStringField(3, text)))
+  }
+  for (const img of images) {
+    const imgParts = [
+      encodeBytesField(2, Buffer.from(img.data, 'base64')),
+      encodeStringField(8, img.mimeType),
+    ]
+    parts.push(encodeBytesField(11, Buffer.concat(imgParts)))
+  }
+  return encodeBytesField(7, Buffer.concat(parts))
+}
+
+function encodeGenaiStruct(obj) {
+  if (!obj || typeof obj !== 'object') return Buffer.alloc(0)
+  const fields = []
+  for (const [k, v] of Object.entries(obj)) {
+    let valBuf
+    if (v === null || v === undefined) valBuf = encodeVarintField(1, 0)
+    else if (typeof v === 'boolean') valBuf = encodeVarintField(4, v ? 1 : 0)
+    else if (typeof v === 'number') {
+      const f64 = Buffer.allocUnsafe(8)
+      f64.writeDoubleLE(v, 0)
+      valBuf = Buffer.concat([encodeVarint((2 << 3) | 1), f64])
+    } else if (typeof v === 'object' && !Array.isArray(v)) {
+      valBuf = encodeBytesField(5, encodeGenaiStruct(v))
+    } else {
+      valBuf = encodeStringField(3, typeof v === 'string' ? v : JSON.stringify(v))
+    }
+    fields.push(
+      encodeBytesField(1, Buffer.concat([encodeStringField(1, k), encodeBytesField(2, valBuf)])),
+    )
+  }
+  return Buffer.concat(fields)
+}
+
+function encodeChatToolCall(tc) {
+  const parts = []
+  if (tc.id !== undefined) parts.push(encodeStringField(1, tc.id))
+  if (tc.name !== undefined) parts.push(encodeStringField(2, tc.name))
+  if (tc.argumentsJson !== undefined) {
+    parts.push(encodeStringField(3, tc.argumentsJson))
+  }
+  return Buffer.concat(parts)
+}
+
+function encodeStepMetadata(executionId, toolCall) {
+  const parts = []
+  if (toolCall) parts.push(encodeBytesField(4, encodeChatToolCall(toolCall)))
+  if (executionId) parts.push(encodeStringField(12, executionId))
+  return Buffer.concat(parts)
+}
+
+function encodeUserInput(text, images = []) {
+  const parts = [encodeStringField(1, text)]
+  for (const img of images) {
+    parts.push(
+      encodeBytesField(
+        5,
+        Buffer.concat([
+          encodeStringField(1, img.data),
+          encodeStringField(2, img.mimeType),
+        ]),
+      ),
+    )
+  }
+  return Buffer.concat(parts)
+}
+
+function encodePlannerResponse(response, stopReason, toolCalls = []) {
+  const parts = []
+  if (response !== undefined && response.length > 0) {
+    parts.push(encodeStringField(1, response))
+  }
+  for (const tc of toolCalls) {
+    parts.push(encodeBytesField(7, encodeChatToolCall(tc)))
+  }
+  if (stopReason !== undefined) {
+    parts.push(encodeVarintField(12, stopReason))
+  }
+  return Buffer.concat(parts)
+}
+
+function encodeErrorDetails(fullError) {
+  return Buffer.concat([
+    encodeStringField(3, fullError),
+    encodeStringField(10, fullError),
+  ])
+}
+
+function encodeErrorMessage(detailsBuf) {
+  return encodeBytesField(3, detailsBuf)
+}
+
+function encodeGenericToolCall(id, name, serverName, args) {
+  const mcpCall = Buffer.concat([
+    encodeStringField(1, name),
+    encodeStringField(2, serverName),
+    encodeBytesField(3, encodeGenaiStruct(args)),
+  ])
+  const toolCallStep = Buffer.concat([
+    encodeStringField(1, id),
+    encodeBytesField(6, mcpCall),
+  ])
+  return encodeBytesField(3, toolCallStep)
+}
+
+function encodeGenericToolDone(
+  id,
+  name,
+  serverName,
+  args,
+  resultText,
+  isError,
+  images = [],
+) {
+  const callBuf = encodeGenericToolCall(id, name, serverName, args)
+  const valBuf =
+    images.length > 0
+      ? encodeGenaiContentResult(resultText, images)
+      : encodeGenaiValueString(resultText || (isError ? 'error' : 'ok'))
+  const trParts = [encodeStringField(1, id)]
+  if (isError) {
+    const fnRes = Buffer.concat([
+      encodeStringField(2, name),
+      encodeVarintField(3, 1),
+      encodeBytesField(7, valBuf),
+    ])
+    trParts.push(encodeBytesField(3, fnRes))
+    trParts.push(encodeStringField(20, resultText || 'tool error'))
+  } else {
+    const mcpRes = Buffer.concat([
+      encodeStringField(1, name),
+      encodeStringField(2, serverName),
+      encodeBytesField(7, valBuf),
+    ])
+    trParts.push(encodeBytesField(7, mcpRes))
+  }
+  const genRes = encodeBytesField(9, Buffer.concat(trParts))
+  return Buffer.concat([encodeBytesField(2, genRes), callBuf])
+}
+
+function encodeMcpToolStep(
+  serverName,
+  id,
+  name,
+  argumentsJson,
+  resultString,
+  userRejected,
+  images = [],
+) {
+  const parts = [
+    encodeStringField(1, serverName),
+    encodeBytesField(2, encodeChatToolCall({ id, name, argumentsJson })),
+  ]
+  if (resultString !== undefined) parts.push(encodeStringField(3, resultString))
+  for (const img of images) {
+    parts.push(
+      encodeBytesField(
+        5,
+        Buffer.concat([
+          encodeStringField(1, img.data),
+          encodeStringField(2, img.mimeType),
+        ]),
+      ),
+    )
+  }
+  if (userRejected) parts.push(encodeVarintField(7, 1))
+  return Buffer.concat(parts)
+}
+
+function encodeExecutorMetadata(lastStepIdx, executionId, terminationReason = 4) {
+  const parts = [encodeVarintField(1, terminationReason)]
+  if (lastStepIdx >= 0) parts.push(encodeVarintField(3, lastStepIdx))
+  if (executionId) parts.push(encodeStringField(9, executionId))
+  return Buffer.concat(parts)
+}
+
+const STEP_ONEOF_FIELD = { 14: 19, 15: 20, 17: 24, 38: 47, 132: 140 }
+
+function wrapStepPayload(s, stepType, status, innerBuf) {
+  if (!s.outerFraming) return innerBuf
+  const oneof = STEP_ONEOF_FIELD[stepType]
+  if (!oneof) return innerBuf
+  return Buffer.concat([
+    encodeVarintField(1, stepType),
+    encodeVarintField(4, status),
+    encodeBytesField(oneof, innerBuf),
+  ])
+}
+
+function encodeGenMetadataContextWindow(
+  maxTokens,
+  estimatedUsed,
+  stepIndices = [],
+  executionId = undefined,
+) {
   const parts = []
   if (estimatedUsed !== undefined) {
     parts.push(encodeVarint((1 << 3) | 0), encodeVarint(estimatedUsed))
@@ -376,7 +670,15 @@ function encodeGenMetadataContextWindow(maxTokens, estimatedUsed) {
   const ctxWindow = Buffer.concat(parts)
   const chatStart = encodeBytesField(10, ctxWindow)
   const chatModel = encodeBytesField(9, chatStart)
-  return encodeBytesField(1, chatModel)
+  const topParts = [encodeBytesField(1, chatModel)]
+  if (stepIndices.length > 0) {
+    const packed = Buffer.concat(stepIndices.map((i) => encodeVarint(i)))
+    topParts.push(encodeBytesField(2, packed))
+  }
+  if (executionId !== undefined) {
+    topParts.push(encodeStringField(4, executionId))
+  }
+  return Buffer.concat(topParts)
 }
 
 function estimatedTokensForFakePrompt(text) {
@@ -401,19 +703,50 @@ function contextWindowForFakeModel(modelId, text) {
   return 256_000
 }
 
-function recordGenMetadata(s, text) {
+function recordGenMetadata(s, text, stepIndices = []) {
   if (!s.db) return
   const tokens = contextWindowForFakeModel(s.model, text)
   const estimated = estimatedTokensForFakePrompt(text)
-  if (tokens === undefined && estimated === undefined) return
-  const blob = encodeGenMetadataContextWindow(tokens, estimated)
+  if (tokens === undefined && estimated === undefined) return null
+  const blob = encodeGenMetadataContextWindow(
+    tokens,
+    estimated,
+    stepIndices,
+    s.execId,
+  )
+  const metaIdx = s.metaSeq++
   s.db
     .prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, ?)')
-    .run(s.metaSeq++, blob, blob.length)
+    .run(metaIdx, blob, blob.length)
+  return metaIdx
 }
 
-async function runPrompt(s, text, steers = []) {
-  recordGenMetadata(s, text)
+async function runPrompt(s, text, steers = [], promptBlocks = []) {
+  s.execId = `exec-${s.id}-${s.execSeq + 1}`
+  s.outerFraming =
+    process.env.FAKE_AGY_STEP_FRAMING === 'outer' ||
+    text.includes('OUTER_FRAMING')
+  s.realisticSteps =
+    process.env.FAKE_AGY_REALISTIC_STEPS === '1' ||
+    text.includes('REALISTIC_TRAJECTORY')
+  s.stepIndicesThisTurn = []
+  const metaIdx = recordGenMetadata(s, text)
+  if (s.db && s.realisticSteps) {
+    const uiIdx = s.stepSeq++
+    s.stepIndicesThisTurn.push(uiIdx)
+    const promptImages = promptBlocks.filter((b) => b.type === 'image')
+    const uiPayload = wrapStepPayload(
+      s,
+      14,
+      3,
+      encodeUserInput(text, promptImages),
+    )
+    s.db
+      .prepare(
+        'INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 14, 3, 0, ?, ?)',
+      )
+      .run(uiIdx, encodeStepMetadata(s.execId), uiPayload)
+  }
   update(s.id, {
     sessionUpdate: 'agent_thought_chunk',
     content: { type: 'text', text: `thinking(${s.level})` },
@@ -459,6 +792,18 @@ async function runPrompt(s, text, steers = []) {
     if (line.startsWith('CALL ')) {
       const [, name, ...rest] = line.split(' ')
       const result = await runToolCall(s, name, JSON.parse(rest.join(' ')))
+      output.push(`RESULT(${name})=${result}`)
+    } else if (line.startsWith('INPLACE_CALL ')) {
+      const [, name, ...rest] = line.split(' ')
+      const result = await runToolCall(s, name, JSON.parse(rest.join(' ')), {
+        recordStep: 132,
+      })
+      output.push(`RESULT(${name})=${result}`)
+    } else if (line.startsWith('MCP38_CALL ')) {
+      const [, name, ...rest] = line.split(' ')
+      const result = await runToolCall(s, name, JSON.parse(rest.join(' ')), {
+        recordStep: 38,
+      })
       output.push(`RESULT(${name})=${result}`)
     } else if (line.startsWith('NO_AWAIT_CALL ')) {
       const [, name, ...rest] = line.split(' ')
@@ -711,11 +1056,72 @@ async function runPrompt(s, text, steers = []) {
       const sep = rest.indexOf(' ')
       const stepType = Number(sep >= 0 ? rest.slice(0, sep) : rest)
       const payload = sep >= 0 ? rest.slice(sep + 1) : ''
+      const idx = s.stepSeq++
+      s.stepIndicesThisTurn?.push(idx)
+      if (stepType === 15) {
+        const isPartial = payload.startsWith('partial')
+        const status = isPartial ? 8 : 3
+        const sr = isPartial ? 9 : 2
+        const pr = wrapStepPayload(
+          s,
+          15,
+          status,
+          encodePlannerResponse(payload, sr),
+        )
+        s.db
+          ?.prepare(
+            'INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, ?, 0, ?, ?)',
+          )
+          .run(idx, status, encodeStepMetadata(s.execId), pr)
+      } else if (stepType === 17) {
+        const errDet = encodeErrorDetails(payload)
+        const errMsg = wrapStepPayload(s, 17, 7, encodeErrorMessage(errDet))
+        s.db
+          ?.prepare(
+            'INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, error_details, step_payload) VALUES (?, 17, 7, 0, ?, ?, ?)',
+          )
+          .run(idx, encodeStepMetadata(s.execId), errDet, errMsg)
+      } else {
+        s.db
+          ?.prepare(
+            'INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, ?, 3, 0, ?, ?)',
+          )
+          .run(idx, stepType, encodeStepMetadata(s.execId), Buffer.from(payload, 'utf8'))
+      }
+    } else if (line.startsWith('STEP_STATUS ')) {
+      const [, typeRaw, statusRaw, stopRaw, ...rest] = line.split(' ')
+      const stepType = Number(typeRaw)
+      const status = Number(statusRaw)
+      const sr = Number(stopRaw)
+      const payload = rest.join(' ')
+      const idx = s.stepSeq++
+      s.stepIndicesThisTurn?.push(idx)
+      const encoded =
+        stepType === 15
+          ? wrapStepPayload(
+              s,
+              15,
+              status,
+              encodePlannerResponse(payload, sr),
+            )
+          : Buffer.from(payload, 'utf8')
       s.db
         ?.prepare(
-          'INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)',
+          'INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, ?, ?, 0, ?, ?)',
         )
-        .run(s.stepSeq++, stepType, Buffer.from(payload, 'utf8'))
+        .run(idx, stepType, status, encodeStepMetadata(s.execId), encoded)
+    } else if (line.startsWith('AUX_STEP ')) {
+      const rest = line.slice('AUX_STEP '.length)
+      const sep = rest.indexOf(' ')
+      const stepType = Number(sep >= 0 ? rest.slice(0, sep) : rest)
+      const payload = sep >= 0 ? rest.slice(sep + 1) : ''
+      const idx = s.stepSeq++
+      s.stepIndicesThisTurn?.push(idx)
+      s.db
+        ?.prepare(
+          'INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, ?, 3, 0, ?, ?)',
+        )
+        .run(idx, stepType, encodeStepMetadata(s.execId), Buffer.from(payload, 'utf8'))
     } else if (line.startsWith('STOP ')) {
       stopReason = line.slice('STOP '.length).trim()
     } else if (!inHistory && line === 'WAIT_CANCEL') {
@@ -747,14 +1153,36 @@ async function runPrompt(s, text, steers = []) {
     output.length > 0
       ? output.join(' | ')
       : `echo:${s.model}:${s.level}:${text.slice(-40)}`
+  const prIdx = s.stepSeq++
+  s.stepIndicesThisTurn?.push(prIdx)
+  const prPayload = wrapStepPayload(
+    s,
+    15,
+    3,
+    encodePlannerResponse(reply, 2),
+  )
   s.db
     ?.prepare(
-      'INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)',
+      'INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, 3, 0, ?, ?)',
     )
-    .run(s.stepSeq++, 15, Buffer.from(reply, 'utf8'))
+    .run(prIdx, encodeStepMetadata(s.execId), prPayload)
+  if (metaIdx !== null && metaIdx !== undefined && s.stepIndicesThisTurn.length > 0) {
+    const tokens = contextWindowForFakeModel(s.model, text)
+    const estimated = estimatedTokensForFakePrompt(text)
+    const updatedBlob = encodeGenMetadataContextWindow(
+      tokens,
+      estimated,
+      s.stepIndicesThisTurn,
+      s.execId,
+    )
+    s.db
+      ?.prepare('UPDATE gen_metadata SET data = ?, size = ? WHERE idx = ?')
+      .run(updatedBlob, updatedBlob.length, metaIdx)
+  }
+  const execBlob = encodeExecutorMetadata(prIdx, s.execId, 4)
   s.db
     ?.prepare('INSERT INTO executor_metadata (idx, data) VALUES (?, ?)')
-    .run(s.execSeq++, Buffer.from('ok', 'utf8'))
+    .run(s.execSeq++, execBlob)
   update(s.id, {
     sessionUpdate: 'agent_message_chunk',
     content: { type: 'text', text: reply },
@@ -842,7 +1270,7 @@ async function handleLine(line) {
         mkdirSync(brain, { recursive: true })
         const db = new DatabaseSync(join(conversations, `${s.id}.db`))
         db.exec(
-          'PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS gen_metadata (idx integer PRIMARY KEY, data blob, size integer NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS steps (idx integer PRIMARY KEY, step_type integer NOT NULL, step_payload blob); CREATE TABLE IF NOT EXISTS executor_metadata (idx integer PRIMARY KEY, data blob);',
+          'PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS gen_metadata (idx integer PRIMARY KEY, data blob, size integer NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS steps (idx integer PRIMARY KEY, step_type integer NOT NULL, status integer NOT NULL DEFAULT 3, has_subtrajectory integer NOT NULL DEFAULT 0, metadata blob, error_details blob, task_details blob, step_payload blob); CREATE TABLE IF NOT EXISTS executor_metadata (idx integer PRIMARY KEY, data blob);',
         )
         s.db = db
         writeFileSync(join(brain, 'note.md'), 'fake session')
@@ -1220,7 +1648,7 @@ async function handleLine(line) {
       const active = { id, steers: [] }
       s.activePrompt = active
       try {
-        const result = await runPrompt(s, text, active.steers)
+        const result = await runPrompt(s, text, active.steers, params.prompt)
         return send({ jsonrpc: '2.0', id: active.id, result })
       } catch (error) {
         return send({

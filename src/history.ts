@@ -8,6 +8,7 @@
  * @module pi-agy-acp/history
  */
 
+import { createHash } from 'node:crypto'
 import {
   LlmError,
   type ContentBlock,
@@ -15,6 +16,7 @@ import {
   type RequestMessage,
 } from './protocol.ts'
 import { CALL_TOOL_NAME } from './mcp-bridge.ts'
+import { digest } from './util.ts'
 
 /** Live input for a rebuild whose trailing messages are all tool results. */
 export const EMPTY_INPUT_CONTINUATION =
@@ -283,4 +285,184 @@ export function inputPrompt(
     else blocks.push(...renderTranscript([message]))
   }
   return blocks
+}
+
+// --- Canonical Checkpoint Projection Identity (§2) ---
+
+export const PROJECTION_DIGEST_PREFIX = 'sha256:v1:'
+export const PROJECTION_DIGEST_RE = /^sha256:v1:[0-9a-f]{64}$/
+
+export function isOwnProviderAssistant(
+  message: RequestMessage,
+  provider: string,
+): boolean {
+  return (
+    message.role === 'assistant' &&
+    message.source.kind === 'model' &&
+    message.source.provider === provider
+  )
+}
+
+export function messagePrefixKey(
+  message: RequestMessage,
+  index: number,
+  provider: string,
+  confirmedOwn = true,
+): string {
+  if (confirmedOwn && isOwnProviderAssistant(message, provider)) {
+    const toolCalls = message.content
+      .filter(
+        (b): b is Extract<ContentBlock, { type: 'tool-call' }> =>
+          b.type === 'tool-call',
+      )
+      .map((b) => ({ id: b.id, name: b.name, arguments: b.arguments }))
+    return `own-assistant:${digest(toolCalls)}`
+  }
+  return message.id ?? `idx-${index}`
+}
+
+function normalizeProjectionContentBlocks(
+  content: readonly ContentBlock[],
+  includeReasoning: boolean,
+): Record<string, unknown>[] {
+  const out: Record<string, unknown>[] = []
+  for (const block of content) {
+    if (block.type === 'text') {
+      out.push({ type: 'text', text: block.text })
+    } else if (block.type === 'image') {
+      out.push({ type: 'image', mimeType: block.mimeType, data: block.data })
+    } else if (block.type === 'tool-call') {
+      out.push({
+        type: 'tool-call',
+        id: block.id,
+        name: block.name,
+        arguments: block.arguments,
+      })
+    } else if (includeReasoning && block.type === 'reasoning') {
+      out.push({ type: 'reasoning', text: block.text })
+    }
+  }
+  return out
+}
+
+function normalizeProjectionMessage(
+  message: RequestMessage,
+  provider: string,
+  confirmedOwn: boolean,
+): Record<string, unknown> {
+  if (message.role === 'assistant') {
+    if (confirmedOwn && isOwnProviderAssistant(message, provider)) {
+      const toolCalls = message.content
+        .filter(
+          (b): b is Extract<ContentBlock, { type: 'tool-call' }> =>
+            b.type === 'tool-call',
+        )
+        .map((b) => ({ id: b.id, name: b.name, arguments: b.arguments }))
+      return { role: 'assistant', own: true, toolCalls }
+    }
+    return {
+      role: 'assistant',
+      own: false,
+      source: { kind: message.source.kind, provider: message.source.provider },
+      content: normalizeProjectionContentBlocks(message.content, true),
+    }
+  }
+  if (message.role === 'tool') {
+    return {
+      role: 'tool',
+      toolCallId: message.toolCallId,
+      isError: message.isError === true,
+      content: normalizeProjectionContentBlocks(message.content, false),
+    }
+  }
+  return {
+    role: message.role,
+    content: normalizeProjectionContentBlocks(message.content, false),
+  }
+}
+
+export function canonicalMessageKey(
+  message: RequestMessage,
+  provider: string,
+  confirmedOwn = false,
+): string {
+  return digest(normalizeProjectionMessage(message, provider, confirmedOwn))
+}
+
+export class BranchPayloadHasher {
+  private readonly hasher = createHash('sha256')
+
+  constructor() {
+    this.hasher.update('pi-agy-branch-payload:v1\0')
+  }
+
+  pushPrefixMessage(
+    message: RequestMessage,
+    provider: string,
+    confirmedOwn: boolean,
+  ): this {
+    const encoded = JSON.stringify(
+      normalizeProjectionMessage(message, provider, confirmedOwn),
+    )
+    this.hasher.update(`P${encoded.length}:`)
+    this.hasher.update(encoded)
+    this.hasher.update('\0')
+    return this
+  }
+
+  digestWithAnchor(
+    anchorMessage: RequestMessage,
+    provider: string,
+    confirmedOwn = true,
+  ): string {
+    const clone = this.hasher.copy()
+    const encoded = JSON.stringify(
+      normalizeProjectionMessage(anchorMessage, provider, confirmedOwn),
+    )
+    clone.update(`A${encoded.length}:`)
+    clone.update(encoded)
+    clone.update('\0')
+    return `${PROJECTION_DIGEST_PREFIX}${clone.digest('hex')}`
+  }
+}
+
+export function computeBranchPayloadDigest(
+  prefixMessages: readonly RequestMessage[],
+  anchorMessage: RequestMessage,
+  provider: string,
+  confirmedOwnIndices?: ReadonlySet<number>,
+): string {
+  const hasher = new BranchPayloadHasher()
+  for (let i = 0; i < prefixMessages.length; i++) {
+    hasher.pushPrefixMessage(
+      prefixMessages[i]!,
+      provider,
+      confirmedOwnIndices?.has(i) === true,
+    )
+  }
+  return hasher.digestWithAnchor(anchorMessage, provider, true)
+}
+
+export function computeCheckpointProjectionDigest(input: {
+  systemHash: string
+  branchPayloadDigest: string
+  toolsDigest: string
+  knownTools: Readonly<Record<string, string>>
+  anchorEntryId: string
+}): string {
+  const sortedKnownTools = Object.entries(input.knownTools).sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  )
+  return `${PROJECTION_DIGEST_PREFIX}${createHash('sha256')
+    .update(
+      JSON.stringify({
+        v: 1,
+        systemHash: input.systemHash,
+        branchPayloadDigest: input.branchPayloadDigest,
+        toolsDigest: input.toolsDigest,
+        knownTools: sortedKnownTools,
+        anchorEntryId: input.anchorEntryId,
+      }),
+    )
+    .digest('hex')}`
 }

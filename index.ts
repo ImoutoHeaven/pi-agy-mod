@@ -6,10 +6,16 @@ import {
 } from '@earendil-works/pi-coding-agent'
 import {
   AntigravityRuntime,
-  parseSessionCheckpoint,
   type RuntimeHost,
-  type SessionCheckpoint,
 } from './src/runtime.ts'
+import {
+  CHECKPOINT_ENTRY_TYPE,
+  checkpointDedupKey,
+  inspectCommittedBranch,
+  type BranchInspection,
+  type BranchSessionManager,
+  type RetainedForkCandidate,
+} from './src/branch.ts'
 import {
   asQuotaDisplay,
   DEFAULT_CONFIG,
@@ -206,23 +212,98 @@ export default function (
           : undefined,
       )
   }
-  const CHECKPOINT_ENTRY_TYPE = 'pi-agy-checkpoint'
-  const BOUNDARY_REWRITE_TYPES = new Set(['compaction', 'context_edit'])
-  const NON_TURN_METADATA_TYPES = new Set([
-    'custom',
-    'label',
-    'model_change',
-    'thinking_level_change',
-    'usage',
-    'session_info',
-  ])
   const lastPersistedCheckpoint = new Map<string, string>()
   const lastHandledRewriteId = new Map<string, string>()
+  const retainedForkBySession = new Map<
+    string,
+    readonly RetainedForkCandidate[]
+  >()
+  const inspectionCacheBySession = new Map<
+    string,
+    {
+      readonly sessionManager: unknown
+      readonly leafId: string | null
+      readonly entryCount: number
+      readonly inspection: BranchInspection
+    }
+  >()
+  const clearBranchTracking = (sid?: string): void => {
+    if (!sid) {
+      lastPersistedCheckpoint.clear()
+      lastHandledRewriteId.clear()
+      retainedForkBySession.clear()
+      inspectionCacheBySession.clear()
+      return
+    }
+    lastPersistedCheckpoint.delete(sid)
+    lastHandledRewriteId.delete(sid)
+    retainedForkBySession.delete(sid)
+    inspectionCacheBySession.delete(sid)
+  }
+  const inspectSessionBranch = (
+    sid: string | undefined,
+    sessionManager?: ExtensionContext['sessionManager'],
+    forkPreviousSessionFile?: string,
+  ): BranchInspection => {
+    const sm = sessionManager as BranchSessionManager | undefined
+    const retained = sid ? retainedForkBySession.get(sid) : undefined
+    const canCache =
+      sid !== undefined &&
+      forkPreviousSessionFile === undefined &&
+      sm !== undefined &&
+      typeof sm.getEntryCount === 'function'
+    if (canCache) {
+      const leafId = typeof sm.getLeafId === 'function' ? sm.getLeafId() : null
+      const entryCount = sm.getEntryCount!()
+      const cached = inspectionCacheBySession.get(sid)
+      if (
+        cached !== undefined &&
+        cached.sessionManager === sm &&
+        cached.leafId === leafId &&
+        cached.entryCount === entryCount
+      ) {
+        return cached.inspection
+      }
+      const inspection = inspectCommittedBranch(sm, config.provider, {
+        ...(retained !== undefined ? { retainedForkCandidates: retained } : {}),
+      })
+      inspectionCacheBySession.set(sid, {
+        sessionManager: sm,
+        leafId,
+        entryCount,
+        inspection,
+      })
+      return inspection
+    }
+    const inspection = inspectCommittedBranch(sm, config.provider, {
+      ...(forkPreviousSessionFile !== undefined
+        ? { forkPreviousSessionFile }
+        : {}),
+      ...(retained !== undefined ? { retainedForkCandidates: retained } : {}),
+    })
+    if (sid !== undefined) {
+      if (inspection.retainedForkCandidates.length > 0) {
+        retainedForkBySession.set(sid, inspection.retainedForkCandidates)
+      } else if (forkPreviousSessionFile !== undefined) {
+        retainedForkBySession.delete(sid)
+      }
+      if (sm !== undefined && typeof sm.getEntryCount === 'function') {
+        inspectionCacheBySession.set(sid, {
+          sessionManager: sm,
+          leafId: typeof sm.getLeafId === 'function' ? sm.getLeafId() : null,
+          entryCount: sm.getEntryCount(),
+          inspection,
+        })
+      } else {
+        inspectionCacheBySession.delete(sid)
+      }
+    }
+    return inspection
+  }
   const reset = (): Promise<void> => {
     invalidatePendingUi()
     warned.clear()
-    lastPersistedCheckpoint.clear()
-    lastHandledRewriteId.clear()
+    clearBranchTracking()
     const current = currentState()
     if (current.kind === 'disposed') return Promise.resolve()
     if (current.kind === 'resetting') return current.promise
@@ -251,64 +332,11 @@ export default function (
     }
     return done.promise
   }
-  type EntryLike = {
-    id?: unknown
-    parentId?: unknown
-    type?: unknown
-    customType?: unknown
-    data?: unknown
-    targetId?: unknown
-    replacement?: unknown
-    message?: { role?: unknown; stopReason?: unknown }
-  }
-  const isBoundaryRewrite = (entry: EntryLike | undefined): boolean =>
-    typeof entry?.type === 'string' && BOUNDARY_REWRITE_TYPES.has(entry.type)
-  const trailingBoundaryRewriteId = (
-    sessionManager?: ExtensionContext['sessionManager'],
-  ): string | undefined => {
-    if (typeof sessionManager?.getBranch !== 'function') return undefined
-    const branch = sessionManager.getBranch() as readonly EntryLike[]
-    let anchorIdx = -1
-    for (let i = branch.length - 1; i >= 0; i--) {
-      const entry = branch[i]
-      if (
-        entry?.type === 'message' &&
-        entry.message?.role !== 'bashExecution'
-      ) {
-        anchorIdx = i
-        break
-      }
-    }
-    const anchor = anchorIdx >= 0 ? branch[anchorIdx] : undefined
-    const isErrorAssistantAnchor =
-      anchor?.message?.role === 'assistant' &&
-      anchor.message?.stopReason === 'error' &&
-      typeof anchor.id === 'string'
-    for (let i = branch.length - 1; i > anchorIdx; i--) {
-      const entry = branch[i]
-      if (!isBoundaryRewrite(entry)) continue
-      // Pi auto-retry appends a null-replacement context_edit to omit the failed
-      // assistant attempt; preserve the live session and failedTurn tracking for it.
-      if (
-        entry?.type === 'context_edit' &&
-        entry.replacement === null &&
-        isErrorAssistantAnchor &&
-        entry.targetId === anchor.id
-      ) {
-        continue
-      }
-      return typeof entry?.id === 'string' && entry.id.length > 0
-        ? entry.id
-        : `${i}:${String(entry?.type)}`
-    }
-    return undefined
-  }
-  const syncHandledRewrite = (
+  const syncRewriteMarker = (
     sid: string | undefined,
-    sessionManager?: ExtensionContext['sessionManager'],
+    rewriteId: string | undefined,
   ): void => {
     if (!sid) return
-    const rewriteId = trailingBoundaryRewriteId(sessionManager)
     if (rewriteId !== undefined) lastHandledRewriteId.set(sid, rewriteId)
     else lastHandledRewriteId.delete(sid)
   }
@@ -322,172 +350,70 @@ export default function (
     }
     return undefined
   }
-  const resetAndStageCheckpoint = async (
+  const resetAndSyncBranch = async (
     current: AntigravityRuntime,
     sid: string | undefined,
     sessionManager?: ExtensionContext['sessionManager'],
+    options?: { readonly forkPreviousSessionFile?: string },
   ): Promise<void> => {
+    if (sid) inspectionCacheBySession.delete(sid)
     await resetPreservingArtifacts(current, sid)
     if (sid && activeRuntime() === current) {
-      const cp = findBranchCheckpoint(sessionManager)
-      if (cp !== undefined) current.stageCheckpoint(sid, cp)
+      const inspection = inspectSessionBranch(
+        sid,
+        sessionManager,
+        options?.forkPreviousSessionFile,
+      )
+      syncRewriteMarker(sid, inspection.latestRewriteId)
+      current.syncBranchState(sid, inspection.state)
     }
-  }
-  const findBranchCheckpoint = (
-    sessionManager?: ExtensionContext['sessionManager'],
-  ): SessionCheckpoint | undefined => {
-    if (!sessionManager) return undefined
-    const extract = (entry: unknown): SessionCheckpoint | undefined => {
-      if (
-        entry !== null &&
-        typeof entry === 'object' &&
-        (entry as EntryLike).type === 'custom' &&
-        (entry as EntryLike).customType === CHECKPOINT_ENTRY_TYPE
-      ) {
-        return parseSessionCheckpoint((entry as EntryLike).data)
-      }
-      return undefined
-    }
-    let entries: readonly EntryLike[] | undefined
-    const getEntries = (): readonly EntryLike[] => {
-      if (entries === undefined) {
-        entries =
-          typeof sessionManager.getEntries === 'function'
-            ? (sessionManager.getEntries() as readonly EntryLike[])
-            : []
-      }
-      return entries
-    }
-    let childrenByParent:
-      | Map<string, { entry: EntryLike; index: number }[]>
-      | undefined
-    const findMetadataDescendant = (
-      rootId: string,
-    ): SessionCheckpoint | undefined => {
-      const allEntries = getEntries()
-      if (allEntries.length === 0) return undefined
-      if (childrenByParent === undefined) {
-        childrenByParent = new Map()
-        for (let i = 0; i < allEntries.length; i++) {
-          const entry = allEntries[i]
-          if (typeof entry?.parentId !== 'string') continue
-          let list = childrenByParent.get(entry.parentId)
-          if (list === undefined) {
-            list = []
-            childrenByParent.set(entry.parentId, list)
-          }
-          list.push({ entry, index: i })
-        }
-      }
-      let best: { cp: SessionCheckpoint; index: number } | undefined
-      const visited = new Set<string>([rootId])
-      const stack = [rootId]
-      while (stack.length > 0) {
-        const parentId = stack.pop()!
-        const children = childrenByParent.get(parentId)
-        if (children === undefined) continue
-        for (const { entry, index } of children) {
-          const cp = extract(entry)
-          if (cp !== undefined && (best === undefined || index > best.index)) {
-            best = { cp, index }
-          }
-          if (
-            typeof entry.type === 'string' &&
-            NON_TURN_METADATA_TYPES.has(entry.type) &&
-            typeof entry.id === 'string' &&
-            !visited.has(entry.id)
-          ) {
-            visited.add(entry.id)
-            stack.push(entry.id)
-          }
-        }
-      }
-      return best?.cp
-    }
-    if (typeof sessionManager.getBranch === 'function') {
-      const branch = sessionManager.getBranch() as readonly EntryLike[]
-      let branchIndexById: Map<string, number> | undefined
-      let minEditedTargetIdx = Number.POSITIVE_INFINITY
-      for (let i = branch.length - 1; i >= 0; i--) {
-        const entry = branch[i]
-        if (entry?.type === 'compaction') break
-        if (entry?.type === 'context_edit') {
-          if (typeof entry.targetId !== 'string' || entry.targetId.length === 0) {
-            break
-          }
-          if (branchIndexById === undefined) {
-            branchIndexById = new Map()
-            for (let j = 0; j < branch.length; j++) {
-              const id = branch[j]?.id
-              if (typeof id === 'string') branchIndexById.set(id, j)
-            }
-          }
-          const targetIdx = branchIndexById.get(entry.targetId)
-          if (targetIdx === undefined) break
-          if (targetIdx < minEditedTargetIdx) minEditedTargetIdx = targetIdx
-          continue
-        }
-        if (i >= minEditedTargetIdx) continue
-        const cp = extract(entry)
-        if (cp !== undefined) return cp
-        if (
-          (i === branch.length - 1 ||
-            entry?.type === 'message' ||
-            entry?.type === 'custom_message') &&
-          typeof entry?.id === 'string'
-        ) {
-          const attached = findMetadataDescendant(entry.id)
-          if (attached !== undefined) return attached
-        }
-      }
-      return undefined
-    }
-    if (typeof sessionManager.getLeafId === 'function') {
-      const leafId = sessionManager.getLeafId()
-      if (typeof leafId === 'string' && leafId.length > 0) {
-        const leafEntry = getEntries().find((entry) => entry?.id === leafId)
-        if (isBoundaryRewrite(leafEntry)) return undefined
-        const cp = extract(leafEntry)
-        if (cp !== undefined) return cp
-        return findMetadataDescendant(leafId)
-      }
-    }
-    return undefined
   }
   pi.on('session_tree', async (_event, ctx) => {
     trackSession(ctx)
     const sid = ctx?.sessionManager?.getSessionId?.()
-    if (sid) lastPersistedCheckpoint.delete(sid)
-    syncHandledRewrite(sid, ctx?.sessionManager)
-    const current = activeRuntime()
-    if (!current) return
-    await resetAndStageCheckpoint(current, sid, ctx?.sessionManager)
-  })
-  pi.on('session_compact', (_event, ctx) => {
-    trackSession(ctx)
-    const sid = ctx?.sessionManager?.getSessionId?.()
-    if (sid) lastPersistedCheckpoint.delete(sid)
-    syncHandledRewrite(sid, ctx?.sessionManager)
-    const current = activeRuntime()
-    if (!current) return
-    return resetPreservingArtifacts(current, sid)
-  })
-  pi.on('before_agent_start', (_event, ctx) => {
-    trackSession(ctx)
-  })
-  pi.on('turn_start', async (_event, ctx) => {
-    trackSession(ctx)
-    const sid = ctx?.sessionManager?.getSessionId?.()
-    const rewriteId = trailingBoundaryRewriteId(ctx?.sessionManager)
-    if (rewriteId === undefined) return
-    const current = activeRuntime()
-    if (!current) return
-    if (sid && lastHandledRewriteId.get(sid) === rewriteId) return
     if (sid) {
+      lastPersistedCheckpoint.delete(sid)
+      inspectionCacheBySession.delete(sid)
+    }
+    const current = activeRuntime()
+    if (!current) return
+    await resetAndSyncBranch(current, sid, ctx?.sessionManager)
+  })
+  pi.on('session_compact', async (_event, ctx) => {
+    trackSession(ctx)
+    const sid = ctx?.sessionManager?.getSessionId?.()
+    if (sid) {
+      lastPersistedCheckpoint.delete(sid)
+      retainedForkBySession.delete(sid)
+      inspectionCacheBySession.delete(sid)
+    }
+    const current = activeRuntime()
+    if (!current) return
+    await resetAndSyncBranch(current, sid, ctx?.sessionManager)
+  })
+  const handleTurnBoundary = async (ctx: ExtensionContext): Promise<void> => {
+    trackSession(ctx)
+    const sid = ctx?.sessionManager?.getSessionId?.()
+    const current = activeRuntime()
+    if (!current || !sid) return
+    const inspection = inspectSessionBranch(sid, ctx?.sessionManager)
+    const rewriteId = inspection.latestRewriteId
+    if (
+      rewriteId !== undefined &&
+      lastHandledRewriteId.get(sid) !== rewriteId
+    ) {
       lastHandledRewriteId.set(sid, rewriteId)
       lastPersistedCheckpoint.delete(sid)
+      await resetAndSyncBranch(current, sid, ctx?.sessionManager)
+      return
     }
-    await resetAndStageCheckpoint(current, sid, ctx?.sessionManager)
+    current.syncBranchState(sid, inspection.state)
+  }
+  pi.on('before_agent_start', async (_event, ctx) => {
+    await handleTurnBoundary(ctx)
+  })
+  pi.on('turn_start', async (_event, ctx) => {
+    await handleTurnBoundary(ctx)
   })
   pi.on('session_start', async (event, ctx) => {
     trackSession(ctx)
@@ -503,20 +429,29 @@ export default function (
       return
     }
     const sid = ctx?.sessionManager?.getSessionId?.()
-    syncHandledRewrite(sid, ctx?.sessionManager)
     if (['new', 'resume', 'fork'].includes(event.reason)) {
+      if (sid) clearBranchTracking(sid)
       await resetPreservingArtifacts(current, sid)
+    } else if (sid) {
+      inspectionCacheBySession.delete(sid)
     }
-    if (
-      sid &&
-      activeRuntime() === current &&
-      (event.reason === 'resume' ||
+    if (sid && activeRuntime() === current) {
+      const inspection = inspectSessionBranch(
+        sid,
+        ctx?.sessionManager,
+        event.reason === 'fork' ? event.previousSessionFile : undefined,
+      )
+      syncRewriteMarker(sid, inspection.latestRewriteId)
+      if (
+        event.reason === 'resume' ||
         event.reason === 'fork' ||
         event.reason === 'startup' ||
-        event.reason === 'reload')
-    ) {
-      const cp = findBranchCheckpoint(ctx?.sessionManager)
-      if (cp !== undefined) current.stageCheckpoint(sid, cp)
+        event.reason === 'reload'
+      ) {
+        current.syncBranchState(sid, inspection.state)
+      } else {
+        current.syncBranchState(sid, { ...inspection.state, candidates: [] })
+      }
     }
     if (ctx?.hasUI && activeRuntime() === current && epoch === uiEpoch)
       updateStatus(ctx, current.quota.peek())
@@ -526,8 +461,7 @@ export default function (
     if (sid) {
       activeSessions.delete(sid)
       uiSessions.delete(sid)
-      lastPersistedCheckpoint.delete(sid)
-      lastHandledRewriteId.delete(sid)
+      clearBranchTracking(sid)
     }
     const preserve =
       event?.reason === 'fork' ||
@@ -595,26 +529,50 @@ export default function (
     if (!current) return
     const sid = ctx?.sessionManager?.getSessionId?.()
     if (sid) current.settleConversation(sid)
+    const inspection = inspectSessionBranch(sid, ctx?.sessionManager)
     let boundaryReset: Promise<void> | undefined
-    const trailingRewriteId = trailingBoundaryRewriteId(ctx?.sessionManager)
-    if (trailingRewriteId !== undefined) {
+    const rewriteId = inspection.latestRewriteId
+    const hasUnhandledRewrite =
+      rewriteId !== undefined &&
+      (!sid || lastHandledRewriteId.get(sid) !== rewriteId)
+    if (hasUnhandledRewrite || inspection.hasRewriteAfterLastAssistant) {
       if (sid) lastPersistedCheckpoint.delete(sid)
-      if (!sid || lastHandledRewriteId.get(sid) !== trailingRewriteId) {
-        if (sid) lastHandledRewriteId.set(sid, trailingRewriteId)
-        boundaryReset = resetAndStageCheckpoint(current, sid, ctx?.sessionManager)
+      if (hasUnhandledRewrite) {
+        if (sid && rewriteId !== undefined) {
+          lastHandledRewriteId.set(sid, rewriteId)
+        }
+        boundaryReset = resetAndSyncBranch(current, sid, ctx?.sessionManager)
+      } else if (sid) {
+        current.syncBranchState(sid, inspection.state)
       }
-    } else if (
-      sid &&
-      event?.aborted !== true &&
-      ctx?.model?.provider === config.provider &&
-      typeof pi.appendEntry === 'function'
-    ) {
-      const cp = current.captureCheckpoint(sid)
-      if (cp !== undefined) {
-        const marker = `${cp.acpSessionId}:${cp.lastStepIdx}:${cp.lastGenMetaIdx}:${cp.lastExecMetaIdx}`
-        if (lastPersistedCheckpoint.get(sid) !== marker) {
-          lastPersistedCheckpoint.set(sid, marker)
-          pi.appendEntry(CHECKPOINT_ENTRY_TYPE, cp)
+    } else {
+      if (sid) current.syncBranchState(sid, inspection.state)
+      if (
+        sid &&
+        event?.aborted !== true &&
+        ctx?.model?.provider === config.provider &&
+        typeof pi.appendEntry === 'function' &&
+        inspection.anchorEvidence !== undefined
+      ) {
+        const cp = current.captureCheckpoint(sid, inspection.anchorEvidence)
+        const anchorId = inspection.anchorEvidence.anchorEntryId
+        const alreadyOnBranch =
+          cp !== undefined &&
+          inspection.candidates.some(
+            (existing) =>
+              existing.anchorEntryId === anchorId &&
+              checkpointDedupKey(existing, existing.anchorEntryId) ===
+                checkpointDedupKey(cp, anchorId),
+          )
+        if (cp !== undefined && !alreadyOnBranch) {
+          const marker = `${cp.acpSessionId}:${cp.lastStepIdx}:${cp.lastGenMetaIdx}:${cp.lastExecMetaIdx}:${cp.anchorEntryId ?? ''}`
+          if (lastPersistedCheckpoint.get(sid) !== marker) {
+            lastPersistedCheckpoint.set(sid, marker)
+            pi.appendEntry(CHECKPOINT_ENTRY_TYPE, cp)
+            inspectionCacheBySession.delete(sid)
+            const updated = inspectSessionBranch(sid, ctx?.sessionManager)
+            current.syncBranchState(sid, updated.state)
+          }
         }
       }
     }

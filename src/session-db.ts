@@ -22,6 +22,35 @@ import {
 } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import {
+  CLEAN_PLANNER_STOP_REASONS,
+  SAFE_PLANNER_STOP_REASONS,
+  STEP_STATUS,
+  STEP_TYPE,
+  STEPS_1529_COLUMNS,
+  STOP_REASON,
+  TRAJECTORY_DIGEST_RE,
+  TRAJECTORY_DIGEST_VERSION,
+  TrajectoryDigestHasher,
+  canonicalArgumentsDigest,
+  decodeErrorDetails,
+  decodeErrorMessageText,
+  decodeExecutorMetadataLastStepIdx,
+  decodeGenMetadataRefs,
+  decodeGenericStep,
+  decodePlannerResponse,
+  decodeStepMetadata,
+  decodeUserInput,
+  extractVerifiedToolStep,
+  matchToolCallProof,
+  unwrapStepPayload,
+  verifyImageSequence,
+  type ExpectedImageContent,
+  type ExpectedToolCallProof,
+  type StepDigestRow,
+  type VerifiedImageEntry,
+  type VerifiedToolStep,
+} from './trajectory-proof.ts'
 import { isValidBridgeTools, type BridgeTool } from './mcp-bridge.ts'
 import type {
   FailureDisposition,
@@ -111,6 +140,23 @@ export interface ReadSessionTurnDataOptions {
   maxMetaRows?: number
 }
 
+/** Segment-level SQLite observation state returned by `readSessionTurnData`. */
+export type SegmentState =
+  | 'no_new_steps'
+  | 'error'
+  | 'incomplete'
+  | 'complete'
+  | 'missing_tables'
+  | 'truncated_or_undecodable'
+
+/** Summary of the last inference-relevant step observed in a prompt segment. */
+export interface SegmentStepSummary {
+  readonly idx: number
+  readonly stepType: number
+  readonly status: number
+  readonly stopReason?: number
+}
+
 /** Telemetry and optional hidden API error observed from one session DB read. */
 export interface SessionTurnData {
   unchanged?: boolean
@@ -118,6 +164,11 @@ export interface SessionTurnData {
   maxContextTokens?: number
   estimatedTokensUsed?: number
   hiddenError?: ClassifiedFailure
+  segmentState?: SegmentState
+  cursors?: SessionCursors
+  hasNewSteps?: boolean
+  reachedModel?: boolean
+  lastSignificantStep?: SegmentStepSummary
 }
 
 function isRealDirectory(path: string): boolean {
@@ -1391,6 +1442,99 @@ export function classifyStepErrorPayload(
   })
 }
 
+const DEFAULT_MAX_STEP_ROWS = 512
+const DEFAULT_MAX_STEP_PAYLOAD_BYTES = 262_144
+const MAX_PROOF_STEP_PAYLOAD_BYTES = 16 * 1024 * 1024
+const MAX_SEGMENT_TOTAL_BYTES = 32 * 1024 * 1024
+
+export {
+  TRAJECTORY_DIGEST_VERSION,
+  TRAJECTORY_DIGEST_RE,
+  type ExpectedImageContent,
+  type ExpectedToolCallProof,
+  type VerifiedToolStep,
+}
+
+export interface TrajectoryTarget {
+  readonly lastStepIdx: number
+  readonly lastGenMetaIdx: number
+  readonly lastExecMetaIdx: number
+}
+
+export interface TrajectoryDigestProof {
+  readonly version: typeof TRAJECTORY_DIGEST_VERSION
+  readonly target: TrajectoryTarget
+  readonly stepCount: number
+  readonly digest: string
+}
+
+export type TrajectoryVerifyResult =
+  | { readonly ok: true; readonly proof: TrajectoryDigestProof }
+  | { readonly ok: false; readonly reason: string }
+
+export interface DurableTurnProofRequest {
+  readonly afterStepIdx: number
+  readonly endStepIdx: number
+  readonly expectedInputTexts?: readonly string[]
+  readonly expectedInputImages?: readonly ExpectedImageContent[]
+  readonly expectedAnswerText?: string
+  readonly requireNonEmptyAnswerText?: boolean
+  readonly expectedToolCalls?: readonly ExpectedToolCallProof[]
+}
+
+export type DurableProofResult =
+  | {
+      readonly ok: true
+      readonly answerStepIdx: number
+      readonly inputStepIdx?: number
+    }
+  | { readonly ok: false; readonly reason: string }
+
+export interface ToolBatchProofRequest {
+  readonly fromStepIdx: number
+  readonly toStepIdx?: number
+  readonly expectedCalls: readonly ExpectedToolCallProof[]
+  readonly expectedLeadingInputTexts?: readonly string[]
+  readonly expectedLeadingInputImages?: readonly ExpectedImageContent[]
+}
+
+export type ToolBatchProofResult =
+  | {
+      readonly ok: true
+      readonly batchEndStepIdx: number
+      readonly matchedSteps: readonly VerifiedToolStep[]
+      readonly leadingInputStepIdx?: number
+    }
+  | { readonly ok: false; readonly reason: string }
+
+function withReadSnapshot<T>(
+  home: string,
+  sessionId: string,
+  onInvalidOrMissing: (kind: 'missing' | 'invalid') => T,
+  onError: () => T,
+  fn: (db: DatabaseSync, stamp: string, tables: Set<string>) => T,
+): T {
+  const resolved = resolveSessionDbPath(home, sessionId)
+  if (resolved.kind !== 'ok') return onInvalidOrMissing(resolved.kind)
+  let db: DatabaseSync | undefined
+  let inTx = false
+  try {
+    db = new DatabaseSync(resolved.dbPath, { readOnly: true, timeout: 250 })
+    db.exec('BEGIN')
+    inTx = true
+    return fn(db, resolved.stamp, presentTables(db))
+  } catch {
+    return onError()
+  } finally {
+    if (inTx && db !== undefined) {
+      try {
+        db.exec('ROLLBACK')
+      } catch {}
+    }
+    db?.close()
+  }
+}
+
 function presentTables(db: DatabaseSync): Set<string> {
   const rows = db
     .prepare(
@@ -1404,66 +1548,1261 @@ function presentTables(db: DatabaseSync): Set<string> {
   return tables
 }
 
+function stepsColumns(db: DatabaseSync): Set<string> {
+  const rows = db.prepare('PRAGMA table_info(steps)').all() as Array<{
+    name?: unknown
+  }>
+  const cols = new Set<string>()
+  for (const row of rows) {
+    if (typeof row.name === 'string') cols.add(row.name)
+  }
+  return cols
+}
+
+function has1529StepsColumns(cols: ReadonlySet<string>): boolean {
+  return STEPS_1529_COLUMNS.every((c) => cols.has(c))
+}
+
+function asBytes(raw: unknown): Uint8Array | null {
+  if (raw === null || raw === undefined) return null
+  if (raw instanceof Uint8Array) return raw
+  if (typeof raw === 'string') return Buffer.from(raw, 'utf8')
+  return null
+}
+
+function asInt(raw: unknown): number | undefined {
+  return typeof raw === 'number' && Number.isSafeInteger(raw) ? raw : undefined
+}
+
+function readCursorsInTx(
+  db: DatabaseSync,
+  tables: ReadonlySet<string>,
+): SessionCursors | null {
+  let nextMetaIdx = 0
+  if (tables.has('gen_metadata')) {
+    const row = db
+      .prepare('SELECT MAX(idx) AS maxIdx FROM gen_metadata')
+      .get() as { maxIdx?: unknown } | undefined
+    if (row?.maxIdx !== null && row?.maxIdx !== undefined) {
+      if (typeof row.maxIdx !== 'number' || !Number.isSafeInteger(row.maxIdx))
+        return null
+      const next = row.maxIdx + 1
+      if (!Number.isSafeInteger(next)) return null
+      nextMetaIdx = Math.max(0, next)
+    }
+  }
+  let lastStepIdx = -1
+  if (tables.has('steps')) {
+    const row = db
+      .prepare('SELECT MAX(idx) AS maxIdx FROM steps')
+      .get() as { maxIdx?: unknown } | undefined
+    if (row?.maxIdx !== null && row?.maxIdx !== undefined) {
+      if (typeof row.maxIdx !== 'number' || !Number.isSafeInteger(row.maxIdx))
+        return null
+      lastStepIdx = row.maxIdx
+    }
+  }
+  let lastExecMetaIdx = -1
+  if (tables.has('executor_metadata')) {
+    const row = db
+      .prepare('SELECT MAX(idx) AS maxIdx FROM executor_metadata')
+      .get() as { maxIdx?: unknown } | undefined
+    if (row?.maxIdx !== null && row?.maxIdx !== undefined) {
+      if (typeof row.maxIdx !== 'number' || !Number.isSafeInteger(row.maxIdx))
+        return null
+      lastExecMetaIdx = row.maxIdx
+    }
+  }
+  return { nextMetaIdx, lastStepIdx, lastExecMetaIdx }
+}
+
+function rowExistsAtIdx(
+  db: DatabaseSync,
+  table: 'steps' | 'gen_metadata' | 'executor_metadata',
+  idx: number,
+): boolean {
+  if (idx < 0) return true
+  const row = db
+    .prepare(`SELECT 1 AS ok FROM ${table} WHERE idx = ? LIMIT 1`)
+    .get(idx) as { ok?: unknown } | undefined
+  return row?.ok === 1
+}
+
+function isTerminalAllowedInPrefix(status: number): boolean {
+  return (
+    status === STEP_STATUS.DONE ||
+    status === STEP_STATUS.INVALID ||
+    status === STEP_STATUS.CLEARED ||
+    status === STEP_STATUS.CANCELED ||
+    status === STEP_STATUS.ERROR ||
+    status === STEP_STATUS.INTERRUPTED
+  )
+}
+
+function computeDigestsInTx(
+  db: DatabaseSync,
+  tables: ReadonlySet<string>,
+  targets: readonly TrajectoryTarget[],
+  expectedDigests?: readonly (string | undefined)[],
+): TrajectoryVerifyResult[] {
+  if (targets.length === 0) return []
+  if (
+    !tables.has('steps') ||
+    !tables.has('gen_metadata') ||
+    !tables.has('executor_metadata') ||
+    !has1529StepsColumns(stepsColumns(db))
+  ) {
+    return targets.map(() => ({ ok: false, reason: 'missing_tables' }))
+  }
+
+  const results: TrajectoryVerifyResult[] = new Array(targets.length)
+  const validIndices: number[] = []
+  let maxStepIdx = -1
+  let maxGenMetaIdx = -1
+  let maxExecMetaIdx = -1
+
+  for (let i = 0; i < targets.length; i++) {
+    const t = targets[i]!
+    const expected = expectedDigests?.[i]
+    if (
+      !Number.isSafeInteger(t.lastStepIdx) ||
+      t.lastStepIdx < -1 ||
+      !Number.isSafeInteger(t.lastGenMetaIdx) ||
+      t.lastGenMetaIdx < -1 ||
+      !Number.isSafeInteger(t.lastExecMetaIdx) ||
+      t.lastExecMetaIdx < -1
+    ) {
+      results[i] = { ok: false, reason: 'invalid_cursors' }
+      continue
+    }
+    if (expected !== undefined && !TRAJECTORY_DIGEST_RE.test(expected)) {
+      results[i] = { ok: false, reason: 'incompatible_digest_version' }
+      continue
+    }
+    if (
+      !rowExistsAtIdx(db, 'steps', t.lastStepIdx) ||
+      !rowExistsAtIdx(db, 'gen_metadata', t.lastGenMetaIdx) ||
+      !rowExistsAtIdx(db, 'executor_metadata', t.lastExecMetaIdx)
+    ) {
+      results[i] = { ok: false, reason: 'cursor_not_found' }
+      continue
+    }
+    validIndices.push(i)
+    if (t.lastStepIdx > maxStepIdx) maxStepIdx = t.lastStepIdx
+    if (t.lastGenMetaIdx > maxGenMetaIdx) maxGenMetaIdx = t.lastGenMetaIdx
+    if (t.lastExecMetaIdx > maxExecMetaIdx) maxExecMetaIdx = t.lastExecMetaIdx
+  }
+
+  if (validIndices.length === 0) return results
+
+  const seenStepIndices = new Set<number>()
+  const snapshotsByStepIdx = new Map<
+    number,
+    { digest: string; stepCount: number }
+  >()
+  const wantedStepBounds = new Set(
+    validIndices.map((i) => targets[i]!.lastStepIdx),
+  )
+  const hasher = new TrajectoryDigestHasher()
+  if (wantedStepBounds.has(-1)) {
+    snapshotsByStepIdx.set(-1, {
+      digest: hasher.snapshotDigest(),
+      stepCount: 0,
+    })
+  }
+
+  const badReasonByTarget = new Map<number, string>()
+  let prevStepIdx = -1
+
+  if (maxStepIdx >= 0) {
+    const stmt = db.prepare(
+      'SELECT idx, step_type, status, has_subtrajectory, metadata, error_details, task_details, step_payload FROM steps WHERE idx <= ? ORDER BY idx ASC',
+    )
+    for (const rawRow of stmt.iterate(maxStepIdx) as Iterable<
+      Record<string, unknown>
+    >) {
+      const idx = asInt(rawRow.idx)
+      const stepType = asInt(rawRow.step_type)
+      const status = asInt(rawRow.status)
+      const hasSub = asInt(rawRow.has_subtrajectory)
+      if (
+        idx === undefined ||
+        idx < 0 ||
+        idx <= prevStepIdx ||
+        stepType === undefined ||
+        status === undefined ||
+        hasSub === undefined
+      ) {
+        const failFrom = prevStepIdx + 1
+        for (const ti of validIndices) {
+          if (targets[ti]!.lastStepIdx >= failFrom && !badReasonByTarget.has(ti)) {
+            badReasonByTarget.set(ti, 'corrupt_step_row')
+          }
+        }
+        break
+      }
+      prevStepIdx = idx
+
+      const row: StepDigestRow = {
+        idx,
+        step_type: stepType,
+        status,
+        has_subtrajectory: hasSub,
+        metadata: rawRow.metadata,
+        error_details: rawRow.error_details,
+        task_details: rawRow.task_details,
+        step_payload: rawRow.step_payload,
+      }
+      hasher.update(row)
+      seenStepIndices.add(idx)
+
+      if (!isTerminalAllowedInPrefix(status)) {
+        for (const ti of validIndices) {
+          if (idx <= targets[ti]!.lastStepIdx && !badReasonByTarget.has(ti)) {
+            badReasonByTarget.set(ti, 'non_terminal_step_in_prefix')
+          }
+        }
+      }
+      if (wantedStepBounds.has(idx)) {
+        if (status !== STEP_STATUS.DONE) {
+          for (const ti of validIndices) {
+            if (targets[ti]!.lastStepIdx === idx && !badReasonByTarget.has(ti)) {
+              badReasonByTarget.set(ti, 'boundary_step_not_done')
+            }
+          }
+        }
+        snapshotsByStepIdx.set(idx, {
+          digest: hasher.snapshotDigest(),
+          stepCount: hasher.stepCount,
+        })
+      }
+    }
+  }
+
+  // Validate gen_metadata references (idx <= maxGenMetaIdx).
+  if (maxGenMetaIdx >= 0) {
+    const genStmt = db.prepare(
+      'SELECT idx, data FROM gen_metadata WHERE idx <= ? ORDER BY idx ASC',
+    )
+    let prevGenIdx = -1
+    for (const row of genStmt.iterate(maxGenMetaIdx) as Iterable<{
+      idx?: unknown
+      data?: unknown
+    }>) {
+      const idx = asInt(row.idx)
+      if (idx === undefined || idx < 0 || idx <= prevGenIdx) {
+        for (const ti of validIndices) {
+          if (targets[ti]!.lastGenMetaIdx > prevGenIdx && !badReasonByTarget.has(ti)) {
+            badReasonByTarget.set(ti, 'corrupt_gen_metadata')
+          }
+        }
+        break
+      }
+      prevGenIdx = idx
+      const bytes = asBytes(row.data)
+      if (bytes !== null && bytes.byteLength > 0) {
+        const refs = decodeGenMetadataRefs(bytes)
+        if (refs === null) {
+          for (const ti of validIndices) {
+            if (idx <= targets[ti]!.lastGenMetaIdx && !badReasonByTarget.has(ti)) {
+              badReasonByTarget.set(ti, 'undecodable_gen_metadata')
+            }
+          }
+          continue
+        }
+        for (const ti of validIndices) {
+          if (idx > targets[ti]!.lastGenMetaIdx || badReasonByTarget.has(ti)) {
+            continue
+          }
+          const maxAllowed = targets[ti]!.lastStepIdx
+          for (const stepRef of refs.stepIndices) {
+            if (stepRef > maxAllowed || !seenStepIndices.has(stepRef)) {
+              badReasonByTarget.set(ti, 'dangling_gen_step_reference')
+              break
+            }
+          }
+          if (
+            !badReasonByTarget.has(ti) &&
+            refs.startStepIndex !== undefined &&
+            (refs.startStepIndex > maxAllowed ||
+              !seenStepIndices.has(refs.startStepIndex))
+          ) {
+            badReasonByTarget.set(ti, 'dangling_gen_start_reference')
+          }
+          if (!badReasonByTarget.has(ti)) {
+            for (const stepRef of refs.stepsCoveredByCheckpoint) {
+              if (stepRef > maxAllowed || !seenStepIndices.has(stepRef)) {
+                badReasonByTarget.set(ti, 'dangling_gen_checkpoint_reference')
+                break
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Validate executor_metadata references (idx <= maxExecMetaIdx).
+  if (maxExecMetaIdx >= 0) {
+    const execStmt = db.prepare(
+      'SELECT idx, data FROM executor_metadata WHERE idx <= ? ORDER BY idx ASC',
+    )
+    let prevExecIdx = -1
+    for (const row of execStmt.iterate(maxExecMetaIdx) as Iterable<{
+      idx?: unknown
+      data?: unknown
+    }>) {
+      const idx = asInt(row.idx)
+      if (idx === undefined || idx < 0 || idx <= prevExecIdx) {
+        for (const ti of validIndices) {
+          if (targets[ti]!.lastExecMetaIdx > prevExecIdx && !badReasonByTarget.has(ti)) {
+            badReasonByTarget.set(ti, 'corrupt_executor_metadata')
+          }
+        }
+        break
+      }
+      prevExecIdx = idx
+      const bytes = asBytes(row.data)
+      if (bytes !== null && bytes.byteLength > 0) {
+        const lastStepRef = decodeExecutorMetadataLastStepIdx(bytes)
+        if (lastStepRef === null) {
+          for (const ti of validIndices) {
+            if (
+              idx <= targets[ti]!.lastExecMetaIdx &&
+              !badReasonByTarget.has(ti)
+            ) {
+              badReasonByTarget.set(ti, 'undecodable_executor_metadata')
+            }
+          }
+          continue
+        }
+        for (const ti of validIndices) {
+          if (idx > targets[ti]!.lastExecMetaIdx || badReasonByTarget.has(ti)) {
+            continue
+          }
+          if (
+            lastStepRef !== undefined &&
+            lastStepRef >= 0 &&
+            (lastStepRef > targets[ti]!.lastStepIdx ||
+              !seenStepIndices.has(lastStepRef))
+          ) {
+            badReasonByTarget.set(ti, 'dangling_executor_step_reference')
+          }
+        }
+      }
+    }
+  }
+
+  for (const ti of validIndices) {
+    const target = targets[ti]!
+    const bad = badReasonByTarget.get(ti)
+    if (bad !== undefined) {
+      results[ti] = { ok: false, reason: bad }
+      continue
+    }
+    const snap = snapshotsByStepIdx.get(target.lastStepIdx)
+    if (snap === undefined) {
+      results[ti] = { ok: false, reason: 'cursor_not_found' }
+      continue
+    }
+    const expected = expectedDigests?.[ti]
+    if (expected !== undefined && expected !== snap.digest) {
+      results[ti] = { ok: false, reason: 'digest_mismatch' }
+      continue
+    }
+    results[ti] = {
+      ok: true,
+      proof: {
+        version: TRAJECTORY_DIGEST_VERSION,
+        target,
+        stepCount: snap.stepCount,
+        digest: snap.digest,
+      },
+    }
+  }
+  return results
+}
+
 /**
- * Read `gen_metadata` (`MAX(idx) + 1`, or `0`), `steps` (`MAX(idx)`, or `-1`),
- * and `executor_metadata` (`MAX(idx)`, or `-1`) cursors in a single read-only
- * SQLite open. Returns `null` when the session database path is invalid,
- * symlinked, corrupt, or unreadable.
+ * Compute and verify cumulative length-delimited SHA-256 trajectory digests
+ * and metadata reference integrity for one or more candidate boundaries on the
+ * same session DB in a single ordered read snapshot.
  */
+export function computeSessionTrajectoryDigests(
+  home: string,
+  sessionId: string,
+  targets: readonly TrajectoryTarget[],
+  expectedDigests?: readonly (string | undefined)[],
+): TrajectoryVerifyResult[] {
+  if (targets.length === 0) return []
+  return withReadSnapshot(
+    home,
+    sessionId,
+    () => targets.map(() => ({ ok: false, reason: 'invalid_or_missing_db' })),
+    () => targets.map(() => ({ ok: false, reason: 'sqlite_error' })),
+    (db, _stamp, tables) => computeDigestsInTx(db, tables, targets, expectedDigests),
+  )
+}
+
+interface StreamedStepRow {
+  readonly idx: number
+  readonly stepType: number
+  readonly status: number
+  readonly metadataBytes: Uint8Array | null
+  readonly errorDetailsBytes: Uint8Array | null
+  readonly payloadBytes: Uint8Array
+}
+
+function forEachBoundedSegmentStep(
+  db: DatabaseSync,
+  fromIdxInclusive: number,
+  toIdxInclusive: number | undefined,
+  visit: (row: StreamedStepRow) => boolean | void,
+): { ok: true } | { ok: false; reason: 'truncated_or_undecodable' } {
+  const sql =
+    toIdxInclusive !== undefined
+      ? 'SELECT idx, step_type, status, length(CAST(metadata AS BLOB)) AS meta_len, substr(CAST(metadata AS BLOB), 1, ?) AS metadata, length(CAST(error_details AS BLOB)) AS err_len, substr(CAST(error_details AS BLOB), 1, ?) AS error_details, length(CAST(step_payload AS BLOB)) AS payload_len, substr(CAST(step_payload AS BLOB), 1, ?) AS step_payload FROM steps WHERE idx >= ? AND idx <= ? ORDER BY idx ASC LIMIT ?'
+      : 'SELECT idx, step_type, status, length(CAST(metadata AS BLOB)) AS meta_len, substr(CAST(metadata AS BLOB), 1, ?) AS metadata, length(CAST(error_details AS BLOB)) AS err_len, substr(CAST(error_details AS BLOB), 1, ?) AS error_details, length(CAST(step_payload AS BLOB)) AS payload_len, substr(CAST(step_payload AS BLOB), 1, ?) AS step_payload FROM steps WHERE idx >= ? ORDER BY idx ASC LIMIT ?'
+  const stmt = db.prepare(sql)
+  const iter = (
+    toIdxInclusive !== undefined
+      ? stmt.iterate(
+          MAX_PROOF_STEP_PAYLOAD_BYTES,
+          MAX_PROOF_STEP_PAYLOAD_BYTES,
+          MAX_PROOF_STEP_PAYLOAD_BYTES,
+          fromIdxInclusive,
+          toIdxInclusive,
+          DEFAULT_MAX_STEP_ROWS + 1,
+        )
+      : stmt.iterate(
+          MAX_PROOF_STEP_PAYLOAD_BYTES,
+          MAX_PROOF_STEP_PAYLOAD_BYTES,
+          MAX_PROOF_STEP_PAYLOAD_BYTES,
+          fromIdxInclusive,
+          DEFAULT_MAX_STEP_ROWS + 1,
+        )
+  ) as Iterable<Record<string, unknown>>
+
+  let rowCount = 0
+  let totalBytes = 0
+  for (const r of iter) {
+    rowCount++
+    if (rowCount > DEFAULT_MAX_STEP_ROWS) {
+      return { ok: false, reason: 'truncated_or_undecodable' }
+    }
+    const idx = asInt(r.idx)
+    const stepType = asInt(r.step_type)
+    const status = asInt(r.status)
+    const metaLen = asInt(r.meta_len) ?? 0
+    const errLen = asInt(r.err_len) ?? 0
+    const payloadLen = asInt(r.payload_len) ?? 0
+    if (
+      idx === undefined ||
+      stepType === undefined ||
+      status === undefined ||
+      metaLen > MAX_PROOF_STEP_PAYLOAD_BYTES ||
+      errLen > MAX_PROOF_STEP_PAYLOAD_BYTES ||
+      payloadLen > MAX_PROOF_STEP_PAYLOAD_BYTES
+    ) {
+      return { ok: false, reason: 'truncated_or_undecodable' }
+    }
+    totalBytes += metaLen + errLen + payloadLen
+    if (totalBytes > MAX_SEGMENT_TOTAL_BYTES) {
+      return { ok: false, reason: 'truncated_or_undecodable' }
+    }
+    const keepGoing = visit({
+      idx,
+      stepType,
+      status,
+      metadataBytes: asBytes(r.metadata),
+      errorDetailsBytes: asBytes(r.error_details),
+      payloadBytes: asBytes(r.step_payload) ?? EMPTY_BYTES,
+    })
+    if (keepGoing === false) break
+  }
+  return { ok: true }
+}
+
+function resolveConsistentExecutionId(
+  colMetaBytes: Uint8Array | null,
+  outerMetaBytes?: Uint8Array,
+): { ok: true; executionId?: string } | { ok: false } {
+  const colMeta =
+    colMetaBytes && colMetaBytes.byteLength > 0
+      ? decodeStepMetadata(colMetaBytes)
+      : undefined
+  if (colMeta === null) return { ok: false }
+  const outerMeta =
+    outerMetaBytes && outerMetaBytes.byteLength > 0
+      ? decodeStepMetadata(outerMetaBytes)
+      : undefined
+  if (outerMeta === null) return { ok: false }
+  if (
+    colMeta?.executionId !== undefined &&
+    outerMeta?.executionId !== undefined &&
+    colMeta.executionId !== outerMeta.executionId
+  ) {
+    return { ok: false }
+  }
+  return { ok: true, executionId: colMeta?.executionId ?? outerMeta?.executionId }
+}
+
+function decodeValidatedUserInput(row: StreamedStepRow):
+  | {
+      ok: true
+      idx: number
+      texts: readonly string[]
+      images: readonly VerifiedImageEntry[]
+    }
+  | { ok: false; reason: string } {
+  if (row.status !== STEP_STATUS.DONE) {
+    return { ok: false, reason: 'user_input_not_done' }
+  }
+  if (row.errorDetailsBytes && row.errorDetailsBytes.byteLength > 0) {
+    const err = decodeErrorDetails(row.errorDetailsBytes)
+    if (err === null || !err.isBenign) {
+      return { ok: false, reason: 'user_input_has_error_details' }
+    }
+  }
+  const unwrapped = unwrapStepPayload(row.stepType, row.payloadBytes, row.status)
+  if (unwrapped === null) {
+    return { ok: false, reason: 'undecodable_user_input' }
+  }
+  if (unwrapped.outerErrorBytes && unwrapped.outerErrorBytes.byteLength > 0) {
+    const err = decodeErrorDetails(unwrapped.outerErrorBytes)
+    if (err === null || !err.isBenign) {
+      return { ok: false, reason: 'user_input_has_error_details' }
+    }
+  }
+  const execRes = resolveConsistentExecutionId(
+    row.metadataBytes,
+    unwrapped.outerMetadataBytes,
+  )
+  if (!execRes.ok) {
+    return { ok: false, reason: 'contradictory_step_metadata' }
+  }
+  const ui = decodeUserInput(unwrapped.innerBytes)
+  if (ui === null) {
+    return { ok: false, reason: 'undecodable_user_input' }
+  }
+  if (ui.texts.length > 0 && ui.images.length > 0) {
+    return { ok: false, reason: 'ambiguous_mixed_input_order' }
+  }
+  return { ok: true, idx: row.idx, texts: ui.texts, images: ui.images }
+}
+
+function matchesExpectedUserInput(
+  ui: { readonly texts: readonly string[]; readonly images: readonly VerifiedImageEntry[] },
+  expectedTexts: readonly string[] | undefined,
+  expectedImages: readonly ExpectedImageContent[] | undefined,
+): boolean {
+  if (expectedTexts !== undefined) {
+    if (
+      ui.texts.length !== expectedTexts.length ||
+      !ui.texts.every((t, idx) => t === expectedTexts[idx])
+    ) {
+      return false
+    }
+  } else if (ui.texts.length > 0) {
+    return false
+  }
+  if (expectedImages !== undefined) {
+    if (!verifyImageSequence(ui.images, expectedImages)) {
+      return false
+    }
+  } else if (ui.images.length > 0) {
+    return false
+  }
+  return true
+}
+
+function reconcilePendingPlannerCalls(
+  pendingCalls: readonly { id?: string; name?: string; argumentsJson?: string }[],
+  completedTools: readonly VerifiedToolStep[],
+): boolean {
+  if (pendingCalls.length !== completedTools.length) return false
+  for (let i = 0; i < pendingCalls.length; i++) {
+    const tc = pendingCalls[i]!
+    if (!tc.name) return false
+    if (
+      !matchToolCallProof(completedTools[i]!, {
+        name: tc.name,
+        ...(tc.id !== undefined ? { agyToolCallId: tc.id } : {}),
+        ...(tc.argumentsJson !== undefined
+          ? { argumentsJson: tc.argumentsJson }
+          : {}),
+      })
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
+/**
+ * Independently verify durable user input (including exact image content),
+ * completed clean answer (`status=3`, safe clean `stop_reason`), and correlated
+ * tool calls/results in `steps (afterStepIdx .. endStepIdx]` (e.g. for legacy v1
+ * checkpoints lacking `trajectoryDigest`).
+ */
+export function verifyDurableTurnProof(
+  home: string,
+  sessionId: string,
+  request: DurableTurnProofRequest,
+): DurableProofResult {
+  if (
+    !Number.isSafeInteger(request.afterStepIdx) ||
+    request.afterStepIdx < -1 ||
+    !Number.isSafeInteger(request.endStepIdx) ||
+    request.endStepIdx <= request.afterStepIdx
+  ) {
+    return { ok: false, reason: 'invalid_range' }
+  }
+  return withReadSnapshot<DurableProofResult>(
+    home,
+    sessionId,
+    () => ({ ok: false, reason: 'invalid_or_missing_db' }),
+    () => ({ ok: false, reason: 'sqlite_error' }),
+    (db, _stamp, tables) => {
+      if (!tables.has('steps') || !has1529StepsColumns(stepsColumns(db))) {
+        return { ok: false, reason: 'missing_tables' }
+      }
+      if (!rowExistsAtIdx(db, 'steps', request.endStepIdx)) {
+        return { ok: false, reason: 'cursor_not_found' }
+      }
+      const expectsInput =
+        request.expectedInputTexts !== undefined ||
+        request.expectedInputImages !== undefined
+      if (
+        (request.expectedInputTexts?.length ?? 0) > 0 &&
+        (request.expectedInputImages?.length ?? 0) > 0
+      ) {
+        return { ok: false, reason: 'ambiguous_mixed_input_order' }
+      }
+      const turnState: {
+        phase: 'await_input' | 'await_planner' | 'await_tools' | 'done'
+        pendingPlannerCalls?: readonly {
+          id?: string
+          name?: string
+          argumentsJson?: string
+        }[]
+        pendingExecutedTools: VerifiedToolStep[]
+      } = {
+        phase: expectsInput ? 'await_input' : 'await_planner',
+        pendingExecutedTools: [],
+      }
+      const userInputs: Array<{
+        idx: number
+        texts: readonly string[]
+        images: readonly VerifiedImageEntry[]
+      }> = []
+      let lastAnswer:
+        | {
+            idx: number
+            text: string
+            stopReason: number
+            toolCalls: readonly { id?: string; name?: string; argumentsJson?: string }[]
+          }
+        | undefined
+      let unrecoveredError:
+        | { executionId?: string; sawInputAfter: boolean }
+        | undefined
+      const executedTools: VerifiedToolStep[] = []
+      let earlyFailure: DurableProofResult | undefined
+
+      const scan = forEachBoundedSegmentStep(
+        db,
+        request.afterStepIdx + 1,
+        request.endStepIdx,
+        (row) => {
+          if (!isTerminalAllowedInPrefix(row.status)) {
+            earlyFailure = { ok: false, reason: 'non_terminal_step' }
+            return false
+          }
+          if (turnState.phase === 'done') {
+            earlyFailure = { ok: false, reason: 'trailing_step_after_answer' }
+            return false
+          }
+          if (row.stepType === STEP_TYPE.ERROR_MESSAGE) {
+            if (turnState.phase === 'await_input') {
+              earlyFailure = { ok: false, reason: 'reordered_or_extra_step' }
+              return false
+            }
+            const unwrapped =
+              row.payloadBytes.byteLength > 0
+                ? unwrapStepPayload(row.stepType, row.payloadBytes, row.status)
+                : null
+            const execRes = resolveConsistentExecutionId(
+              row.metadataBytes,
+              unwrapped?.outerMetadataBytes,
+            )
+            if (!execRes.ok) {
+              earlyFailure = { ok: false, reason: 'contradictory_step_metadata' }
+              return false
+            }
+            unrecoveredError = {
+              executionId: execRes.executionId,
+              sawInputAfter: false,
+            }
+            return true
+          }
+          if (row.stepType === STEP_TYPE.USER_INPUT) {
+            if (turnState.phase !== 'await_input') {
+              earlyFailure = { ok: false, reason: 'reordered_or_extra_step' }
+              return false
+            }
+            const uiRes = decodeValidatedUserInput(row)
+            if (!uiRes.ok) {
+              earlyFailure = { ok: false, reason: uiRes.reason }
+              return false
+            }
+            if (unrecoveredError !== undefined) {
+              unrecoveredError.sawInputAfter = true
+            }
+            userInputs.push({
+              idx: uiRes.idx,
+              texts: uiRes.texts,
+              images: uiRes.images,
+            })
+            turnState.phase = 'await_planner'
+            return true
+          }
+          if (
+            row.stepType === STEP_TYPE.GENERIC ||
+            row.stepType === STEP_TYPE.MCP_TOOL
+          ) {
+            if (turnState.phase === 'await_input') {
+              earlyFailure = { ok: false, reason: 'reordered_or_extra_step' }
+              return false
+            }
+            const verifiedTool = extractVerifiedToolStep(row)
+            if (verifiedTool === null) {
+              earlyFailure = { ok: false, reason: 'undecodable_or_invalid_tool_step' }
+              return false
+            }
+            executedTools.push(verifiedTool)
+            if (turnState.phase === 'await_tools') {
+              turnState.pendingExecutedTools.push(verifiedTool)
+            }
+            return true
+          }
+          if (row.stepType === STEP_TYPE.PLANNER_RESPONSE) {
+            if (turnState.phase === 'await_input') {
+              earlyFailure = { ok: false, reason: 'reordered_or_extra_step' }
+              return false
+            }
+            if (row.status !== STEP_STATUS.DONE) {
+              earlyFailure = { ok: false, reason: 'planner_not_done' }
+              return false
+            }
+            if (
+              row.errorDetailsBytes !== null &&
+              row.errorDetailsBytes.byteLength > 0
+            ) {
+              const err = decodeErrorDetails(row.errorDetailsBytes)
+              if (err === null || !err.isBenign) {
+                earlyFailure = { ok: false, reason: 'planner_has_error_details' }
+                return false
+              }
+            }
+            const unwrapped = unwrapStepPayload(
+              row.stepType,
+              row.payloadBytes,
+              row.status,
+            )
+            if (unwrapped === null) {
+              earlyFailure = { ok: false, reason: 'undecodable_planner_response' }
+              return false
+            }
+            if (
+              unwrapped.outerErrorBytes &&
+              unwrapped.outerErrorBytes.byteLength > 0
+            ) {
+              const err = decodeErrorDetails(unwrapped.outerErrorBytes)
+              if (err === null || !err.isBenign) {
+                earlyFailure = { ok: false, reason: 'planner_has_error_details' }
+                return false
+              }
+            }
+            const execRes = resolveConsistentExecutionId(
+              row.metadataBytes,
+              unwrapped.outerMetadataBytes,
+            )
+            if (!execRes.ok) {
+              earlyFailure = { ok: false, reason: 'contradictory_step_metadata' }
+              return false
+            }
+            const pr = decodePlannerResponse(unwrapped.innerBytes)
+            if (pr === null) {
+              earlyFailure = { ok: false, reason: 'undecodable_planner_response' }
+              return false
+            }
+            if (
+              pr.stopReason === undefined ||
+              !CLEAN_PLANNER_STOP_REASONS.has(pr.stopReason)
+            ) {
+              earlyFailure = { ok: false, reason: 'unsafe_planner_stop_reason' }
+              return false
+            }
+            if (turnState.phase === 'await_tools') {
+              if (
+                turnState.pendingPlannerCalls === undefined ||
+                !reconcilePendingPlannerCalls(
+                  turnState.pendingPlannerCalls,
+                  turnState.pendingExecutedTools,
+                )
+              ) {
+                earlyFailure = {
+                  ok: false,
+                  reason: 'missing_or_mismatched_tool_proof',
+                }
+                return false
+              }
+              turnState.pendingPlannerCalls = undefined
+              turnState.pendingExecutedTools = []
+            }
+            if (
+              unrecoveredError !== undefined &&
+              !unrecoveredError.sawInputAfter &&
+              unrecoveredError.executionId === execRes.executionId
+            ) {
+              unrecoveredError = undefined
+            }
+            const answerText =
+              pr.modifiedResponse ??
+              pr.response ??
+              (pr.nestedOutputs.length > 0 ? pr.nestedOutputs.join('') : '')
+            const toolCalls =
+              pr.toolCalls.length > 0 ? pr.toolCalls : pr.nestedToolCalls
+            if (pr.stopReason === STOP_REASON.FUNCTION_CALL) {
+              if (toolCalls.length === 0) {
+                earlyFailure = {
+                  ok: false,
+                  reason: 'missing_or_mismatched_tool_proof',
+                }
+                return false
+              }
+            } else if (
+              pr.toolCalls.length > 0 ||
+              pr.nestedToolCalls.length > 0
+            ) {
+              earlyFailure = { ok: false, reason: 'unexpected_tool_calls' }
+              return false
+            }
+            lastAnswer = {
+              idx: row.idx,
+              text: answerText,
+              stopReason: pr.stopReason,
+              toolCalls,
+            }
+            if (pr.stopReason === STOP_REASON.FUNCTION_CALL) {
+              turnState.pendingPlannerCalls = toolCalls
+              turnState.pendingExecutedTools = []
+              turnState.phase = 'await_tools'
+            } else {
+              turnState.pendingPlannerCalls = undefined
+              turnState.pendingExecutedTools = []
+              turnState.phase = 'done'
+            }
+            return true
+          }
+          earlyFailure = { ok: false, reason: 'unexpected_step_type' }
+          return false
+        },
+      )
+      if (!scan.ok) return { ok: false, reason: scan.reason }
+      if (earlyFailure !== undefined) return earlyFailure
+
+      if (turnState.phase === 'await_tools') {
+        if (turnState.pendingExecutedTools.length > 0) {
+          if (
+            turnState.pendingPlannerCalls === undefined ||
+            !reconcilePendingPlannerCalls(
+              turnState.pendingPlannerCalls,
+              turnState.pendingExecutedTools,
+            )
+          ) {
+            return { ok: false, reason: 'missing_or_mismatched_tool_proof' }
+          }
+        } else if (executedTools.length > 0) {
+          return { ok: false, reason: 'missing_or_mismatched_tool_proof' }
+        }
+      }
+
+      if (unrecoveredError !== undefined) {
+        return { ok: false, reason: 'unrecovered_step_error' }
+      }
+
+      let inputStepIdx: number | undefined
+      if (expectsInput) {
+        if (userInputs.length !== 1) {
+          return { ok: false, reason: 'missing_or_mismatched_input' }
+        }
+        const ui = userInputs[0]!
+        if (request.expectedInputTexts !== undefined) {
+          if (
+            ui.texts.length !== request.expectedInputTexts.length ||
+            !ui.texts.every((t, idx) => t === request.expectedInputTexts![idx])
+          ) {
+            return { ok: false, reason: 'missing_or_mismatched_input' }
+          }
+        } else if (ui.texts.length > 0) {
+          return { ok: false, reason: 'missing_or_mismatched_input' }
+        }
+        if (request.expectedInputImages !== undefined) {
+          if (!verifyImageSequence(ui.images, request.expectedInputImages)) {
+            return { ok: false, reason: 'missing_or_mismatched_input' }
+          }
+        } else if (ui.images.length > 0) {
+          return { ok: false, reason: 'missing_or_mismatched_input' }
+        }
+        inputStepIdx = ui.idx
+      } else if (userInputs.length > 0) {
+        return { ok: false, reason: 'unexpected_user_input' }
+      }
+
+      if (lastAnswer === undefined) {
+        return { ok: false, reason: 'missing_completed_answer' }
+      }
+      if (
+        request.expectedAnswerText !== undefined &&
+        lastAnswer.text.trim() !== request.expectedAnswerText.trim()
+      ) {
+        return { ok: false, reason: 'answer_text_mismatch' }
+      }
+      if (
+        request.requireNonEmptyAnswerText &&
+        lastAnswer.text.trim().length === 0
+      ) {
+        return { ok: false, reason: 'empty_answer_text' }
+      }
+
+      const expectedTools = request.expectedToolCalls ?? []
+      const needsExecutedResult = expectedTools.some(
+        (e) =>
+          e.requireResult ||
+          e.expectedResultText !== undefined ||
+          e.expectedResultImages !== undefined ||
+          e.isError !== undefined,
+      )
+      if (expectedTools.length === 0) {
+        if (executedTools.length > 0 || lastAnswer.toolCalls.length > 0) {
+          return { ok: false, reason: 'unexpected_tool_calls' }
+        }
+      } else if (executedTools.length > 0 || needsExecutedResult) {
+        if (executedTools.length !== expectedTools.length) {
+          return { ok: false, reason: 'missing_or_mismatched_tool_proof' }
+        }
+        for (let i = 0; i < expectedTools.length; i++) {
+          if (!matchToolCallProof(executedTools[i]!, expectedTools[i]!)) {
+            return { ok: false, reason: 'missing_or_mismatched_tool_proof' }
+          }
+        }
+      } else {
+        if (
+          lastAnswer.stopReason !== STOP_REASON.FUNCTION_CALL ||
+          lastAnswer.toolCalls.length !== expectedTools.length
+        ) {
+          return { ok: false, reason: 'missing_or_mismatched_tool_proof' }
+        }
+        for (let i = 0; i < expectedTools.length; i++) {
+          const tc = lastAnswer.toolCalls[i]!
+          const expected = expectedTools[i]!
+          if (!tc.name || tc.name !== expected.name) {
+            return { ok: false, reason: 'missing_or_mismatched_tool_proof' }
+          }
+          if (tc.id !== undefined && tc.id.length === 0) {
+            return { ok: false, reason: 'missing_or_mismatched_tool_proof' }
+          }
+          if (
+            expected.agyToolCallId !== undefined &&
+            tc.id !== expected.agyToolCallId
+          ) {
+            return { ok: false, reason: 'missing_or_mismatched_tool_proof' }
+          }
+          if (
+            tc.argumentsJson !== undefined &&
+            canonicalArgumentsDigest(tc.argumentsJson) === null
+          ) {
+            return { ok: false, reason: 'missing_or_mismatched_tool_proof' }
+          }
+          if (expected.argumentsJson !== undefined) {
+            const expectedDigest = canonicalArgumentsDigest(
+              expected.argumentsJson,
+            )
+            const actualDigest = canonicalArgumentsDigest(tc.argumentsJson)
+            if (
+              !expectedDigest ||
+              !actualDigest ||
+              actualDigest !== expectedDigest
+            ) {
+              return { ok: false, reason: 'missing_or_mismatched_tool_proof' }
+            }
+          }
+        }
+      }
+
+      return {
+        ok: true,
+        answerStepIdx: lastAnswer.idx,
+        ...(inputStepIdx !== undefined ? { inputStepIdx } : {}),
+      }
+    },
+  )
+}
+
+/**
+ * Verify that an entire delivered tool batch completed in SQLite (`132`
+ * appended or updated in-place to `status=3` DONE, or `38`), matching call
+ * correlation, names, arguments, error bits, and result payloads/images.
+ */
+export function verifyToolBatchInTrajectory(
+  home: string,
+  sessionId: string,
+  request: ToolBatchProofRequest,
+): ToolBatchProofResult {
+  if (
+    !Number.isSafeInteger(request.fromStepIdx) ||
+    request.fromStepIdx < 0 ||
+    (request.toStepIdx !== undefined &&
+      (!Number.isSafeInteger(request.toStepIdx) ||
+        request.toStepIdx < request.fromStepIdx)) ||
+    request.expectedCalls.length === 0
+  ) {
+    return { ok: false, reason: 'invalid_args' }
+  }
+  return withReadSnapshot<ToolBatchProofResult>(
+    home,
+    sessionId,
+    () => ({ ok: false, reason: 'invalid_or_missing_db' }),
+    () => ({ ok: false, reason: 'sqlite_error' }),
+    (db, _stamp, tables) => {
+      if (!tables.has('steps') || !has1529StepsColumns(stepsColumns(db))) {
+        return { ok: false, reason: 'missing_tables' }
+      }
+      if (
+        request.toStepIdx !== undefined &&
+        !rowExistsAtIdx(db, 'steps', request.toStepIdx)
+      ) {
+        return { ok: false, reason: 'cursor_not_found' }
+      }
+      const expectsLeadingInput =
+        request.expectedLeadingInputTexts !== undefined ||
+        request.expectedLeadingInputImages !== undefined
+      if (
+        (request.expectedLeadingInputTexts?.length ?? 0) > 0 &&
+        (request.expectedLeadingInputImages?.length ?? 0) > 0
+      ) {
+        return { ok: false, reason: 'ambiguous_mixed_input_order' }
+      }
+      const candidates: VerifiedToolStep[] = []
+      const seenCallIds = new Set<string>()
+      const batchState: {
+        atBatchStart: boolean
+        leadingInputStepIdx?: number
+      } = { atBatchStart: true }
+      let unrecoveredError: { executionId?: string } | undefined
+      let earlyFailure: ToolBatchProofResult | undefined
+
+      const scan = forEachBoundedSegmentStep(
+        db,
+        request.fromStepIdx,
+        request.toStepIdx,
+        (row) => {
+          if (row.stepType === STEP_TYPE.SYSTEM_MESSAGE) {
+            earlyFailure = { ok: false, reason: 'unexpected_prompt_in_batch' }
+            return false
+          }
+          if (row.stepType === STEP_TYPE.USER_INPUT) {
+            if (!expectsLeadingInput || !batchState.atBatchStart) {
+              earlyFailure = { ok: false, reason: 'unexpected_prompt_in_batch' }
+              return false
+            }
+            const uiRes = decodeValidatedUserInput(row)
+            if (!uiRes.ok) {
+              earlyFailure = { ok: false, reason: uiRes.reason }
+              return false
+            }
+            if (
+              !matchesExpectedUserInput(
+                uiRes,
+                request.expectedLeadingInputTexts,
+                request.expectedLeadingInputImages,
+              )
+            ) {
+              earlyFailure = { ok: false, reason: 'missing_or_mismatched_input' }
+              return false
+            }
+            batchState.atBatchStart = false
+            batchState.leadingInputStepIdx = uiRes.idx
+            return true
+          }
+          batchState.atBatchStart = false
+          if (row.stepType === STEP_TYPE.ERROR_MESSAGE) {
+            const unwrapped =
+              row.payloadBytes.byteLength > 0
+                ? unwrapStepPayload(row.stepType, row.payloadBytes, row.status)
+                : null
+            const execRes = resolveConsistentExecutionId(
+              row.metadataBytes,
+              unwrapped?.outerMetadataBytes,
+            )
+            if (!execRes.ok) {
+              earlyFailure = { ok: false, reason: 'contradictory_step_metadata' }
+              return false
+            }
+            unrecoveredError = { executionId: execRes.executionId }
+            return true
+          }
+          if (row.stepType === STEP_TYPE.PLANNER_RESPONSE) {
+            let hasNonBenignError = false
+            if (row.errorDetailsBytes && row.errorDetailsBytes.byteLength > 0) {
+              const err = decodeErrorDetails(row.errorDetailsBytes)
+              if (err === null || !err.isBenign) hasNonBenignError = true
+            }
+            const unwrapped = unwrapStepPayload(
+              row.stepType,
+              row.payloadBytes,
+              row.status,
+            )
+            if (
+              unwrapped !== null &&
+              unwrapped.outerErrorBytes &&
+              unwrapped.outerErrorBytes.byteLength > 0
+            ) {
+              const err = decodeErrorDetails(unwrapped.outerErrorBytes)
+              if (err === null || !err.isBenign) hasNonBenignError = true
+            }
+            const execRes =
+              unwrapped !== null
+                ? resolveConsistentExecutionId(
+                    row.metadataBytes,
+                    unwrapped.outerMetadataBytes,
+                  )
+                : resolveConsistentExecutionId(row.metadataBytes)
+            if (!execRes.ok) {
+              earlyFailure = { ok: false, reason: 'contradictory_step_metadata' }
+              return false
+            }
+            if (hasNonBenignError) {
+              unrecoveredError = { executionId: execRes.executionId }
+              return true
+            }
+            if (row.status === STEP_STATUS.DONE && unwrapped !== null) {
+              const pr = decodePlannerResponse(unwrapped.innerBytes)
+              if (
+                pr?.stopReason !== undefined &&
+                SAFE_PLANNER_STOP_REASONS.has(pr.stopReason) &&
+                unrecoveredError !== undefined &&
+                unrecoveredError.executionId === execRes.executionId
+              ) {
+                unrecoveredError = undefined
+              }
+            }
+            return true
+          }
+          if (
+            row.stepType !== STEP_TYPE.GENERIC &&
+            row.stepType !== STEP_TYPE.MCP_TOOL
+          ) {
+            return true
+          }
+          const verified = extractVerifiedToolStep(row)
+          if (verified === null) {
+            if (row.status !== STEP_STATUS.DONE) {
+              earlyFailure = { ok: false, reason: 'incomplete_tool_step' }
+              return false
+            }
+            if (row.stepType === STEP_TYPE.MCP_TOOL) {
+              earlyFailure = { ok: false, reason: 'undecodable_or_invalid_tool_step' }
+              return false
+            }
+            // For 132 (Generic), only tolerate a valid non-tool Generic auxiliary row.
+            const meta =
+              row.metadataBytes && row.metadataBytes.byteLength > 0
+                ? decodeStepMetadata(row.metadataBytes)
+                : undefined
+            const unwrapped = unwrapStepPayload(
+              row.stepType,
+              row.payloadBytes,
+              row.status,
+            )
+            const gen =
+              unwrapped !== null ? decodeGenericStep(unwrapped.innerBytes) : null
+            if (
+              meta === null ||
+              meta?.toolCall !== undefined ||
+              unwrapped === null ||
+              gen === null ||
+              gen.hasToolCallOrResult
+            ) {
+              earlyFailure = { ok: false, reason: 'undecodable_or_invalid_tool_step' }
+              return false
+            }
+            return true
+          }
+          if (seenCallIds.has(verified.callId)) {
+            earlyFailure = { ok: false, reason: 'duplicate_tool_call_id' }
+            return false
+          }
+          seenCallIds.add(verified.callId)
+          candidates.push(verified)
+          return true
+        },
+      )
+      if (!scan.ok) return { ok: false, reason: scan.reason }
+      if (earlyFailure !== undefined) return earlyFailure
+
+      if (unrecoveredError !== undefined) {
+        return { ok: false, reason: 'unrecovered_step_error' }
+      }
+      if (
+        expectsLeadingInput &&
+        batchState.leadingInputStepIdx === undefined
+      ) {
+        return { ok: false, reason: 'missing_or_mismatched_input' }
+      }
+      if (candidates.length !== request.expectedCalls.length) {
+        return { ok: false, reason: 'missing_or_mismatched_tool_step' }
+      }
+
+      const matchedSteps: VerifiedToolStep[] = []
+      let batchEndStepIdx = request.fromStepIdx - 1
+      for (let i = 0; i < request.expectedCalls.length; i++) {
+        const cand = candidates[i]!
+        if (!matchToolCallProof(cand, request.expectedCalls[i]!)) {
+          return { ok: false, reason: 'missing_or_mismatched_tool_step' }
+        }
+        matchedSteps.push(cand)
+        if (cand.idx > batchEndStepIdx) batchEndStepIdx = cand.idx
+      }
+
+      return {
+        ok: true,
+        batchEndStepIdx,
+        matchedSteps,
+        ...(batchState.leadingInputStepIdx !== undefined
+          ? { leadingInputStepIdx: batchState.leadingInputStepIdx }
+          : {}),
+      }
+    },
+  )
+}
+
 export function readSessionCursors(
   home: string,
   sessionId: string,
 ): SessionCursors | null {
-  const resolved = resolveSessionDbPath(home, sessionId)
-  if (resolved.kind === 'missing') {
-    return { nextMetaIdx: 0, lastStepIdx: -1, lastExecMetaIdx: -1 }
-  }
-  if (resolved.kind === 'invalid') return null
-  let db: DatabaseSync | undefined
-  try {
-    db = new DatabaseSync(resolved.dbPath, { readOnly: true, timeout: 250 })
-    const tables = presentTables(db)
-    let nextMetaIdx = 0
-    if (tables.has('gen_metadata')) {
-      const row = db
-        .prepare('SELECT MAX(idx) AS maxIdx FROM gen_metadata')
-        .get() as { maxIdx?: unknown } | undefined
-      if (row?.maxIdx !== null && row?.maxIdx !== undefined) {
-        if (typeof row.maxIdx !== 'number' || !Number.isSafeInteger(row.maxIdx))
-          return null
-        const next = row.maxIdx + 1
-        if (!Number.isSafeInteger(next)) return null
-        nextMetaIdx = Math.max(0, next)
-      }
-    }
-    let lastStepIdx = -1
-    if (tables.has('steps')) {
-      const row = db
-        .prepare('SELECT MAX(idx) AS maxIdx FROM steps')
-        .get() as { maxIdx?: unknown } | undefined
-      if (row?.maxIdx !== null && row?.maxIdx !== undefined) {
-        if (typeof row.maxIdx !== 'number' || !Number.isSafeInteger(row.maxIdx))
-          return null
-        lastStepIdx = row.maxIdx
-      }
-    }
-    let lastExecMetaIdx = -1
-    if (tables.has('executor_metadata')) {
-      const row = db
-        .prepare('SELECT MAX(idx) AS maxIdx FROM executor_metadata')
-        .get() as { maxIdx?: unknown } | undefined
-      if (row?.maxIdx !== null && row?.maxIdx !== undefined) {
-        if (typeof row.maxIdx !== 'number' || !Number.isSafeInteger(row.maxIdx))
-          return null
-        lastExecMetaIdx = row.maxIdx
-      }
-    }
-    return { nextMetaIdx, lastStepIdx, lastExecMetaIdx }
-  } catch {
-    return null
-  } finally {
-    db?.close()
-  }
+  return withReadSnapshot(
+    home,
+    sessionId,
+    (kind) =>
+      kind === 'missing'
+        ? { nextMetaIdx: 0, lastStepIdx: -1, lastExecMetaIdx: -1 }
+        : null,
+    () => null,
+    (db, _stamp, tables) => readCursorsInTx(db, tables),
+  )
 }
 
 /**
@@ -1489,8 +2828,8 @@ export function touchSessionDb(
 
 /**
  * Resolve exact inclusive truncation cursors for rolling back a failed
- * post-tool-delivery inference step while preserving all completed `MCP_TOOL`
- * steps up to the first failed `PLANNER_RESPONSE` (`15`) or `ERROR_MESSAGE` (`17`)
+ * post-tool-delivery inference step while preserving verified completed
+ * (`status=3` DONE) tool steps up to the first non-tool or incomplete step
  * after `baseline.lastStepIdx`.
  */
 export function resolveStepRollbackCursors(
@@ -1508,58 +2847,70 @@ export function resolveStepRollbackCursors(
   ) {
     return null
   }
-  const resolved = resolveSessionDbPath(home, sessionId)
-  if (resolved.kind !== 'ok') return null
-  let db: DatabaseSync | undefined
-  try {
-    db = new DatabaseSync(resolved.dbPath, { readOnly: true, timeout: 250 })
-    const tables = presentTables(db)
-    if (!tables.has('steps')) return null
-    const rows = db
-      .prepare(
-        'SELECT idx, step_type FROM steps WHERE idx > ? ORDER BY idx ASC',
-      )
-      .all(baseline.lastStepIdx) as Array<{
-      idx?: unknown
-      step_type?: unknown
-    }>
-    let lastStepIdx = baseline.lastStepIdx
-    for (const row of rows) {
+  return withReadSnapshot(
+    home,
+    sessionId,
+    () => null,
+    () => null,
+    (db, _stamp, tables) => {
+      if (!tables.has('steps') || !has1529StepsColumns(stepsColumns(db))) {
+        return null
+      }
+      const baseGenIdx = baseline.nextMetaIdx - 1
       if (
-        typeof row.idx !== 'number' ||
-        !Number.isSafeInteger(row.idx) ||
-        typeof row.step_type !== 'number'
+        !rowExistsAtIdx(db, 'steps', baseline.lastStepIdx) ||
+        (baseGenIdx >= 0 && !rowExistsAtIdx(db, 'gen_metadata', baseGenIdx)) ||
+        (baseline.lastExecMetaIdx >= 0 &&
+          !rowExistsAtIdx(db, 'executor_metadata', baseline.lastExecMetaIdx))
       ) {
-        continue
+        return null
       }
-      if (row.step_type === 15 || row.step_type === 17) {
-        lastStepIdx = row.idx - 1
-        break
+      let lastStepIdx = baseline.lastStepIdx
+      const scan = forEachBoundedSegmentStep(
+        db,
+        baseline.lastStepIdx + 1,
+        undefined,
+        (row) => {
+          if (
+            row.stepType !== STEP_TYPE.GENERIC &&
+            row.stepType !== STEP_TYPE.MCP_TOOL
+          ) {
+            return false
+          }
+          const verified = extractVerifiedToolStep(row)
+          if (verified === null) return false
+          lastStepIdx = row.idx
+          return true
+        },
+      )
+      if (!scan.ok) {
+        return {
+          lastStepIdx: baseline.lastStepIdx,
+          lastGenMetaIdx: baseGenIdx,
+          lastExecMetaIdx: baseline.lastExecMetaIdx,
+        }
       }
-      lastStepIdx = row.idx
-    }
-    return {
-      lastStepIdx,
-      lastGenMetaIdx: baseline.nextMetaIdx - 1,
-      lastExecMetaIdx: baseline.lastExecMetaIdx,
-    }
-  } catch {
-    return null
-  } finally {
-    db?.close()
-  }
+      return {
+        lastStepIdx,
+        lastGenMetaIdx: baseGenIdx,
+        lastExecMetaIdx: baseline.lastExecMetaIdx,
+      }
+    },
+  )
 }
 
 /**
- * Truncate an offline, closed forked session's SQLite database back to the
- * inclusive cursor bounds of a clean checkpoint. Runs inside `BEGIN IMMEDIATE`
- * and performs a best-effort `PRAGMA wal_checkpoint(TRUNCATE)`. Strictly
- * fail-closed: returns `false` on any path validation or SQLite error.
+ * Truncate an offline, closed session's SQLite database back to the inclusive
+ * cursor bounds of a checkpoint inside `BEGIN IMMEDIATE`. Validates expected
+ * `1.5.29` tables, target cursors, metadata references, optional trajectory
+ * digest, and post-delete boundary state before `COMMIT`; any failure rolls
+ * back cleanly. Performs a best-effort `PRAGMA wal_checkpoint(TRUNCATE)`.
  */
 export function truncateSessionDb(
   home: string,
   sessionId: string,
   cursors: TruncateSessionCursors,
+  expectedTrajectoryDigest?: string,
 ): boolean {
   if (
     !Number.isSafeInteger(cursors.lastStepIdx) ||
@@ -1571,28 +2922,79 @@ export function truncateSessionDb(
   ) {
     return false
   }
+  if (
+    expectedTrajectoryDigest !== undefined &&
+    !TRAJECTORY_DIGEST_RE.test(expectedTrajectoryDigest)
+  ) {
+    return false
+  }
   const resolved = resolveSessionDbPath(home, sessionId)
   if (resolved.kind !== 'ok') return false
   let db: DatabaseSync | undefined
   let inTx = false
   try {
     db = new DatabaseSync(resolved.dbPath, { timeout: 5_000 })
-    const tables = presentTables(db)
     db.exec('BEGIN IMMEDIATE')
     inTx = true
-    if (tables.has('steps')) {
-      db.prepare('DELETE FROM steps WHERE idx > ?').run(cursors.lastStepIdx)
+    const tables = presentTables(db)
+    const verifyRes = computeDigestsInTx(
+      db,
+      tables,
+      [
+        {
+          lastStepIdx: cursors.lastStepIdx,
+          lastGenMetaIdx: cursors.lastGenMetaIdx,
+          lastExecMetaIdx: cursors.lastExecMetaIdx,
+        },
+      ],
+      expectedTrajectoryDigest !== undefined
+        ? [expectedTrajectoryDigest]
+        : undefined,
+    )[0]!
+    if (!verifyRes.ok) {
+      db.exec('ROLLBACK')
+      inTx = false
+      return false
     }
-    if (tables.has('gen_metadata')) {
-      db.prepare('DELETE FROM gen_metadata WHERE idx > ?').run(
-        cursors.lastGenMetaIdx,
-      )
+
+    db.prepare('DELETE FROM steps WHERE idx > ?').run(cursors.lastStepIdx)
+    db.prepare('DELETE FROM gen_metadata WHERE idx > ?').run(
+      cursors.lastGenMetaIdx,
+    )
+    db.prepare('DELETE FROM executor_metadata WHERE idx > ?').run(
+      cursors.lastExecMetaIdx,
+    )
+
+    const postCursors = readCursorsInTx(db, tables)
+    if (
+      postCursors === null ||
+      postCursors.lastStepIdx !== cursors.lastStepIdx ||
+      postCursors.nextMetaIdx - 1 !== cursors.lastGenMetaIdx ||
+      postCursors.lastExecMetaIdx !== cursors.lastExecMetaIdx
+    ) {
+      db.exec('ROLLBACK')
+      inTx = false
+      return false
     }
-    if (tables.has('executor_metadata')) {
-      db.prepare('DELETE FROM executor_metadata WHERE idx > ?').run(
-        cursors.lastExecMetaIdx,
-      )
+
+    const postVerify = computeDigestsInTx(
+      db,
+      tables,
+      [
+        {
+          lastStepIdx: cursors.lastStepIdx,
+          lastGenMetaIdx: cursors.lastGenMetaIdx,
+          lastExecMetaIdx: cursors.lastExecMetaIdx,
+        },
+      ],
+      [verifyRes.proof.digest],
+    )[0]!
+    if (!postVerify.ok) {
+      db.exec('ROLLBACK')
+      inTx = false
+      return false
     }
+
     db.exec('COMMIT')
     inTx = false
     try {
@@ -1623,11 +3025,46 @@ function validMetaFloor(value: number | null | undefined): number | null {
     : null
 }
 
+function extractStepErrorText(
+  errorDetailsBytes: Uint8Array | null,
+  payloadBytes: Uint8Array,
+  rowStatus: number,
+): string {
+  const parts: string[] = []
+  if (errorDetailsBytes !== null && errorDetailsBytes.byteLength > 0) {
+    const colErr = decodeErrorDetails(errorDetailsBytes)
+    if (colErr !== null && colErr.text.length > 0) parts.push(colErr.text)
+  }
+  const unwrapped = unwrapStepPayload(
+    STEP_TYPE.ERROR_MESSAGE,
+    payloadBytes,
+    rowStatus,
+  )
+  if (unwrapped !== null) {
+    if (unwrapped.outerErrorBytes && unwrapped.outerErrorBytes.byteLength > 0) {
+      const outerErr = decodeErrorDetails(unwrapped.outerErrorBytes)
+      if (outerErr !== null && outerErr.text.length > 0 && !parts.includes(outerErr.text)) {
+        parts.push(outerErr.text)
+      }
+    }
+    if (unwrapped.innerBytes.byteLength > 0) {
+      const msgText = decodeErrorMessageText(unwrapped.innerBytes)
+      if (msgText !== null && msgText.length > 0 && !parts.includes(msgText)) {
+        parts.push(msgText)
+      }
+    }
+  }
+  if (parts.length > 0) return parts.join(' | ')
+  // Fallback for synthetic plain-text/JSON error payloads so errors fail closed.
+  return Buffer.from(payloadBytes).toString('utf8')
+}
+
 /**
- * Read bounded context-window metadata and (optionally) terminal hidden API errors
- * from one session's SQLite database in a single read-only open.
- * Skips opening SQLite completely when `ifChangedSince` matches the current file stamp.
- * Strictly fail-closed: any SQLite error returns `undefined`.
+ * Read bounded context-window metadata and coherent bounded segment step
+ * outcome/errors from one session's SQLite database in a single read-only
+ * `BEGIN` snapshot. Skips opening SQLite completely when `ifChangedSince`
+ * matches the current file stamp. Strictly fail-closed: any SQLite error
+ * returns `undefined`.
  */
 export function readSessionTurnData(
   home: string,
@@ -1666,9 +3103,13 @@ export function readSessionTurnData(
   }
 
   let db: DatabaseSync | undefined
+  let inTx = false
   try {
     db = new DatabaseSync(resolved.dbPath, { readOnly: true, timeout: 250 })
+    db.exec('BEGIN')
+    inTx = true
     const tables = presentTables(db)
+    const cursors = readCursorsInTx(db, tables) ?? undefined
 
     let maxContextTokens: number | undefined
     let estimatedTokensUsed: number | undefined
@@ -1711,30 +3152,335 @@ export function readSessionTurnData(
     }
 
     let hiddenError: ClassifiedFailure | undefined
-    if (needSteps && tables.has('steps')) {
-      const latest = db
-        .prepare(
-          'SELECT step_type AS type, substr(step_payload, 1, 16384) AS payload FROM steps WHERE idx > ? ORDER BY idx DESC LIMIT 1',
+    let segmentState: SegmentState | undefined
+    let hasNewSteps: boolean | undefined
+    let reachedModel: boolean | undefined
+    let lastSignificantStep: SegmentStepSummary | undefined
+
+    if (needSteps) {
+      if (
+        !tables.has('steps') ||
+        !tables.has('gen_metadata') ||
+        !tables.has('executor_metadata') ||
+        !has1529StepsColumns(stepsColumns(db))
+      ) {
+        segmentState = 'missing_tables'
+        hasNewSteps = false
+        reachedModel = false
+      } else if (
+        cursors === undefined ||
+        (stepCursor >= 0 && cursors.lastStepIdx < stepCursor) ||
+        (metaFloor !== null && metaFloor > 0 && cursors.nextMetaIdx < metaFloor)
+      ) {
+        segmentState = 'truncated_or_undecodable'
+        hasNewSteps = false
+        reachedModel = false
+      } else {
+        const stmt = db.prepare(
+          'SELECT idx, step_type, status, length(CAST(metadata AS BLOB)) AS meta_len, substr(CAST(metadata AS BLOB), 1, ?) AS metadata, length(CAST(error_details AS BLOB)) AS err_len, substr(CAST(error_details AS BLOB), 1, ?) AS error_details, length(CAST(step_payload AS BLOB)) AS payload_len, CASE WHEN step_type IN (15, 17) THEN substr(CAST(step_payload AS BLOB), 1, ?) ELSE NULL END AS step_payload FROM steps WHERE idx > ? ORDER BY idx ASC LIMIT ?',
         )
-        .get(stepCursor) as { type?: unknown; payload?: unknown } | undefined
-      if (latest?.type === 17) {
-        const reachedModel =
-          db
-            .prepare(
-              'SELECT 1 FROM steps WHERE idx > ? AND step_type = 15 LIMIT 1',
+        const iter = stmt.iterate(
+          DEFAULT_MAX_STEP_PAYLOAD_BYTES,
+          DEFAULT_MAX_STEP_PAYLOAD_BYTES,
+          DEFAULT_MAX_STEP_PAYLOAD_BYTES,
+          stepCursor,
+          DEFAULT_MAX_STEP_ROWS + 1,
+        ) as Iterable<Record<string, unknown>>
+
+        let rowCount = 0
+        let totalBytes = 0
+        let seenModel = false
+        let rowLimitExceeded = false
+        let latestPlannerTruncatedOrUndecodable = false
+        let sawInputSinceError = false
+        let lastSignificant:
+          | {
+              kind: 'error'
+              idx: number
+              stepType: number
+              status: number
+              errorText: string
+              executionId?: string
+              executionIdValid: boolean
+              reachedModelAtStep: boolean
+            }
+          | {
+              kind: 'planner_done'
+              idx: number
+              status: number
+              stopReason: number
+            }
+          | undefined
+        let lastIncompletePlanner: SegmentStepSummary | undefined
+
+        for (const r of iter) {
+          rowCount++
+          if (rowCount > DEFAULT_MAX_STEP_ROWS) {
+            rowLimitExceeded = true
+            break
+          }
+          const idx = asInt(r.idx)
+          const stepType = asInt(r.step_type)
+          const status = asInt(r.status)
+          const metaLen = asInt(r.meta_len) ?? 0
+          const errLen = asInt(r.err_len) ?? 0
+          const payloadLen = asInt(r.payload_len) ?? 0
+          if (
+            idx === undefined ||
+            stepType === undefined ||
+            status === undefined
+          ) {
+            latestPlannerTruncatedOrUndecodable = true
+            break
+          }
+          const isPayloadLoaded =
+            stepType === STEP_TYPE.PLANNER_RESPONSE ||
+            stepType === STEP_TYPE.ERROR_MESSAGE
+          totalBytes +=
+            Math.min(metaLen, DEFAULT_MAX_STEP_PAYLOAD_BYTES) +
+            Math.min(errLen, DEFAULT_MAX_STEP_PAYLOAD_BYTES) +
+            (isPayloadLoaded
+              ? Math.min(payloadLen, DEFAULT_MAX_STEP_PAYLOAD_BYTES)
+              : 0)
+          if (totalBytes > MAX_SEGMENT_TOTAL_BYTES) {
+            rowLimitExceeded = true
+            break
+          }
+
+          const metadataBytes = asBytes(r.metadata)
+          const errorDetailsBytes = asBytes(r.error_details)
+          const payloadBytes = asBytes(r.step_payload) ?? EMPTY_BYTES
+          const metaTruncated = metaLen > DEFAULT_MAX_STEP_PAYLOAD_BYTES
+          const payloadTruncated =
+            isPayloadLoaded && payloadLen > DEFAULT_MAX_STEP_PAYLOAD_BYTES
+          const rowTruncated =
+            metaTruncated ||
+            errLen > DEFAULT_MAX_STEP_PAYLOAD_BYTES ||
+            payloadTruncated
+
+          if (
+            stepType === STEP_TYPE.USER_INPUT ||
+            stepType === STEP_TYPE.SYSTEM_MESSAGE
+          ) {
+            if (lastSignificant?.kind === 'error') {
+              sawInputSinceError = true
+            }
+            continue
+          }
+
+          if (stepType === STEP_TYPE.ERROR_MESSAGE) {
+            const unwrapped =
+              !rowTruncated && payloadBytes.byteLength > 0
+                ? unwrapStepPayload(stepType, payloadBytes, status)
+                : null
+            const execRes = !rowTruncated
+              ? resolveConsistentExecutionId(
+                  metadataBytes,
+                  unwrapped?.outerMetadataBytes,
+                )
+              : ({ ok: false } as const)
+            const errorText = extractStepErrorText(
+              errorDetailsBytes,
+              payloadBytes,
+              status,
             )
-            .get(stepCursor) !== undefined
-        const text =
-          latest.payload instanceof Uint8Array
-            ? Buffer.from(latest.payload).toString('utf8')
-            : typeof latest.payload === 'string'
-              ? latest.payload
-              : ''
-        hiddenError = classifyStepErrorPayload(text, reachedModel) ?? {
-          kind: 'unknown_step_error',
-          code: 'PROVIDER_ERROR',
-          disposition: 'permanent',
-          message: 'Antigravity step failed (unclassified provider error)',
+            lastSignificant = {
+              kind: 'error',
+              idx,
+              stepType,
+              status,
+              errorText,
+              ...(execRes.ok && execRes.executionId !== undefined
+                ? { executionId: execRes.executionId }
+                : {}),
+              executionIdValid: execRes.ok,
+              reachedModelAtStep: seenModel,
+            }
+            sawInputSinceError = false
+            latestPlannerTruncatedOrUndecodable = false
+            continue
+          }
+
+          if (stepType === STEP_TYPE.PLANNER_RESPONSE) {
+            let hasNonBenignError = false
+            const errParts: string[] = []
+            if (errorDetailsBytes !== null && errorDetailsBytes.byteLength > 0) {
+              const err = decodeErrorDetails(errorDetailsBytes)
+              if (err === null) {
+                hasNonBenignError = true
+              } else if (!err.isBenign) {
+                hasNonBenignError = true
+                if (err.text.length > 0) errParts.push(err.text)
+              }
+            }
+            let stopReason: number | undefined
+            let plannerExecId: string | undefined
+            let plannerExecIdValid = false
+            let decodedOk = false
+            let rowUndecodable = false
+            let hasPlannerContent = false
+            if (!rowTruncated) {
+              const unwrapped = unwrapStepPayload(stepType, payloadBytes, status)
+              if (unwrapped !== null) {
+                if (
+                  unwrapped.outerErrorBytes &&
+                  unwrapped.outerErrorBytes.byteLength > 0
+                ) {
+                  const err = decodeErrorDetails(unwrapped.outerErrorBytes)
+                  if (err === null) {
+                    hasNonBenignError = true
+                  } else if (!err.isBenign) {
+                    hasNonBenignError = true
+                    if (err.text.length > 0 && !errParts.includes(err.text)) {
+                      errParts.push(err.text)
+                    }
+                  }
+                }
+                const execRes = resolveConsistentExecutionId(
+                  metadataBytes,
+                  unwrapped.outerMetadataBytes,
+                )
+                plannerExecIdValid = execRes.ok
+                if (execRes.ok) {
+                  plannerExecId = execRes.executionId
+                }
+                const pr = decodePlannerResponse(unwrapped.innerBytes)
+                if (execRes.ok && pr !== null) {
+                  decodedOk = true
+                  hasPlannerContent =
+                    pr.stopReason !== undefined ||
+                    pr.response !== undefined ||
+                    pr.modifiedResponse !== undefined ||
+                    pr.toolCalls.length > 0 ||
+                    pr.nestedOutputs.length > 0 ||
+                    pr.nestedToolCalls.length > 0
+                  if (!hasNonBenignError || hasPlannerContent) {
+                    seenModel = true
+                  }
+                  stopReason = pr.stopReason
+                } else {
+                  rowUndecodable = true
+                }
+              } else {
+                rowUndecodable = true
+              }
+            }
+
+            if (hasNonBenignError) {
+              const errorText = errParts.join(' | ')
+              if (errorText.length > 0 || lastSignificant?.kind !== 'error') {
+                lastSignificant = {
+                  kind: 'error',
+                  idx,
+                  stepType,
+                  status,
+                  errorText,
+                  ...(plannerExecIdValid && plannerExecId !== undefined
+                    ? { executionId: plannerExecId }
+                    : {}),
+                  executionIdValid: plannerExecIdValid,
+                  reachedModelAtStep: seenModel,
+                }
+              } else {
+                if (
+                  !plannerExecIdValid ||
+                  plannerExecId !== lastSignificant.executionId
+                ) {
+                  lastSignificant.executionIdValid = false
+                  lastSignificant.executionId = undefined
+                }
+                lastSignificant.reachedModelAtStep = seenModel
+              }
+              sawInputSinceError = false
+              lastIncompletePlanner = undefined
+              latestPlannerTruncatedOrUndecodable = false
+              continue
+            }
+
+            const sameInference =
+              lastSignificant?.kind !== 'error' ||
+              (!sawInputSinceError &&
+                lastSignificant.executionIdValid &&
+                plannerExecIdValid &&
+                lastSignificant.executionId === plannerExecId)
+
+            if (
+              decodedOk &&
+              !rowTruncated &&
+              !hasNonBenignError &&
+              status === STEP_STATUS.DONE &&
+              stopReason !== undefined &&
+              SAFE_PLANNER_STOP_REASONS.has(stopReason)
+            ) {
+              if (sameInference) {
+                lastSignificant = {
+                  kind: 'planner_done',
+                  idx,
+                  status,
+                  stopReason,
+                }
+                lastIncompletePlanner = undefined
+                latestPlannerTruncatedOrUndecodable = false
+              }
+            } else {
+              if (rowTruncated || rowUndecodable) {
+                latestPlannerTruncatedOrUndecodable = true
+              }
+              lastIncompletePlanner = {
+                idx,
+                stepType,
+                status,
+                ...(stopReason !== undefined ? { stopReason } : {}),
+              }
+            }
+          }
+          // Auxiliary steps (132, 38, 23, etc.) never clear a prior 17.
+        }
+
+        hasNewSteps = rowCount > 0
+        reachedModel = seenModel
+        if (rowLimitExceeded) {
+          segmentState = 'truncated_or_undecodable'
+          if (lastIncompletePlanner !== undefined) {
+            lastSignificantStep = lastIncompletePlanner
+          }
+        } else if (lastSignificant?.kind === 'error') {
+          hiddenError = classifyStepErrorPayload(
+            lastSignificant.errorText,
+            lastSignificant.reachedModelAtStep,
+          ) ?? {
+            kind: 'unknown_step_error',
+            code: 'PROVIDER_ERROR',
+            disposition: 'permanent',
+            message: 'Antigravity step failed (unclassified provider error)',
+          }
+          segmentState = 'error'
+          lastSignificantStep = {
+            idx: lastSignificant.idx,
+            stepType: lastSignificant.stepType,
+            status: lastSignificant.status,
+          }
+        } else if (latestPlannerTruncatedOrUndecodable) {
+          segmentState = 'truncated_or_undecodable'
+          if (lastIncompletePlanner !== undefined) {
+            lastSignificantStep = lastIncompletePlanner
+          }
+        } else if (lastSignificant?.kind === 'planner_done') {
+          segmentState =
+            lastIncompletePlanner !== undefined ? 'incomplete' : 'complete'
+          lastSignificantStep = lastIncompletePlanner ?? {
+            idx: lastSignificant.idx,
+            stepType: STEP_TYPE.PLANNER_RESPONSE,
+            status: lastSignificant.status,
+            stopReason: lastSignificant.stopReason,
+          }
+        } else if (rowCount === 0) {
+          segmentState = 'no_new_steps'
+        } else {
+          segmentState = 'incomplete'
+          if (lastIncompletePlanner !== undefined) {
+            lastSignificantStep = lastIncompletePlanner
+          }
         }
       }
     }
@@ -1744,10 +3490,20 @@ export function readSessionTurnData(
       ...(maxContextTokens !== undefined ? { maxContextTokens } : {}),
       ...(estimatedTokensUsed !== undefined ? { estimatedTokensUsed } : {}),
       ...(hiddenError !== undefined ? { hiddenError } : {}),
+      ...(segmentState !== undefined ? { segmentState } : {}),
+      ...(cursors !== undefined ? { cursors } : {}),
+      ...(hasNewSteps !== undefined ? { hasNewSteps } : {}),
+      ...(reachedModel !== undefined ? { reachedModel } : {}),
+      ...(lastSignificantStep !== undefined ? { lastSignificantStep } : {}),
     }
   } catch {
     return undefined
   } finally {
+    if (inTx && db !== undefined) {
+      try {
+        db.exec('ROLLBACK')
+      } catch {}
+    }
     db?.close()
   }
 }

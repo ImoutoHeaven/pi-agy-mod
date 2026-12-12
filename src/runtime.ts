@@ -44,11 +44,17 @@ import {
 } from './config.ts'
 import {
   bridgeSystemPrompt,
+  computeCheckpointProjectionDigest,
   inputPrompt,
+  PROJECTION_DIGEST_RE,
   replayPrompt,
   splitSystem,
   type AcpPromptBlock,
 } from './history.ts'
+import type {
+  CheckpointAnchorEvidence,
+  CommittedBranchState,
+} from './branch.ts'
 import { JsonRpcClosedError, JsonRpcRemoteError } from './jsonrpc.ts'
 import {
   CALL_TOOL,
@@ -241,6 +247,9 @@ export interface SessionCheckpoint {
   readonly model?: string
   readonly effort?: Effort
   readonly hasHistory: boolean
+  readonly anchorEntryId?: string
+  readonly projectionDigest?: string
+  readonly trajectoryDigest?: string
 }
 
 /** Validate an untrusted persisted checkpoint payload; returns `undefined` when invalid. */
@@ -304,11 +313,45 @@ export function parseSessionCheckpoint(
   let knownTools: Record<string, string> | undefined
   if (raw.knownTools !== undefined) {
     if (!isRecord(raw.knownTools)) return undefined
-    knownTools = {}
+    const checked: [string, string][] = []
     for (const [k, v] of Object.entries(raw.knownTools)) {
       if (typeof v !== 'string') return undefined
-      knownTools[k] = v
+      checked.push([k, v])
     }
+    knownTools = Object.fromEntries(checked)
+  }
+  let anchorEntryId: string | undefined
+  if (raw.anchorEntryId !== undefined) {
+    if (
+      typeof raw.anchorEntryId !== 'string' ||
+      raw.anchorEntryId.length === 0
+    ) {
+      return undefined
+    }
+    anchorEntryId = raw.anchorEntryId
+  }
+  let projectionDigest: string | undefined
+  if (raw.projectionDigest !== undefined) {
+    if (
+      typeof raw.projectionDigest !== 'string' ||
+      !PROJECTION_DIGEST_RE.test(raw.projectionDigest) ||
+      anchorEntryId === undefined ||
+      knownTools === undefined
+    ) {
+      return undefined
+    }
+    projectionDigest = raw.projectionDigest
+  }
+  let trajectoryDigest: string | undefined
+  if (raw.trajectoryDigest !== undefined) {
+    if (
+      typeof raw.trajectoryDigest !== 'string' ||
+      !PROJECTION_DIGEST_RE.test(raw.trajectoryDigest) ||
+      anchorEntryId === undefined
+    ) {
+      return undefined
+    }
+    trajectoryDigest = raw.trajectoryDigest
   }
   const model = typeof raw.model === 'string' ? raw.model : undefined
   const effort = asEffort(
@@ -329,6 +372,9 @@ export function parseSessionCheckpoint(
     ...(model !== undefined ? { model } : {}),
     ...(effort !== undefined ? { effort } : {}),
     hasHistory: raw.hasHistory,
+    ...(anchorEntryId !== undefined ? { anchorEntryId } : {}),
+    ...(projectionDigest !== undefined ? { projectionDigest } : {}),
+    ...(trajectoryDigest !== undefined ? { trajectoryDigest } : {}),
   }
 }
 
@@ -383,7 +429,11 @@ export class AntigravityRuntime {
   private warmupPromise: Promise<void> | undefined
   private readonly conversations = new Map<string, Conversation>()
   private readonly resumableSessions = new Map<string, ResumableSession>()
-  private readonly stagedCheckpoints = new Map<string, SessionCheckpoint>()
+  private readonly stagedCheckpoints = new Map<
+    string,
+    readonly SessionCheckpoint[]
+  >()
+  private readonly branchStates = new Map<string, CommittedBranchState>()
   private readonly checkpointedAcpIds = new Set<string>()
   private readonly claimedByProc = new Map<AcpProcess, Set<string>>()
   private readonly deferredCleanupByProc = new Map<AcpProcess, Set<string>>()
@@ -571,29 +621,129 @@ export class AntigravityRuntime {
     }
   }
 
-  captureCheckpoint(sessionId: string): SessionCheckpoint | undefined {
+  captureCheckpoint(
+    sessionId: string,
+    anchor?: CheckpointAnchorEvidence,
+  ): SessionCheckpoint | undefined {
     const conv = this.conversations.get(sessionId)
     if (!conv) return undefined
-    const cp = this.buildCheckpoint(conv)
-    if (cp !== undefined) {
-      conv.lastCleanCheckpoint = cp
-      this.checkpointedAcpIds.add(cp.acpSessionId)
-      return cp
+    if (anchor !== undefined) {
+      if (!anchor.isCleanAssistant || anchor.anchorEntryId.length === 0) {
+        return undefined
+      }
+      const branchState = this.branchStates.get(sessionId)
+      if (branchState !== undefined) {
+        if (anchor.leafId !== null && branchState.leafId !== anchor.leafId) {
+          return undefined
+        }
+        if (!branchState.branchEntryIds.includes(anchor.anchorEntryId)) {
+          return undefined
+        }
+      }
     }
     if (
-      conv.session === undefined &&
-      !conv.inUse &&
-      !conv.turn?.isActive &&
-      !conv.needsRebuild &&
-      conv.failedTurn === undefined &&
-      conv.lastCleanCheckpoint !== undefined &&
-      resolveSessionDbPath(this.home, conv.lastCleanCheckpoint.acpSessionId)
-        .kind === 'ok'
+      conv.inUse ||
+      conv.turn?.isActive ||
+      conv.needsRebuild ||
+      conv.failedTurn !== undefined
     ) {
-      this.checkpointedAcpIds.add(conv.lastCleanCheckpoint.acpSessionId)
-      return conv.lastCleanCheckpoint
+      return undefined
     }
-    return undefined
+    let cp = conv.lastCleanCheckpoint
+    if (cp !== undefined) {
+      if (resolveSessionDbPath(this.home, cp.acpSessionId).kind !== 'ok') {
+        return undefined
+      }
+      if (conv.session !== undefined && !conv.session.toolsSidecarWritten) {
+        if (
+          !writeSessionToolsSidecar(
+            this.home,
+            conv.session.sessionId,
+            conv.session.advertisedTools,
+          )
+        ) {
+          return undefined
+        }
+        conv.session.toolsSidecarWritten = true
+      } else if (
+        cp.advertisedTools === undefined &&
+        readSessionToolsSidecar(this.home, cp.acpSessionId) === undefined
+      ) {
+        return undefined
+      }
+    } else {
+      cp = this.buildCheckpoint(conv)
+      if (cp === undefined) return undefined
+      conv.lastCleanCheckpoint = cp
+    }
+    if (anchor !== undefined) {
+      if (
+        cp.knownIds.length !== anchor.prefixIds.length ||
+        !cp.knownIds.every((id, i) => id === anchor.prefixIds[i])
+      ) {
+        return undefined
+      }
+      if (
+        cp.anchorEntryId !== undefined &&
+        cp.anchorEntryId !== anchor.anchorEntryId
+      ) {
+        return undefined
+      }
+      const toolsDigest =
+        cp.toolsDigest ??
+        (cp.advertisedTools !== undefined
+          ? digest(cp.advertisedTools)
+          : undefined)
+      const projectionDigest =
+        toolsDigest !== undefined && cp.knownTools !== undefined
+          ? computeCheckpointProjectionDigest({
+              systemHash: cp.systemHash,
+              branchPayloadDigest: anchor.branchPayloadDigest,
+              toolsDigest,
+              knownTools: cp.knownTools,
+              anchorEntryId: anchor.anchorEntryId,
+            })
+          : undefined
+      cp = {
+        ...cp,
+        anchorEntryId: anchor.anchorEntryId,
+        ...(projectionDigest !== undefined ? { projectionDigest } : {}),
+      }
+      conv.lastCleanCheckpoint = cp
+    }
+    this.checkpointedAcpIds.add(cp.acpSessionId)
+    return cp
+  }
+
+  syncBranchState(
+    sessionId: string,
+    branchState: CommittedBranchState,
+  ): void {
+    if (!sessionId) return
+    const previous = this.stagedCheckpoints.get(sessionId)
+    this.branchStates.set(sessionId, branchState)
+    if (branchState.candidates.length === 0) {
+      this.stagedCheckpoints.delete(sessionId)
+    } else {
+      this.stagedCheckpoints.set(sessionId, branchState.candidates)
+    }
+    if (previous !== undefined) {
+      const nextIds = new Set(
+        branchState.candidates.map((cp) => cp.acpSessionId),
+      )
+      for (const old of previous) {
+        if (
+          !nextIds.has(old.acpSessionId) &&
+          !this.isAcpIdReferenced(old.acpSessionId)
+        ) {
+          this.checkpointedAcpIds.delete(old.acpSessionId)
+        }
+      }
+    }
+    for (const cp of branchState.candidates) {
+      this.checkpointedAcpIds.add(cp.acpSessionId)
+      touchSessionDb(this.home, cp.acpSessionId)
+    }
   }
 
   stageCheckpoint(
@@ -601,13 +751,31 @@ export class AntigravityRuntime {
     checkpoint: SessionCheckpoint | undefined,
   ): void {
     if (!sessionId) return
-    if (checkpoint === undefined) {
-      this.stagedCheckpoints.delete(sessionId)
-      return
+    const existing = this.branchStates.get(sessionId)
+    this.syncBranchState(sessionId, {
+      sessionId,
+      leafId: existing?.leafId ?? null,
+      branchEntryIds: existing?.branchEntryIds ?? [],
+      ...(existing?.compactionId !== undefined ? { compactionId: existing.compactionId } : {}),
+      committedToolCallIds: existing?.committedToolCallIds ?? new Set(),
+      completedToolCallIds: existing?.completedToolCallIds ?? new Set(),
+      pendingToolCallIds: existing?.pendingToolCallIds ?? new Set(),
+      projectedToolCallIds: existing?.projectedToolCallIds ?? new Set(),
+      projectedToolResultIds: existing?.projectedToolResultIds ?? new Set(),
+      candidates: checkpoint === undefined ? [] : [checkpoint],
+    })
+  }
+
+  private isAcpIdReferenced(acpSessionId: string): boolean {
+    for (const conv of this.conversations.values()) {
+      if (conv.lastCleanCheckpoint?.acpSessionId === acpSessionId) return true
     }
-    this.stagedCheckpoints.set(sessionId, checkpoint)
-    this.checkpointedAcpIds.add(checkpoint.acpSessionId)
-    touchSessionDb(this.home, checkpoint.acpSessionId)
+    for (const list of this.stagedCheckpoints.values()) {
+      for (const cp of list) {
+        if (cp.acpSessionId === acpSessionId) return true
+      }
+    }
+    return false
   }
 
   hasOtherConversations(sessionId: string): boolean {
@@ -631,14 +799,25 @@ export class AntigravityRuntime {
     const preserve = options?.preserveArtifacts === true
     const release = await this.mutex.acquire(sessionId)
     try {
+      const prevStaged = this.stagedCheckpoints.get(sessionId)
       this.stagedCheckpoints.delete(sessionId)
+      this.branchStates.delete(sessionId)
       if (preserve) {
         this.resumableSessions.delete(sessionId)
       } else {
         this.dropResumableSession(sessionId, true)
       }
       const conv = this.conversations.get(sessionId)
-      if (!conv) return
+      if (!conv) {
+        if (prevStaged !== undefined) {
+          for (const old of prevStaged) {
+            if (!this.isAcpIdReferenced(old.acpSessionId)) {
+              this.checkpointedAcpIds.delete(old.acpSessionId)
+            }
+          }
+        }
+        return
+      }
       const sid = conv.session?.sessionId
       const proc = conv.session?.process
       const staleTurn = conv.turn
@@ -655,6 +834,13 @@ export class AntigravityRuntime {
       this.resetConversationTracking(conv, { clearSystemHash: true })
       conv.lastCleanCheckpoint = undefined
       this.conversations.delete(sessionId)
+      if (prevStaged !== undefined) {
+        for (const old of prevStaged) {
+          if (!this.isAcpIdReferenced(old.acpSessionId)) {
+            this.checkpointedAcpIds.delete(old.acpSessionId)
+          }
+        }
+      }
       if (sid) {
         const closed =
           proc === undefined || proc.hasExited
@@ -682,6 +868,7 @@ export class AntigravityRuntime {
     const preserve = options?.preserveArtifacts === true
     this.modelCooldownUntilMs.clear()
     this.stagedCheckpoints.clear()
+    this.branchStates.clear()
     if (preserve) {
       this.resumableSessions.clear()
     } else {
@@ -700,6 +887,7 @@ export class AntigravityRuntime {
     this.stopSweeper()
     this.modelCooldownUntilMs.clear()
     this.stagedCheckpoints.clear()
+    this.branchStates.clear()
     const work = (async () => {
       const ownedSessions: {
         sid: string
@@ -1083,9 +1271,10 @@ export class AntigravityRuntime {
           let activeProc = proc
           let blocks: AcpPromptBlock[]
           if (delta === undefined) {
-            const staged = !ephemeral
+            const stagedList = !ephemeral
               ? this.stagedCheckpoints.get(key)
               : undefined
+            const staged = stagedList?.[0]
             const candidate = !ephemeral
               ? (staged ??
                 (!conv.poisonedSignature
@@ -2065,8 +2254,10 @@ export class AntigravityRuntime {
         return false
       }
     }
-    for (const staged of this.stagedCheckpoints.values()) {
-      if (staged.acpSessionId === targetSid) return false
+    for (const list of this.stagedCheckpoints.values()) {
+      for (const staged of list) {
+        if (staged.acpSessionId === targetSid) return false
+      }
     }
     return true
   }
