@@ -132,6 +132,49 @@ export function streamPi(
     },
   }
   const signal = options.signal
+  const toolArguments = new Map<number, ToolCallArgumentsStream>()
+  let published = false
+  const scrubToolCalls = (
+    allowToolCalls: boolean,
+    allowedIds?: ReadonlySet<string>,
+  ): void => {
+    const seenIds = new Set<string>()
+    message.content = message.content.filter((block, idx) => {
+      if (block === undefined) return false
+      if (block.type !== 'toolCall') return true
+      if (!allowToolCalls) return false
+      if (toolArguments.has(idx)) return false
+      if (allowedIds !== undefined && !allowedIds.has(block.id)) {
+        return false
+      }
+      if (
+        typeof block.id !== 'string' ||
+        block.id.trim().length === 0 ||
+        typeof block.name !== 'string' ||
+        block.name.trim().length === 0 ||
+        !isRecord(block.arguments)
+      ) {
+        return false
+      }
+      if (seenIds.has(block.id)) return false
+      seenIds.add(block.id)
+      return true
+    })
+  }
+  const publishDone = (reason: 'stop' | 'length' | 'toolUse'): void => {
+    published = true
+    message.stopReason = reason
+    stream.push({ type: 'done', reason, message })
+  }
+  const publishError = (
+    reason: 'aborted' | 'error',
+    errMsg?: string,
+  ): void => {
+    published = true
+    message.stopReason = reason
+    message.errorMessage = errMsg
+    stream.push({ type: 'error', reason, error: message })
+  }
   void (async () => {
     try {
       const sessionId = options.sessionId
@@ -228,8 +271,33 @@ export function streamPi(
       stream.push({ type: 'start', partial: message })
       let finish: Extract<StreamChunk, { type: 'finish' }> | undefined
       let responseReported = false
-      const toolArguments = new Map<number, ToolCallArgumentsStream>()
       for await (const chunk of runtime.stream(request)) {
+        if (chunk.type === 'finish') {
+          finish = chunk
+          if (chunk.reason.kind === 'tool-calls') {
+            const allowedIds =
+              chunk.reason.toolCallIds !== undefined
+                ? new Set(chunk.reason.toolCallIds)
+                : undefined
+            if (!signal?.aborted) {
+              scrubToolCalls(true, allowedIds)
+              if (message.content.some((b) => b.type === 'toolCall')) {
+                publishDone('toolUse')
+                // Invoke finish observer after publication so sync throw/abort cannot undo handoff or leak.
+                try {
+                  void Promise.resolve(
+                    options.onProviderStreamEvent?.(chunk, model),
+                  ).catch(() => {})
+                } catch {
+                  // Ignore synchronous observer errors after toolUse is already published.
+                }
+                return
+              }
+            }
+            await options.onProviderStreamEvent?.(chunk, model)
+            break
+          }
+        }
         if (
           !responseReported &&
           !(chunk.type === 'finish' && chunk.reason.kind === 'aborted')
@@ -239,6 +307,9 @@ export function streamPi(
           responseReported = true
         }
         await options.onProviderStreamEvent?.(chunk, model)
+        if (chunk.type === 'finish') {
+          continue
+        }
         if (chunk.type === 'usage') {
           const u = chunk.usage
           Object.assign(message.usage, {
@@ -308,6 +379,7 @@ export function streamPi(
             if (chunk.block.type === 'tool-call')
               args.replace(chunk.block.arguments)
             Object.assign(block, args.finish())
+            toolArguments.delete(chunk.index)
             stream.push({
               type: 'toolcall_end',
               contentIndex: chunk.index,
@@ -321,39 +393,44 @@ export function streamPi(
               content: block.type === 'thinking' ? block.thinking : block.text,
               partial: message,
             })
-        } else if (chunk.type === 'finish') {
-          finish = chunk
         }
       }
-      // Drain the generator before publishing completion so runtime cleanup finishes before the next Pi step.
+      // Drain the generator before publishing non-toolUse completions so runtime cleanup finishes first.
       if (finish) {
         const reason = finish.reason.kind
-        if (reason === 'aborted' || reason === 'error') {
-          message.stopReason = reason
-          message.errorMessage = errorMessage(
-            finish.reason.failure?.message,
-            finish.reason.failure?.code,
+        if (reason === 'aborted' || reason === 'error' || signal?.aborted) {
+          scrubToolCalls(false)
+          const terminalReason =
+            reason === 'error' && !signal?.aborted ? 'error' : 'aborted'
+          publishError(
+            terminalReason,
+            terminalReason === 'aborted' && reason !== 'aborted'
+              ? 'Request aborted'
+              : errorMessage(
+                  finish.reason.failure?.message,
+                  finish.reason.failure?.code,
+                ),
           )
-          stream.push({ type: 'error', reason, error: message })
+        } else if (reason === 'tool-calls') {
+          scrubToolCalls(false)
+          publishError('error', 'Tool call batch had no valid tool calls')
         } else {
-          message.stopReason =
-            reason === 'tool-calls'
-              ? 'toolUse'
-              : reason === 'max-tokens'
-                ? 'length'
-                : 'stop'
-          stream.push({ type: 'done', reason: message.stopReason, message })
+          scrubToolCalls(false)
+          publishDone(reason === 'max-tokens' ? 'length' : 'stop')
         }
         return
       }
       throw new Error('ACP stream ended without a finish event')
     } catch (error) {
-      message.stopReason = signal?.aborted ? 'aborted' : 'error'
-      message.errorMessage = errorMessage(
-        error instanceof Error ? error.message : String(error),
-        error instanceof LlmError ? error.code : undefined,
+      if (published) return
+      scrubToolCalls(false)
+      publishError(
+        signal?.aborted ? 'aborted' : 'error',
+        errorMessage(
+          error instanceof Error ? error.message : String(error),
+          error instanceof LlmError ? error.code : undefined,
+        ),
       )
-      stream.push({ type: 'error', reason: message.stopReason, error: message })
     } finally {
       stream.end()
     }

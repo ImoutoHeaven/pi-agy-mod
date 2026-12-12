@@ -23,8 +23,6 @@ import { VERSION } from './version.ts'
 
 /** Server name under which host tools reach the agent. */
 export const MCP_SERVER_NAME = 'host'
-/** Legacy agent-side prefix (`mcp_host_`) stripped defensively when present. */
-export const AGENT_TOOL_PREFIX = `mcp_${MCP_SERVER_NAME}_`
 /** Fallback MCP tool name for invoking any host tool omitted from direct declarations. */
 export const CALL_TOOL_NAME = 'call_tool'
 
@@ -120,6 +118,13 @@ export interface BridgeRouter {
     tenantKey: string | undefined,
     bearerToken: string | undefined,
   ): boolean
+  /**
+   * Bind the current tenant/session/turn synchronously after HTTP
+   * authorization and before async request body reading.
+   */
+  bindCall?(
+    tenantKey: string | undefined,
+  ): (request: BridgeCallRequest) => Promise<BridgeToolResult>
 }
 
 /** Bridge tuning. */
@@ -316,7 +321,9 @@ export class McpBridge {
       res.writeHead(405, { allow: 'POST, DELETE' }).end()
       return
     }
+    const boundCall = this.router.bindCall?.(tenantKey)
     const text = await readBody(req)
+    if (res.destroyed || res.closed) return
     let body: unknown
     try {
       body = JSON.parse(text)
@@ -344,12 +351,17 @@ export class McpBridge {
     }
     const call = requests.find((r) => r.method === 'tools/call')
     if (call !== undefined && requests.length === 1) {
-      await this.handleCall(res, call, tenantKey)
+      await this.handleCall(res, call, tenantKey, boundCall)
+      return
+    }
+    if (!this.router.authorize(tenantKey, bearerToken)) {
+      res.writeHead(401).end()
       return
     }
     const replies = await Promise.all(
       requests.map((r) => this.answer(r, tenantKey)),
     )
+    if (res.destroyed || res.closed) return
     writeJson(res, 200, Array.isArray(body) ? replies : replies[0])
   }
 
@@ -411,10 +423,15 @@ export class McpBridge {
     res: ServerResponse,
     request: RpcRequest,
     tenantKey: string | undefined,
+    boundCall:
+      | ((request: BridgeCallRequest) => Promise<BridgeToolResult>)
+      | undefined,
   ): Promise<void> {
     const params = isRecord(request.params) ? request.params : {}
     const meta = isRecord(params._meta) ? params._meta : {}
     const name = typeof params.name === 'string' ? params.name : ''
+    const hasValidArgs =
+      params.arguments === undefined || isRecord(params.arguments)
     const args = isRecord(params.arguments) ? params.arguments : {}
     const progressToken = meta.progressToken
     const acpSessionId =
@@ -423,13 +440,6 @@ export class McpBridge {
         : undefined
 
     if (res.destroyed || res.closed) return
-    res.writeHead(200, {
-      'content-type': 'text/event-stream',
-      'cache-control': 'no-cache, no-transform',
-      connection: 'keep-alive',
-    })
-    res.flushHeaders()
-    this.openResponses.add(res)
     const controller = new AbortController()
     let settled = false
     let keepAlive: ReturnType<typeof setInterval> | undefined
@@ -440,6 +450,21 @@ export class McpBridge {
         controller.abort(new Error('MCP client closed the tool call'))
     }
     res.on('close', onClose)
+    if (res.destroyed || res.closed) {
+      res.off('close', onClose)
+      return
+    }
+    res.writeHead(200, {
+      'content-type': 'text/event-stream',
+      'cache-control': 'no-cache, no-transform',
+      connection: 'keep-alive',
+    })
+    res.flushHeaders()
+    if (res.destroyed || res.closed || controller.signal.aborted) {
+      res.off('close', onClose)
+      return
+    }
+    this.openResponses.add(res)
     let ticks = 0
     keepAlive = setInterval(() => {
       if (res.writableEnded || res.destroyed) return
@@ -472,13 +497,26 @@ export class McpBridge {
     try {
       let result: BridgeToolResult
       try {
-        result = await this.router.callTool({
-          tenantKey,
-          acpSessionId,
-          name,
-          arguments: args,
-          signal: controller.signal,
-        })
+        if (!hasValidArgs) {
+          result = {
+            content: [
+              { type: 'text', text: 'Tool arguments must be a JSON object.' },
+            ],
+            isError: true,
+          }
+        } else {
+          const invoke =
+            boundCall ??
+            ((callRequest: BridgeCallRequest) =>
+              this.router.callTool(callRequest))
+          result = await invoke({
+            tenantKey,
+            acpSessionId,
+            name,
+            arguments: args,
+            signal: controller.signal,
+          })
+        }
       } catch (error) {
         result = {
           content: [
@@ -535,6 +573,7 @@ async function readBody(req: IncomingMessage): Promise<string> {
     if (bytes > MAX_BODY_BYTES) throw new HttpError(413)
     chunks.push(chunk as Buffer)
   }
+  if (!req.complete) throw new HttpError(400)
   return Buffer.concat(chunks).toString('utf8')
 }
 

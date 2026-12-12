@@ -64,12 +64,14 @@ export type StreamChunk =
       argumentsDelta: string
     }
   | { type: 'block-end'; index: number; block: ContentBlock }
+  | { type: 'tool-calls-offer'; toolCallIds: readonly string[] }
   | { type: 'usage'; usage: TokenUsage }
   | {
       type: 'finish'
       reason: {
         kind: 'stop' | 'tool-calls' | 'max-tokens' | 'aborted' | 'error'
         failure?: { message: string; code: LlmErrorCode }
+        toolCallIds?: readonly string[]
       }
     }
 export class LlmError extends Error {

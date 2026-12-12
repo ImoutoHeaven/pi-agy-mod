@@ -32,6 +32,7 @@ export type TurnEvent =
   | { type: 'text'; text: string }
   | { type: 'thought'; text: string }
   | { type: 'park'; call: ParkedCall }
+  | { type: 'revoke'; id: string }
   | { type: 'done'; result: AcpPromptResult }
   | { type: 'error'; error: Error }
   | { type: 'aborted' }
@@ -79,6 +80,7 @@ export class AcpTurn {
   private static readonly SEGMENT_TEXT_SAMPLE_LIMIT = 1_024
   private readonly textFilter = new StreamTextFilter()
   private activeSegment = 0
+  private segmentPublishedToolCall = false
   private terminal:
     | { kind: 'completed' }
     | { kind: 'cancelled'; reason: string }
@@ -131,6 +133,18 @@ export class AcpTurn {
     }
   }
 
+  /** Whether `call` is still parked and awaiting Pi delivery on this active turn. */
+  isCallLive(call: ParkedCall): boolean {
+    return this.terminal === undefined && this.parked.get(call.id) === call
+  }
+
+  /** Record that the active segment published at least one tool batch to Pi. */
+  markToolBatchPublished(): void {
+    this.segmentPublishedToolCall = true
+    this.segmentHasOutput = true
+    this.segmentHasToolCall = true
+  }
+
   /** Park one MCP tool call until Pi executes it and returns a result. */
   invokeTool(
     name: string,
@@ -140,6 +154,11 @@ export class AcpTurn {
     if (this.terminal !== undefined) {
       return Promise.resolve(
         cancelledToolResult('The harness turn is no longer active.'),
+      )
+    }
+    if (signal?.aborted) {
+      return Promise.resolve(
+        cancelledToolResult('The agent cancelled this tool call.'),
       )
     }
     this.lastActivityAtMs = performance.now()
@@ -157,9 +176,14 @@ export class AcpTurn {
     this.parked.set(id, call)
     const onAbort = () => {
       if (this.parked.delete(id)) {
+        if (!this.segmentPublishedToolCall && this.parked.size === 0) {
+          this.segmentHasToolCall = false
+          this.segmentHasOutput = this.segmentTextSample.length > 0
+        }
         call.result.resolve(
           cancelledToolResult('The agent cancelled this tool call.'),
         )
+        this.events.push({ type: 'revoke', id })
       }
     }
     signal?.addEventListener('abort', onAbort, { once: true })
@@ -214,6 +238,7 @@ export class AcpTurn {
     this.segmentHasOutput = false
     this.segmentHasThinking = false
     this.segmentHasToolCall = false
+    this.segmentPublishedToolCall = false
     this.segmentTextSample = ''
   }
 
@@ -578,10 +603,14 @@ async function* stepChunks(
       yield* append('reasoning', event.text)
       continue
     }
+    if (event.type === 'revoke') {
+      continue
+    }
     if (event.type === 'error') {
       throw event.error
     }
     if (event.type === 'park') {
+      if (!turn.isCallLive(event.call)) continue
       const batch: ParkedCall[] = [event.call]
       const deadline = performance.now() + host.parkSettleMs
       while (performance.now() < deadline && !signal?.aborted) {
@@ -599,12 +628,20 @@ async function* stepChunks(
         }
         if (next.type === 'text') yield* append('text', next.text)
         else if (next.type === 'thought') yield* append('reasoning', next.text)
-        else if (next.type === 'park') batch.push(next.call)
-        else if (next.type === 'error') throw next.error
+        else if (next.type === 'park') {
+          if (turn.isCallLive(next.call)) batch.push(next.call)
+        } else if (next.type === 'revoke') {
+          if (!batch.some((c) => turn.isCallLive(c))) break
+        } else if (next.type === 'error') throw next.error
+      }
+      const liveBatch = batch.filter((c) => turn.isCallLive(c))
+      if (liveBatch.length === 0) {
+        continue
       }
       yield* close()
-      turn.segmentCalls += 1
-      for (const call of batch) {
+      const emittedCalls: ParkedCall[] = []
+      for (const call of liveBatch) {
+        if (!turn.isCallLive(call)) continue
         const argsJson = JSON.stringify(call.arguments)
         const block: ContentBlock = {
           type: 'tool-call',
@@ -613,6 +650,7 @@ async function* stepChunks(
           arguments: argsJson,
         }
         const i = index++
+        emittedCalls.push(call)
         yield { type: 'block-start', index: i, blockType: 'tool-call' }
         yield {
           type: 'tool-call-delta',
@@ -623,9 +661,12 @@ async function* stepChunks(
         }
         yield { type: 'block-end', index: i, block }
       }
+      const offered = emittedCalls.filter((c) => turn.isCallLive(c))
+      if (offered.length === 0) {
+        continue
+      }
       if (turn.contextTokens !== undefined && turn.contextTokens > 0) {
-        // Report live context occupancy on tool-call steps without double-counting
-        // cumulative input/output buckets in Pi's session stats.
+        // Report live context occupancy before the pre-commit offer so no async hook runs between final check and finish.
         yield {
           type: 'usage',
           usage: {
@@ -635,7 +676,24 @@ async function* stepChunks(
           },
         }
       }
-      yield { type: 'finish', reason: { kind: 'tool-calls' } }
+      // Pre-publication offer lets async stream hooks observe/withdraw calls before one final terminal.
+      yield {
+        type: 'tool-calls-offer',
+        toolCallIds: offered.map((c) => c.id),
+      }
+      const finalCalls = offered.filter((c) => turn.isCallLive(c))
+      if (finalCalls.length === 0) {
+        continue
+      }
+      turn.segmentCalls += 1
+      turn.markToolBatchPublished()
+      yield {
+        type: 'finish',
+        reason: {
+          kind: 'tool-calls',
+          toolCallIds: finalCalls.map((c) => c.id),
+        },
+      }
       return
     }
     if (event.type === 'done') {

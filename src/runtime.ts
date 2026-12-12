@@ -52,7 +52,6 @@ import {
 } from './history.ts'
 import { JsonRpcClosedError, JsonRpcRemoteError } from './jsonrpc.ts'
 import {
-  AGENT_TOOL_PREFIX,
   CALL_TOOL,
   CALL_TOOL_NAME,
   MCP_SERVER_NAME,
@@ -430,6 +429,7 @@ export class AntigravityRuntime {
         callTool: (request) => this.callTool(request),
         authorize: (tenantKey, bearerToken) =>
           this.authorizeTenant(tenantKey, bearerToken),
+        bindCall: (tenantKey) => this.bindCall(tenantKey),
       },
       {
         keepAliveMs: host.config.keepAliveMs,
@@ -1201,6 +1201,7 @@ export class AntigravityRuntime {
           )
           let handedOff = false
           let stepOutcome: 'completed' | 'aborted' | 'error' = 'error'
+          const seenToolCallIds = new Set<string>()
           for await (const chunk of pump) {
             if (chunk.type === 'text-delta') {
               if (
@@ -1208,19 +1209,32 @@ export class AntigravityRuntime {
               ) {
                 attempt.emittedTextSample += chunk.text
               }
-            } else if (chunk.type === 'tool-call-delta') {
-              attempt.emittedToolCall = true
             } else if (chunk.type === 'reasoning-delta') {
               attempt.emittedReasoning = true
-            }
-            if (chunk.type === 'block-end' && chunk.block.type === 'tool-call') {
-              conv.issuedIds.add(chunk.block.id)
-              attempt.emittedToolCallIds.push(chunk.block.id)
-            }
-            if (chunk.type === 'finish') {
+            } else if (
+              chunk.type === 'block-end' &&
+              chunk.block.type === 'tool-call'
+            ) {
+              seenToolCallIds.add(chunk.block.id)
+            } else if (chunk.type === 'finish') {
               stepOutcome =
                 chunk.reason.kind === 'aborted' ? 'aborted' : 'completed'
               handedOff = chunk.reason.kind === 'tool-calls'
+              outcome = stepOutcome
+              handedOffToolCalls = handedOff
+              if (handedOff) {
+                const publishedIds =
+                  chunk.reason.toolCallIds ?? [...seenToolCallIds]
+                if (publishedIds.length > 0) {
+                  attempt.emittedToolCall = true
+                  for (const id of publishedIds) {
+                    conv.issuedIds.add(id)
+                    attempt.emittedToolCallIds.push(id)
+                  }
+                }
+              } else if (attempt.emittedToolCallIds.length === 0) {
+                attempt.emittedToolCall = false
+              }
             }
             yield chunk
           }
@@ -1336,7 +1350,11 @@ export class AntigravityRuntime {
                 }
                 conv.turn.abandon('Ephemeral stream ended.')
                 if (wasActive || !conv.turn.promptSettled.settled) {
-                  await settleWithTimeout(conv.turn.promptSettled.promise, 2_000)
+                  await settleWithTimeout(
+                    conv.turn.promptSettled.promise,
+                    2_000,
+                    options.signal,
+                  )
                 }
                 conv.turn = undefined
               }
@@ -1348,18 +1366,22 @@ export class AntigravityRuntime {
                 let closed = false
                 if (proc === undefined || proc.hasExited) {
                   closed = true
-                } else if (options.signal?.aborted) {
-                  await settleWithTimeout(
-                    proc.closeSession(sid).then(
-                      (ok) => {
-                        closed = ok
-                      },
-                      () => {},
-                    ),
-                    2_000,
-                  )
                 } else {
-                  closed = await proc.closeSession(sid).catch(() => false)
+                  const closePromise = proc.closeSession(sid).then(
+                    (ok) => {
+                      closed = ok
+                    },
+                    () => {},
+                  )
+                  if (options.signal?.aborted) {
+                    await settleWithTimeout(closePromise, 2_000)
+                  } else if (options.signal !== undefined) {
+                    await abortable(closePromise, options.signal).catch(() =>
+                      settleWithTimeout(closePromise, 2_000),
+                    )
+                  } else {
+                    await closePromise
+                  }
                 }
                 if (closed || proc === undefined || proc.hasExited) {
                   this.releaseClaimedSession(proc, sid)
@@ -2543,6 +2565,25 @@ export class AntigravityRuntime {
     return a.length === b.length && timingSafeEqual(a, b)
   }
 
+  private bindCall(
+    tenantKey: string | undefined,
+  ): (request: BridgeCallRequest) => Promise<BridgeToolResult> {
+    if (!tenantKey) return () => toolError('Missing tenant key.')
+    const tenant = this.tenants.get(tenantKey)
+    if (!tenant) return () => toolError('Unknown tenant.')
+    const conv = tenant.conv
+    const session =
+      conv.session !== undefined && conv.session.tenantKey === tenantKey
+        ? conv.session
+        : undefined
+    const turn =
+      session !== undefined && conv.turn !== undefined && conv.turn.isActive
+        ? conv.turn
+        : undefined
+    return (request) =>
+      this.invokeBoundCall(request, { tenantKey, tenant, conv, session, turn })
+  }
+
   private listTools(tenantKey: string | undefined): BridgeTool[] {
     if (!tenantKey) return []
     const tenant = this.tenants.get(tenantKey)
@@ -2552,37 +2593,74 @@ export class AntigravityRuntime {
   }
 
   private callTool(request: BridgeCallRequest): Promise<BridgeToolResult> {
-    if (!request.tenantKey) return toolError('Missing tenant key.')
+    return this.bindCall(request.tenantKey)(request)
+  }
+
+  private invokeBoundCall(
+    request: BridgeCallRequest,
+    bound: {
+      readonly tenantKey: string
+      readonly tenant: TenantBinding
+      readonly conv: Conversation
+      readonly session: LiveSession | undefined
+      readonly turn: AcpTurn | undefined
+    },
+  ): Promise<BridgeToolResult> {
+    if (!request.tenantKey || request.tenantKey !== bound.tenantKey) {
+      return toolError('Missing or mismatched tenant key.')
+    }
     const tenant = this.tenants.get(request.tenantKey)
-    if (!tenant) return toolError('Unknown tenant.')
-    tenant.mcpSeen = true
+    if (!tenant || tenant !== bound.tenant) {
+      return toolError('Unknown tenant.')
+    }
     const conv = tenant.conv
+    if (conv !== bound.conv) {
+      return toolError('Tenant conversation replaced.')
+    }
     const session = conv.session
     if (
+      session === undefined ||
+      bound.session === undefined ||
+      session !== bound.session ||
+      session.tenantKey !== request.tenantKey
+    ) {
+      return toolError('Tenant session missing or replaced.')
+    }
+    if (
       request.acpSessionId !== undefined &&
-      (session === undefined || request.acpSessionId !== session.sessionId)
+      request.acpSessionId !== session.sessionId
     ) {
       return toolError('Tenant session mismatch.')
     }
     const turn = conv.turn
-    if (turn === undefined || !turn.isActive) {
+    if (
+      turn === undefined ||
+      bound.turn === undefined ||
+      turn !== bound.turn ||
+      !turn.isActive
+    ) {
       return toolError('No harness turn is waiting for this tool call.')
     }
+    if (request.signal.aborted) {
+      return toolError('The agent cancelled this tool call.')
+    }
+    tenant.mcpSeen = true
     let name = request.name
     let args = request.arguments
     if (name === CALL_TOOL_NAME) {
-      const rawTarget =
-        typeof request.arguments.name === 'string'
-          ? request.arguments.name.trim()
-          : ''
-      name = rawTarget.startsWith(AGENT_TOOL_PREFIX)
-        ? rawTarget.slice(AGENT_TOOL_PREFIX.length)
-        : rawTarget
+      name =
+        typeof request.arguments.name === 'string' ? request.arguments.name : ''
+      if (
+        request.arguments.arguments !== undefined &&
+        !isRecord(request.arguments.arguments)
+      ) {
+        return toolError('Tool arguments must be a JSON object.')
+      }
       args = isRecord(request.arguments.arguments)
         ? request.arguments.arguments
         : {}
     }
-    if (!conv.toolNames.has(name)) {
+    if (name.length === 0 || !conv.toolNames.has(name)) {
       return toolError(`The harness has no tool named ${name}.`)
     }
     return turn.invokeTool(name, args, request.signal)

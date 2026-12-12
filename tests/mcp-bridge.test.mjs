@@ -209,3 +209,138 @@ test('McpBridge.start coalesces concurrent calls and close() mid-start leaves no
   await closePromise
   assert.equal(b2.server, undefined)
 })
+
+test('bindCall captures binding before async body read and client disconnect during delayed body never invokes bound call', { timeout: 5_000 }, async (t) => {
+  let currentEpoch = 1
+  const seen = []
+  let callCount = 0
+  let boundSignal = deferred()
+  const { port } = await bridge(t, {
+    bindCall: (tenant) => {
+      const epoch = currentEpoch
+      boundSignal.resolve({ tenant, epoch })
+      return async () => {
+        callCount++
+        seen.push({ tenant, epoch })
+        return { content: [{ type: 'text', text: `epoch=${epoch}` }] }
+      }
+    },
+  })
+
+  // 1. Delayed body: epoch advances after bindCall before body finishes -> sees epoch=1.
+  const body = '{"id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}}'
+  let response = ''
+  const req1 = request(
+    {
+      hostname: '127.0.0.1',
+      port,
+      path: '/mcp/tenant',
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer secret',
+        'content-type': 'application/json',
+        'content-length': Buffer.byteLength(body),
+      },
+      agent: false,
+    },
+    (res) => {
+      res.setEncoding('utf8')
+      res.on('data', (c) => { response += c })
+    },
+  )
+  t.after(() => req1.destroy())
+  const done1 = new Promise((resolve, reject) => {
+    req1.on('response', (res) => {
+      res.on('end', resolve)
+      res.on('error', reject)
+    })
+    req1.on('error', reject)
+  })
+  req1.write(body.slice(0, 12))
+  await boundSignal.promise
+  currentEpoch = 2
+  req1.end(body.slice(12))
+  await done1
+  req1.destroy()
+  assert.equal(callCount, 1)
+  assert.deepEqual(seen, [{ tenant: 'tenant', epoch: 1 }])
+  assert.match(response, /epoch=1/)
+
+  // 2. Client aborts mid-delayed-body -> bound call is never invoked.
+  boundSignal = deferred()
+  const socket2 = connect(port, '127.0.0.1')
+  t.after(() => socket2.destroy())
+  await once(socket2, 'connect')
+  socket2.write(
+    `POST /mcp/tenant HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer secret\r\nContent-Length: ${Buffer.byteLength(body)}\r\n\r\n${body.slice(0, 10)}`,
+  )
+  await boundSignal.promise
+  socket2.destroy()
+  await once(socket2, 'close')
+  await new Promise((r) => setImmediate(r))
+  assert.equal(callCount, 1)
+})
+
+test('SSE disconnect aborts callTool signal even while call is pending', { timeout: 5_000 }, async (t) => {
+  const entered = deferred()
+  const { port } = await bridge(t, {
+    callTool: ({ signal }) => {
+      entered.resolve(signal)
+      return new Promise(() => {})
+    },
+  })
+  const socket = connect(port, '127.0.0.1')
+  t.after(() => socket.destroy())
+  await once(socket, 'connect')
+  socket.write(post('{"id":1,"method":"tools/call","params":{"name":"echo"}}'))
+  await once(socket, 'data')
+  const signal = await entered.promise
+  assert.equal(signal.aborted, false)
+  const aborted = once(signal, 'abort')
+  socket.destroy()
+  await aborted
+  assert.equal(signal.aborted, true)
+})
+
+test('delayed initialize body after tenant revocation returns 401 without recording handshake', { timeout: 5_000 }, async (t) => {
+  let active = true
+  const reqEntered = deferred()
+  const { b, port } = await bridge(t, {
+    authorize: (tenant, token) => active && tenant === 'tenant' && token === 'secret',
+    bindCall: (tenant) => {
+      reqEntered.resolve(tenant)
+      return async () => ({ content: [] })
+    },
+  })
+  const body = '{"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}'
+  const req = request({
+    hostname: '127.0.0.1',
+    port,
+    path: '/mcp/tenant',
+    method: 'POST',
+    headers: {
+      authorization: 'Bearer secret',
+      'content-type': 'application/json',
+      'content-length': Buffer.byteLength(body),
+    },
+    agent: false,
+  })
+  t.after(() => req.destroy())
+  const statusPromise = new Promise((resolve, reject) => {
+    req.on('response', (res) => {
+      res.resume()
+      res.on('end', () => {
+        req.destroy()
+        resolve(res.statusCode)
+      })
+    })
+    req.on('error', reject)
+  })
+  req.write(body.slice(0, 15))
+  await reqEntered.promise
+  active = false
+  b.forgetTenant('tenant')
+  req.end(body.slice(15))
+  assert.equal(await statusPromise, 401)
+  assert.equal(b.hasHandshake('tenant'), false)
+})
