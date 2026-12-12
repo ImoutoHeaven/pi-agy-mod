@@ -51,7 +51,7 @@ with a streamlined TypeScript ACP extension (`src/`, `index.ts`).
 17. `no-retry-notices.json`: NOPs `appendErrorStep` in `core.(*Machine).completeModelError` and clears retry notice text in `core.resolveModelOutput`.
 18. `no-settings-change.json`: Short-circuits `serializers.buildOutputStringForConfigChange` and `chatconverters.(*UserInputStringConverter).buildOutputStringForConfigChange` to return `nil`, omitting `<USER_SETTINGS_CHANGE>` blocks from serialized user prompts.
 19. `no-step-truncation.json`: Short-circuits `chatconverters.(*TrajectoryChatConverter).getMaxTokensForStep` to return `0`.
-20. `no-tool-output-truncation.json`: Forces `ToolOutputTruncation` config to `nil` in `tooldecorators.newOutputTruncationDecorator` and `knowledgework.NewOutputTruncationDecorator` (returning unwrapped tools while keeping constructors non-nil for `ConstructFromRegistry`), and zeros `maxOutputBytes` in `tools.newMcpToolRunner` and `handlers.(*McpHandler).Handle`.
+20. `no-tool-output-truncation.json`: Forces `ToolOutputTruncation` config to `nil` in `tooldecorators.newOutputTruncationDecorator`, `tooldecorators.newOutputTruncationDecoratorV2026_10`, and `knowledgework.NewOutputTruncationDecorator` (returning unwrapped tools while keeping constructors non-nil for `ConstructFromRegistry`), and zeros `maxOutputBytes` in `tools.newMcpToolRunner` and `handlers.(*McpHandler).Handle`.
 21. `no-tool-summary.json`: Short-circuits `tooldecorators.augmentParameterSchema` to return `(rawSchema, false)` and `tooldecorators.AddIntentFieldsToSchema` to return `(schema, nil)` without injecting `toolSummary`.
 
 ## ACP transport, replay, and tool execution

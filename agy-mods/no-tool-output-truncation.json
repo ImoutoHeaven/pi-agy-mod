@@ -5,6 +5,13 @@
     {
       "symbol": "google3/third_party/jetski/cortex/core/tooldecorators/tooldecorators.newOutputTruncationDecorator",
       "match_mode": "pattern",
+      "pattern": "48 85 d2 74 09 48 8b 92 ?? ?? 00 00 eb 02 31 d2 48 89 54 24 ??",
+      "patch_offset": 3,
+      "patch": "eb"
+    },
+    {
+      "symbol": "google3/third_party/jetski/cortex/core/tooldecorators/tooldecorators.newOutputTruncationDecoratorV2026_10",
+      "match_mode": "pattern",
       "pattern": "48 85 d2 74 0b 48 8b 92 ?? ?? 00 00 66 90 eb 02",
       "patch_offset": 3,
       "patch": "eb"
