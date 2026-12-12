@@ -21,9 +21,12 @@ npm run pin-agy
 pi -e ./index.ts
 ```
 
-`npm run pin-agy` copies your installed `agy.exe` into `vendor/agy/agy.exe`
-(read-only), deploys `vendor/agy/dbghelp.dll` and all 21 `agy-mods/*.json` files,
-and verifies every patch with `AGY_DOORSTOP_LOG=1 vendor/agy/agy.exe --version`.
+`npm run pin-agy` checks that your installed `agy.exe` meets `>= 1.5.29`,
+stages `agy.exe` (read-only), `dbghelp.dll`, and all 21 `agy-mods/*.json`
+files in a private sibling directory to verify every patch with
+`AGY_DOORSTOP_LOG=1 <staged>/agy.exe --version` before replacing `vendor/agy/`,
+and rolls back managed files on install failure (preserving remaining backups
+under the reported `.backup` path if rollback itself fails).
 
 When `PI_AGY_COMMAND` is unset on Windows, the extension resolves
 `vendor/agy/agy.exe` automatically.

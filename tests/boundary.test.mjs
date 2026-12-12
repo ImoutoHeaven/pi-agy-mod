@@ -10,7 +10,7 @@ import {
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { Writable } from 'node:stream'
+import { PassThrough, Writable } from 'node:stream'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import {
@@ -21,6 +21,7 @@ import {
   SettingsManager,
 } from '@earendil-works/pi-coding-agent'
 import agyExtension from '../index.ts'
+import { AcpProcess } from '../src/acp-process.ts'
 import { binaryFingerprint } from '../src/preflight.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -78,6 +79,7 @@ async function createBoundaryHarness(t, options = {}) {
   const extensionErrors = []
   const toolExecCounts = new Map()
   const children = new Set()
+  let activeStdout
 
   const spawnTracedFakeAcp = (argv, cwd) => {
     const child = spawn(process.execPath, [argv[0], ...argv.slice(1)], {
@@ -86,10 +88,13 @@ async function createBoundaryHarness(t, options = {}) {
         ...process.env,
         FAKE_AGY_REALISTIC_STEPS: '1',
         FAKE_AGY_LOG: fakeAgyLogPath,
+        ...options.env,
       },
       stdio: ['pipe', 'pipe', 'pipe'],
     })
     children.add(child)
+    const tracedStdout = new PassThrough()
+    activeStdout = tracedStdout
     const pendingOpens = new Map()
     let stderr = ''
     let stdoutBuf = ''
@@ -97,7 +102,11 @@ async function createBoundaryHarness(t, options = {}) {
       stderr += String(chunk)
     })
     child.stdout.on('data', (chunk) => {
-      stdoutBuf += String(chunk)
+      let outText = String(chunk)
+      if (options.transformStdoutChunk) {
+        outText = options.transformStdoutChunk(outText)
+      }
+      stdoutBuf += outText
       const lines = stdoutBuf.split('\n')
       stdoutBuf = lines.pop() ?? ''
       for (const line of lines) {
@@ -117,7 +126,9 @@ async function createBoundaryHarness(t, options = {}) {
           pendingOpens.delete(msg.id)
         }
       }
+      tracedStdout.write(outText)
     })
+    child.stdout.on('end', () => tracedStdout.end())
     const exited = new Promise((resolve) => {
       child.once('exit', (code, signal) => {
         children.delete(child)
@@ -149,6 +160,7 @@ async function createBoundaryHarness(t, options = {}) {
             })
           } else if (req.method === 'session/set_config_option') {
             acpTrace.configs.push({
+              id: req.id,
               sessionId: req.params?.sessionId,
               configId: req.params?.configId,
               value: req.params?.value,
@@ -174,7 +186,7 @@ async function createBoundaryHarness(t, options = {}) {
     })
     return {
       stdin: tracedStdin,
-      stdout: child.stdout,
+      stdout: tracedStdout,
       exited,
       stderrTail: () => stderr,
       terminate: () => child.kill(),
@@ -215,6 +227,11 @@ async function createBoundaryHarness(t, options = {}) {
   const state = {
     home,
     acpTrace,
+    emitSessionUpdate: (sessionId, update) => {
+      activeStdout?.write(
+        `${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId, update } })}\n`,
+      )
+    },
     readFakeAgyLog: () =>
       existsSync(fakeAgyLogPath)
         ? readFileSync(fakeAgyLogPath, 'utf8')
@@ -928,4 +945,224 @@ test('real Pi AgentSession auto-retry with real extension omits failed 503 attem
     .getEntries()
     .filter((e) => e.type === 'custom' && e.customType === 'pi-agy-checkpoint')
   assert.equal(cpEntries.length, 1, 'permanent error must not revoke prior clean checkpoint')
+})
+
+test('audit #367.2 boundary: A/high -> B/high writes effort when B resets level, and parked config_option_update abandons without re-running tools', async (t) => {
+  let injectParkedDrift = false
+  const h = await createBoundaryHarness(t, {
+    env: { FAKE_AGY_MODEL_SWITCH_LEVEL: 'low' },
+    neutralExtension: (pi, state) => {
+      pi.on('tool_execution_start', () => {
+        if (!injectParkedDrift) return
+        injectParkedDrift = false
+        const sid = state.acpTrace.prompts.at(-1)?.sessionId
+        assert.ok(sid)
+        state.emitSessionUpdate(sid, {
+          sessionUpdate: 'config_option_update',
+          configOptions: [
+            {
+              id: 'model',
+              currentValue: 'gemini-4-argon',
+              options: [
+                { value: 'gemini-4-argon', name: 'Gemini 4 Argon' },
+                { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+              ],
+            },
+            {
+              id: 'thought_level',
+              currentValue: 'high',
+              options: [
+                { value: 'low', name: 'Low' },
+                { value: 'high', name: 'High' },
+              ],
+            },
+          ],
+        })
+      })
+    },
+  })
+
+  const argonModel = h.session.modelRuntime.getModel(PROVIDER, 'gemini-4-argon')
+  const neonModel = h.session.modelRuntime.getModel(PROVIDER, 'gemini-4-neon')
+  assert.ok(argonModel && neonModel)
+
+  // Turn 1: A/high
+  h.session.setThinkingLevel('high')
+  await h.session.prompt('turn 1 argon high')
+  const sid1 = h.acpTrace.prompts.at(-1).sessionId
+
+  // Turn 2: A/high -> B/high where setting B resets thought_level=low must still write thought_level=high.
+  await h.session.setModel(neonModel)
+  const configsBeforeT2 = h.acpTrace.configs.length
+  await h.session.prompt('turn 2 neon high')
+  assert.deepEqual(
+    h.acpTrace.configs.slice(configsBeforeT2).map((c) => [c.configId, c.value]),
+    [
+      ['model', 'gemini-4-neon'],
+      ['thought_level', 'high'],
+    ],
+  )
+  assert.equal(h.readFakeAgyLog().at(-1)?.model, 'gemini-4-neon')
+  assert.equal(h.readFakeAgyLog().at(-1)?.level, 'high')
+
+  // Turn 3: While parked on B/high, config_option_update reports A; must abandon & recover onto B/high without re-running tool.
+  injectParkedDrift = true
+  const opensBeforeT3 = h.acpTrace.opens.length
+  await h.session.prompt('INPLACE_CALL calc_tool {"value":"parked-drift"}')
+  assert.equal(h.extensionErrors.length, 0)
+  assert.equal(h.toolExecCounts.get('calc_tool'), 1)
+  const recoveryOpens = h.acpTrace.opens.slice(opensBeforeT3)
+  assert.ok(
+    recoveryOpens.length >= 1,
+    `expected recovery open after parked config_option_update drift, got ${JSON.stringify(recoveryOpens)}`,
+  )
+  const recoveredSid = recoveryOpens.at(-1).sessionId
+  assert.ok(recoveredSid)
+  const finalLog = h.readFakeAgyLog().at(-1)
+  assert.equal(finalLog?.session, recoveredSid)
+  assert.equal(finalLog?.model, 'gemini-4-neon')
+  assert.equal(finalLog?.level, 'high')
+  assert.ok(finalLog?.text.includes('neutral:calc_tool:parked-drift'))
+  const dbSteps = readDbSteps(h.home, recoveredSid)
+  assert.ok(dbSteps.some((r) => r.step_type === 14 && r.status === 3))
+  assert.ok(dbSteps.some((r) => r.step_type === 15 && r.status === 3))
+  void sid1
+})
+
+test('audit #367.3 boundary: set_config_option timeout isolates uncertain SID and safely forks proven prefix onto requested model', async (t) => {
+  const h = await createBoundaryHarness(t)
+  const argonModel = h.session.modelRuntime.getModel(PROVIDER, 'gemini-4-argon')
+  const neonModel = h.session.modelRuntime.getModel(PROVIDER, 'gemini-4-neon')
+  assert.ok(argonModel && neonModel)
+
+  await h.session.prompt('turn 1 clean argon')
+  const sid1 = h.acpTrace.prompts.at(-1).sessionId
+  const cpBefore = h.session.sessionManager
+    .getEntries()
+    .filter((e) => e.type === 'custom' && e.customType === 'pi-agy-checkpoint')
+  assert.equal(cpBefore.length, 1)
+  assert.equal(cpBefore[0].data.acpSessionId, sid1)
+
+  // Turn 2: A -> B takes effect on fake-agy then times out in setConfigOption.
+  const origSetConfig = AcpProcess.prototype.setConfigOption
+  const cfgTimeout = t.mock.method(AcpProcess.prototype, 'setConfigOption', async function (targetSid, cfgId, val, onOptions) {
+    if (targetSid === sid1 && cfgId === 'model' && val === 'gemini-4-neon') {
+      await origSetConfig.call(this, targetSid, cfgId, val, onOptions)
+      throw new Error('session/set_config_option: no response within 60000ms')
+    }
+    return origSetConfig.call(this, targetSid, cfgId, val, onOptions)
+  })
+  const promptsBeforeT2 = h.acpTrace.prompts.length
+  await h.session.setModel(neonModel)
+  await assert.doesNotReject(() => h.session.prompt('turn 2 timeout'))
+  cfgTimeout.mock.restore()
+
+  assert.equal(h.acpTrace.prompts.length, promptsBeforeT2, 'timed-out config must not dispatch prompt')
+  const errAssistant = h.session.state.messages.filter((m) => m.role === 'assistant').at(-1)
+  assert.equal(errAssistant?.stopReason, 'error')
+
+  // Turn 3 back on model A must fork sid1 -> sid2 (never reuse sid1 or run on B) without full replay.
+  const opensBeforeT3 = h.acpTrace.opens.length
+  await h.session.setModel(argonModel)
+  await h.session.prompt('turn 3 recover argon')
+  assert.equal(h.extensionErrors.length, 0)
+  const forkOpens = h.acpTrace.opens.slice(opensBeforeT3)
+  assert.deepEqual(
+    forkOpens.map((o) => o.method),
+    ['session/fork'],
+  )
+  const sid2 = forkOpens[0].sessionId
+  assert.notEqual(sid2, sid1)
+  assert.equal(forkOpens[0].sourceSessionId, sid1)
+  const t3Prompt = h.acpTrace.prompts.at(-1)
+  assert.equal(t3Prompt.sessionId, sid2)
+  assert.equal(
+    t3Prompt.text.includes('turn 1 clean argon'),
+    false,
+    'covered prefix must not be replayed after fork',
+  )
+  assert.ok(t3Prompt.text.includes('turn 3 recover argon'))
+  assert.equal(h.readFakeAgyLog().at(-1)?.session, sid2)
+  assert.equal(h.readFakeAgyLog().at(-1)?.model, 'gemini-4-argon')
+  const dbSteps = readDbSteps(h.home, sid2)
+  assert.ok(dbSteps.some((r) => r.step_type === 15 && r.status === 3))
+})
+
+test('CP5 r2 #400.1 boundary: same-chunk config_option_update after set_config_option blocks prompt on stale model', async (t) => {
+  let injectAfterNextConfig = false
+  const h = await createBoundaryHarness(t, {
+    transformStdoutChunk: (text) => {
+      if (!injectAfterNextConfig) return text
+      const targetReq = [...h.acpTrace.configs]
+        .reverse()
+        .find((c) => c.configId === 'model' && c.value === 'gemini-4-neon')
+      if (!targetReq) return text
+      const lines = text.split('\n')
+      const out = []
+      for (let i = 0; i < lines.length; i++) {
+        out.push(lines[i])
+        const line = lines[i]
+        if (!line.trim()) continue
+        try {
+          const msg = JSON.parse(line)
+          if (msg.id !== undefined && msg.id === targetReq.id) {
+            injectAfterNextConfig = false
+            out.push(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: targetReq.sessionId,
+                  update: {
+                    sessionUpdate: 'config_option_update',
+                    configOptions: [
+                      {
+                        id: 'model',
+                        currentValue: 'gemini-4-carbon',
+                        options: [
+                          { value: 'gemini-4-argon', name: 'Gemini 4 Argon' },
+                          { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+                          { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+                        ],
+                      },
+                      {
+                        id: 'thought_level',
+                        currentValue: 'high',
+                        options: [
+                          { value: 'low', name: 'Low' },
+                          { value: 'medium', name: 'Medium' },
+                          { value: 'high', name: 'High' },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              }),
+            )
+          }
+        } catch {}
+      }
+      return out.join('\n')
+    },
+  })
+
+  const argonModel = h.session.modelRuntime.getModel(PROVIDER, 'gemini-4-argon')
+  const neonModel = h.session.modelRuntime.getModel(PROVIDER, 'gemini-4-neon')
+  assert.ok(argonModel && neonModel)
+
+  h.session.setThinkingLevel('high')
+  await h.session.prompt('turn 1 argon')
+  const promptsBeforeT2 = h.acpTrace.prompts.length
+
+  injectAfterNextConfig = true
+  await h.session.setModel(neonModel)
+  await h.session.prompt('turn 2 same-chunk drift')
+  assert.equal(h.acpTrace.prompts.length, promptsBeforeT2, 'same-chunk config_option_update must prevent prompt on wrong model')
+  const errAssistant = h.session.state.messages.filter((m) => m.role === 'assistant').at(-1)
+  assert.equal(errAssistant?.stopReason, 'error')
+
+  // Next turn back on argon reconciles cleanly and sends prompt on argon.
+  await h.session.setModel(argonModel)
+  await h.session.prompt('turn 3 recover argon')
+  assert.equal(h.readFakeAgyLog().at(-1)?.model, 'gemini-4-argon')
 })

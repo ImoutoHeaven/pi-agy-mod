@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url'
 import { agentLoop } from '@earendil-works/pi-agent-core'
 import { AcpProcess } from '../src/acp-process.ts'
 import { DEFAULT_CONFIG } from '../src/config.ts'
+import { isValidBridgeTools, toBridgeTools } from '../src/mcp-bridge.ts'
 import { streamPi } from '../src/pi-stream.ts'
 import { AntigravityRuntime } from '../src/runtime.ts'
 import { deferred } from '../src/util.ts'
@@ -917,5 +918,71 @@ test('call_tool requires exact unprefixed names and rejects explicit non-object 
 
   const res = await runPiLoop({ runtime, sessionId: 's-call-tool', userText: 'go', executed })
   assert.deepEqual(executed, [{ name: 'echo', params: { value: 'exact-ok' } }])
+  assert.equal(res.newMessages.at(-1).stopReason, 'stop')
+})
+
+test('reserved tool name call_tool is rejected before session open and nested call_tool cannot dispatch', { timeout: 10_000 }, async (t) => {
+  assert.equal(
+    isValidBridgeTools([
+      { name: 'call_tool', description: 'reserved', inputSchema: { type: 'object' } },
+    ]),
+    false,
+  )
+  assert.throws(
+    () =>
+      toBridgeTools([
+        { name: 'call_tool', description: 'reserved', parameters: { type: 'object' } },
+      ]),
+    (err) => err?.code === 'INVALID_REQUEST',
+  )
+
+  let spawnCalls = 0
+  const home = mkdtempSync(join(tmpdir(), 'pi-reserved-tool-'))
+  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const runtimeNoOpen = new AntigravityRuntime({
+    config: { ...DEFAULT_CONFIG, home, command: fakeAgy, requireDoorstop: false },
+    spawnAcp: () => {
+      spawnCalls++
+      throw new Error('must not spawn ACP when reserved call_tool is passed')
+    },
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+    log: { info: () => {}, warn: () => {} },
+    onModelsChanged: () => {},
+  })
+  t.after(async () => {
+    await runtimeNoOpen.dispose()
+  })
+  await assert.rejects(
+    async () => {
+      for await (const _chunk of runtimeNoOpen.stream({
+        model: 'gemini-4-argon',
+        sessionId: 's-reserved-open',
+        tools: [{ name: 'call_tool', description: 'reserved', parameters: { type: 'object' } }],
+        messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      })) {
+        // drain
+      }
+    },
+    (err) => err?.code === 'INVALID_REQUEST' && err?.kind === 'config_error',
+  )
+  assert.equal(spawnCalls, 0)
+
+  const executed = []
+  const runtime = createScriptedRuntime(t, async (ctx) => {
+    const nested = await startSseToolCall(
+      runtime,
+      ctx.mcp,
+      14,
+      'call_tool',
+      { name: 'call_tool', arguments: { name: 'echo', arguments: { value: 'x' } } },
+      ctx.sid,
+    ).result
+    assert.equal(nested.result.isError, true)
+    assert.match(nested.result.content[0].text, /no tool named call_tool/)
+    ctx.update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'done' } })
+    ctx.finish('end_turn')
+  })
+  const res = await runPiLoop({ runtime, sessionId: 's-nested-call-tool', userText: 'go', executed })
+  assert.deepEqual(executed, [])
   assert.equal(res.newMessages.at(-1).stopReason, 'stop')
 })

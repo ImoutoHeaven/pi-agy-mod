@@ -1622,6 +1622,28 @@ test('classifyFailure unifies RPC code/data, priority over wrapper transient wor
     classifyFailure({ source: 'error', message: 'file not found', reachedModel: true }).code,
     'PROVIDER_ERROR',
   )
+  // Numeric data.status HTTP codes (429, 503, etc.) under generic -32603 match parity with string status; non-HTTP ints are ignored.
+  const numStatus429 = classifyFailure({
+    source: 'rpc',
+    rpc: { code: -32603, message: 'internal error', data: { status: 429 } },
+  })
+  assert.equal(numStatus429.kind, 'rate_limit')
+  assert.equal(numStatus429.code, 'RATE_LIMIT')
+  assert.equal(numStatus429.disposition, 'transient')
+  const numStatus503 = classifyFailure({
+    source: 'rpc',
+    rpc: { code: -32603, message: 'internal error', data: { status: 503 } },
+  })
+  assert.equal(numStatus503.kind, 'server_unavailable')
+  assert.equal(numStatus503.code, 'SERVER')
+  assert.equal(numStatus503.disposition, 'transient')
+  assert.equal(
+    classifyFailure({
+      source: 'rpc',
+      rpc: { code: -32603, message: 'internal error', data: { status: 14 } },
+    }).kind,
+    'unknown_error',
+  )
   // Numeric prefixes (5001, 4290, 4001, 4040, 4010, 4030) must not match status codes.
   for (const prefixJson of [
     '{"code":5001}',

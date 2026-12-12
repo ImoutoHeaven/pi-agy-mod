@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { chmodSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -25,6 +25,11 @@ import {
 } from '@earendil-works/pi-coding-agent'
 import { DEFAULT_CONFIG } from '../src/config.ts'
 import { spawnAcp } from '../src/host.ts'
+import {
+  assertDoorstopAligned,
+  assertSupportedAgyVersion,
+  resolveAgyBinary,
+} from '../src/preflight.ts'
 import { classifyStepErrorPayload } from '../src/session-db.ts'
 const fakeAgy = join(dirname(fileURLToPath(import.meta.url)), 'fake-agy.mjs')
 const spawnFakeAcp = (argv, cwd) => spawnAcp([process.execPath, ...argv], cwd)
@@ -985,6 +990,32 @@ test('streamPi enforces unified SQLite/RPC parity and real Pi retry/overflow pre
     assert.equal(isContextOverflow(r.message), checkCase.overflow, checkCase.msg)
   }
 
+  // Numeric data.status (429 / 503) with generic -32603 maps to retryable non-overflow Pi errors.
+  for (const numCase of [
+    { status: 429, expectedCode: 'RATE_LIMIT' },
+    { status: 503, expectedCode: 'SERVER' },
+  ]) {
+    const mapped = mapError(
+      new JsonRpcRemoteError('session/prompt', {
+        code: -32603,
+        message: 'internal error',
+        data: { status: numCase.status },
+      }),
+    )
+    assert.equal(mapped.code, numCase.expectedCode)
+    const r = await result(
+      {
+        async *stream() {
+          throw mapped
+        },
+      },
+      context(user('hi')),
+    )
+    assert.equal(r.message.stopReason, 'error')
+    assert.equal(isRetryableAssistantError(r.message), true, `status ${numCase.status}`)
+    assert.equal(isContextOverflow(r.message), false, `status ${numCase.status}`)
+  }
+
   // invalid_image kind explicitly reports unsupported image and never triggers retry or overflow.
   for (const via of ['throw', 'finish']) {
     const imgRes = await result(
@@ -1326,7 +1357,7 @@ test('worker exit excludes stderr from decision/logs and failed model switch coo
     const setConfigMock = t.mock.method(
       AcpProcess.prototype,
       'setConfigOption',
-      async function (sid, cfgId, val) {
+      async function (sid, cfgId, val, onOptions) {
         if (cfgId === 'model' && val === 'gemini-4-neon') {
           throw new JsonRpcRemoteError('session/set_config_option', {
             code: -32000,
@@ -1334,7 +1365,7 @@ test('worker exit excludes stderr from decision/logs and failed model switch coo
             data: { code: 429, status: 'RESOURCE_EXHAUSTED', retryDelay: '60s' },
           })
         }
-        return origSetConfig.call(this, sid, cfgId, val)
+        return origSetConfig.call(this, sid, cfgId, val, onOptions)
       },
     )
     try {
@@ -1561,4 +1592,243 @@ test('streamPi enforces malformed_tool_call parity, real Pi retry/overflow=false
     rmSync(agentDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
     rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   }
+})
+
+test('preflight errors throw permanent config_error LlmError with local message and sanitized Pi streamPi failure (no AUTH, retry, overflow, or raw leak)', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-preflight-cfg-'))
+  try {
+    const binDir = join(root, 'bin')
+    mkdirSync(binDir, { recursive: true })
+    const fakeBin = join(binDir, 'agy.exe')
+    writeFileSync(fakeBin, 'stub', { mode: 0o755 })
+    chmodSync(fakeBin, 0o755)
+    const missingBin = join(root, 'missing-dir', 'agy.exe')
+
+    // 1. Direct preflight setup errors throw typed permanent config_error while keeping precise local CLI messages.
+    const directCases = [
+      {
+        fn: () => resolveAgyBinary('relative/agy'),
+        localMatch: /command must be an absolute path/,
+      },
+      {
+        fn: () => resolveAgyBinary(missingBin),
+        localMatch: /configured agy binary not found/,
+      },
+      {
+        fn: () =>
+          resolveAgyBinary('', {
+            platform: 'linux',
+            home: join(root, 'empty-home'),
+            env: { PATH: '' },
+          }),
+        localMatch: /sign in once with `agy`/,
+      },
+      {
+        fn: () => assertSupportedAgyVersion('1.5.28', fakeBin),
+        localMatch: /requires >= 1\.5\.29/,
+      },
+      {
+        fn: () => assertDoorstopAligned(fakeBin),
+        localMatch: /missing dbghelp\.dll/,
+      },
+      {
+        fn: () => {
+          writeFileSync(join(binDir, 'dbghelp.dll'), 'stub')
+          assertDoorstopAligned(fakeBin)
+        },
+        localMatch: /missing or disabled required doorstop mods/,
+      },
+    ]
+
+    for (const c of directCases) {
+      let caught
+      assert.throws(c.fn, (err) => {
+        caught = err
+        return err instanceof LlmError && c.localMatch.test(err.message)
+      })
+      assert.equal(caught.code, 'PROVIDER_ERROR')
+      assert.equal(caught.kind, 'config_error')
+      assert.equal(caught.disposition, 'permanent')
+      const mapped = mapError(caught)
+      assert.equal(mapped, caught)
+      const piOut = await result(
+        {
+          async *stream() {
+            throw mapped
+          },
+        },
+        context(user('hi')),
+      )
+      assert.equal(piOut.message.stopReason, 'error')
+      assert.equal(
+        piOut.message.errorMessage,
+        'Antigravity ACP configuration or protocol error',
+      )
+      assert.doesNotMatch(
+        piOut.message.errorMessage ?? '',
+        /sign in|acp --login|1\.5\.28|dbghelp|doorstop|missing-dir|relative\/agy/i,
+      )
+      assert.equal(isRetryableAssistantError(piOut.message), false)
+      assert.equal(isContextOverflow(piOut.message), false)
+    }
+
+    // 2. Runtime warmup/stream paths propagate preflight config_error without downgrading to AUTH or transient fail.
+    const runtimeConfigs = [
+      {
+        name: 'invalid relative command',
+        config: { ...DEFAULT_CONFIG, command: 'relative/agy', home: join(root, 'h1'), requireDoorstop: false },
+        version: '1.5.29',
+        localMatch: /command must be an absolute path/,
+      },
+      {
+        name: 'unsupported agy version',
+        config: { ...DEFAULT_CONFIG, command: fakeBin, home: join(root, 'h2'), requireDoorstop: false },
+        version: '1.5.28',
+        localMatch: /requires >= 1\.5\.29/,
+      },
+      {
+        name: 'missing doorstop mods',
+        config: { ...DEFAULT_CONFIG, command: fakeBin, home: join(root, 'h3'), requireDoorstop: true },
+        version: '1.5.29',
+        localMatch: /missing or disabled required doorstop mods/,
+      },
+    ]
+    for (const rc of runtimeConfigs) {
+      const rt = new AntigravityRuntime({
+        config: rc.config,
+        spawnAcp: spawnFakeAcp,
+        runCommand: async () => ({ code: 0, stdout: rc.version, stderr: '' }),
+        log: { info() {}, warn() {} },
+        onModelsChanged() {},
+      })
+      try {
+        await assert.rejects(
+          () => rt.warmup(),
+          (err) =>
+            err instanceof LlmError &&
+            err.code === 'PROVIDER_ERROR' &&
+            err.kind === 'config_error' &&
+            err.disposition === 'permanent' &&
+            rc.localMatch.test(err.message),
+        )
+        const piRes = await result(rt, context(user('hi')))
+        assert.equal(piRes.message.stopReason, 'error', rc.name)
+        assert.equal(
+          piRes.message.errorMessage,
+          'Antigravity ACP configuration or protocol error',
+          rc.name,
+        )
+        assert.equal(isRetryableAssistantError(piRes.message), false, rc.name)
+        assert.equal(isContextOverflow(piRes.message), false, rc.name)
+      } finally {
+        await rt.dispose()
+      }
+    }
+
+    // 3. No loose RPC/untrusted text patterns: untrusted text with 'sign in once' does not match config_error.
+    const untrusted = mapError(
+      new JsonRpcRemoteError('session/prompt', {
+        code: -32000,
+        message: 'untrusted echo: and sign in once with `agy`',
+      }),
+    )
+    assert.notEqual(untrusted.kind, 'config_error')
+  } finally {
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  }
+})
+
+test('requestMessages and onPayload isolate caller text/image blocks, nested TypeBox-like tool parameters, and retained request without cloning signal', async () => {
+  const typeboxKind = Symbol('TypeBox.Kind')
+  const toolParams = {
+    [typeboxKind]: 'Object',
+    type: 'object',
+    properties: {
+      nested: {
+        type: 'object',
+        properties: { flag: { type: 'boolean' } },
+      },
+    },
+    extraMeta: () => 'non-cloneable',
+  }
+  const userBlocks = [
+    { type: 'text', text: 'original text' },
+    { type: 'image', data: 'T1JJRw==', mimeType: 'image/png' },
+  ]
+  const ctx = {
+    messages: [
+      {
+        role: 'system',
+        content: 'sys',
+        toolsAdded: [{ name: 'inspect', description: 'check', parameters: toolParams }],
+      },
+      { role: 'user', content: userBlocks, timestamp: 1 },
+    ],
+  }
+
+  // 1. requestMessages itself never aliases text/image blocks back to caller messages.
+  const converted = requestMessages(ctx.messages)
+  converted[1].content[0].text = 'converted-only'
+  converted[1].content[1].data = 'Q0hBTkdFRA=='
+  assert.equal(userBlocks[0].text, 'original text')
+  assert.equal(userBlocks[1].data, 'T1JJRw==')
+
+  // 2. In-place onPayload mutation (with real non-cloneable AbortSignal and TypeBox-style tool annotations)
+  //    leaves caller context unmutated and shields retained request from post-hook mutations.
+  const seen = []
+  let leakedRef
+  const captureRuntime = {
+    async *stream(request) {
+      leakedRef.messages[1].content[0].text = 'post-hook-tamper'
+      if (leakedRef.tools?.[0]?.parameters?.properties?.nested?.properties?.flag) {
+        leakedRef.tools[0].parameters.properties.nested.properties.flag.type = 'number'
+      }
+      seen.push(request)
+      yield { type: 'finish', reason: { kind: 'stop' } }
+    },
+  }
+  const ac = new AbortController()
+  const res1 = await result(captureRuntime, ctx, {
+    sessionId: 's-clone-inplace',
+    signal: ac.signal,
+    onPayload: (payload) => {
+      assert.equal(payload.signal, ac.signal)
+      leakedRef = payload
+      payload.messages[1].content[0].text = 'hook-edited'
+      payload.messages[1].content[1].data = 'SE9PSw=='
+      payload.tools[0].parameters.properties.nested.properties.flag.type = 'string'
+    },
+  })
+  assert.equal(res1.message.stopReason, 'stop')
+  assert.equal(userBlocks[0].text, 'original text')
+  assert.equal(userBlocks[1].data, 'T1JJRw==')
+  assert.equal(toolParams.properties.nested.properties.flag.type, 'boolean')
+  assert.equal(seen[0].signal, ac.signal)
+  assert.equal(seen[0].messages[1].content[0].text, 'hook-edited')
+  assert.equal(seen[0].messages[1].content[1].data, 'SE9PSw==')
+  assert.equal(
+    seen[0].tools[0].parameters.properties.nested.properties.flag.type,
+    'string',
+  )
+  assert.equal('extraMeta' in seen[0].tools[0].parameters, false)
+
+  // 3. Mutating payload.tools then returning replacement without tools still inherits unmutated initialTools.
+  const res2 = await result(captureRuntime, ctx, {
+    sessionId: 's-clone-omit-tools',
+    signal: ac.signal,
+    onPayload: (payload) => {
+      payload.tools[0].name = 'tampered-name'
+      payload.tools[0].parameters.properties.nested.properties.flag.type = 'array'
+      leakedRef = { model: 'override-model', messages: payload.messages }
+      return leakedRef
+    },
+  })
+  assert.equal(res2.message.stopReason, 'stop')
+  assert.equal(toolParams.properties.nested.properties.flag.type, 'boolean')
+  assert.equal(seen[1].model, 'override-model')
+  assert.equal(seen[1].tools[0].name, 'inspect')
+  assert.equal(
+    seen[1].tools[0].parameters.properties.nested.properties.flag.type,
+    'boolean',
+  )
 })

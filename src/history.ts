@@ -747,14 +747,15 @@ function canonicalArgumentsEqual(
 
 /**
  * Match a direct Pi tool-result delivery immediately after `prefixLen`
- * against the active parked call batch (checking ID set, name, canonical
- * arguments, duplicates, and ordered full pairing).
+ * against the active parked call batch (checking published visible assistant
+ * blocks, call IDs, names, canonical arguments, duplicates, and ordered full pairing).
  */
 export function matchParkedToolDelivery(
   messages: readonly RequestMessage[],
   prefixLen: number,
   expectedCalls: readonly ExpectedParkedCall[],
   provider: string,
+  expectedVisibleBlocks?: readonly ContentBlock[],
 ): ParkedDeliveryMatch | undefined {
   if (expectedCalls.length === 0) return undefined
   if (messages.length < prefixLen + 1 + expectedCalls.length) return undefined
@@ -782,6 +783,49 @@ export function matchParkedToolDelivery(
       !canonicalArgumentsEqual(actual.arguments, expected.arguments)
     ) {
       return undefined
+    }
+  }
+  const actualVisible = assistantMsg.content.filter(
+    (b): b is Exclude<ContentBlock, { type: 'reasoning' }> =>
+      b.type !== 'reasoning',
+  )
+  if (expectedVisibleBlocks === undefined) {
+    if (actualVisible.length !== expectedCalls.length) return undefined
+  } else {
+    const expectedVisible = expectedVisibleBlocks.filter(
+      (b): b is Exclude<ContentBlock, { type: 'reasoning' }> =>
+        b.type !== 'reasoning',
+    )
+    if (actualVisible.length !== expectedVisible.length) return undefined
+    const expectedArgsById = new Map(
+      expectedCalls.map((c) => [c.id, c.arguments] as const),
+    )
+    for (let i = 0; i < expectedVisible.length; i++) {
+      const actual = actualVisible[i]!
+      const expected = expectedVisible[i]!
+      if (actual.type !== expected.type) return undefined
+      if (actual.type === 'text' && expected.type === 'text') {
+        if (actual.text !== expected.text) return undefined
+      } else if (actual.type === 'image' && expected.type === 'image') {
+        if (
+          actual.mimeType !== expected.mimeType ||
+          actual.data !== expected.data
+        ) {
+          return undefined
+        }
+      } else if (actual.type === 'tool-call' && expected.type === 'tool-call') {
+        const expectedArgs = expectedArgsById.get(expected.id)
+        if (
+          actual.id !== expected.id ||
+          actual.name !== expected.name ||
+          expectedArgs === undefined ||
+          !canonicalArgumentsEqual(actual.arguments, expectedArgs)
+        ) {
+          return undefined
+        }
+      } else {
+        return undefined
+      }
     }
   }
 

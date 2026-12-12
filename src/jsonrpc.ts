@@ -62,6 +62,8 @@ export interface JsonRpcRequestOptions {
   signal?: AbortSignal | undefined
   /** Reject after this many milliseconds without a response. */
   timeoutMs?: number | undefined
+  /** Synchronous callback invoked at response ingress before Promise resolution. */
+  onResult?: ((result: unknown) => void) | undefined
 }
 
 /** Maximum characters accepted for a single newline-delimited JSON-RPC frame (16 MiB). */
@@ -136,6 +138,14 @@ export class JsonRpcPeer {
         method,
         resolve: (value) => {
           cleanup()
+          if (options.onResult !== undefined) {
+            try {
+              options.onResult(value)
+            } catch (error) {
+              reject(error instanceof Error ? error : new Error(String(error)))
+              return
+            }
+          }
           resolve(value as T)
         },
         reject: (error) => {
@@ -246,41 +256,58 @@ export class JsonRpcPeer {
       message = parsed
     } catch (_malformedFrame) {
       // A malformed frame is dropped; the link and in-flight requests stay usable.
-      this.handlers.onProtocolError?.(`unparsable frame: ${line.slice(0, 200)}`)
+      this.handlers.onProtocolError?.(`unparsable frame (${line.length} chars)`)
       return
     }
+    const hasMethod = Object.hasOwn(message, 'method')
     const method =
       typeof message.method === 'string' ? message.method : undefined
     const id = message.id
-    if (method === undefined) {
-      if (typeof id !== 'number') {
+    if (!hasMethod) {
+      if (typeof id !== 'number' || !Number.isInteger(id)) {
         this.handlers.onProtocolError?.(
-          `response without numeric id: ${line.slice(0, 200)}`,
+          `response without numeric id (${line.length} chars)`,
         )
         return
       }
       const pending = this.pending.get(id)
       if (pending === undefined) return
       this.pending.delete(id)
-      if (message.error !== undefined) {
-        if (!isRecord(message.error)) {
+      const hasResult = Object.hasOwn(message, 'result')
+      const hasError = Object.hasOwn(message, 'error')
+      if (message.jsonrpc !== '2.0' || hasResult === hasError) {
+        this.handlers.onProtocolError?.(
+          `invalid response envelope for id ${id} (${line.length} chars)`,
+        )
+        pending.reject(
+          new Error(
+            `${pending.method}: network error: invalid response envelope`,
+          ),
+        )
+        return
+      }
+      if (hasError) {
+        const rpc = message.error
+        if (
+          !isRecord(rpc) ||
+          typeof rpc.code !== 'number' ||
+          !Number.isSafeInteger(rpc.code) ||
+          typeof rpc.message !== 'string'
+        ) {
           this.handlers.onProtocolError?.(
-            `invalid error response for id ${id}: ${line.slice(0, 200)}`,
+            `invalid error response for id ${id} (${line.length} chars)`,
           )
           pending.reject(
-            new JsonRpcRemoteError(pending.method, {
-              code: -32603,
-              message: 'invalid error response',
-            }),
+            new Error(
+              `${pending.method}: network error: invalid error response`,
+            ),
           )
           return
         }
-        const rpc = message.error
         pending.reject(
           new JsonRpcRemoteError(pending.method, {
-            code: typeof rpc.code === 'number' ? rpc.code : -32603,
-            message:
-              typeof rpc.message === 'string' ? rpc.message : 'unknown error',
+            code: rpc.code,
+            message: rpc.message,
             ...(rpc.data === undefined ? {} : { data: rpc.data }),
           }),
         )
@@ -289,12 +316,29 @@ export class JsonRpcPeer {
       }
       return
     }
+    if (method === undefined) {
+      this.handlers.onProtocolError?.(
+        `invalid method frame (${line.length} chars)`,
+      )
+      if (typeof id === 'number' && Number.isInteger(id)) {
+        const pending = this.pending.get(id)
+        if (pending !== undefined) {
+          this.pending.delete(id)
+          pending.reject(
+            new Error(
+              `${pending.method}: network error: invalid response envelope`,
+            ),
+          )
+        }
+      }
+      return
+    }
     if (id === undefined || id === null) {
       try {
         this.handlers.onNotification(method, message.params)
-      } catch (error) {
+      } catch (_handlerError) {
         this.handlers.onProtocolError?.(
-          `notification handler for ${method} failed: ${String(error)}`,
+          `notification handler failed (${line.length} chars)`,
         )
       }
       return

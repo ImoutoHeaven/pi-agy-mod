@@ -669,41 +669,6 @@ function decodeGenaiToolResult(bytes: Uint8Array) {
   return { callId, name, serverName, isError, error, resultText, images, hasResult }
 }
 
-export function decodeGenericStep(bytes: Uint8Array): { hasToolCallOrResult: boolean } | null {
-  let hasToolCallOrResult = false
-  const ok = walkProto(bytes, (field, wt, _v, b) => {
-    if (wt !== 2 || !b) return
-    if (field === 1) {
-      hasToolCallOrResult = true
-      if (!walkProto(b, (af, awt, _av, ab) => {
-        if (af === 1 && (awt !== 2 || !ab || decodeUtf8(ab) === null)) return false
-      })) return false
-    } else if (field === 3) {
-      hasToolCallOrResult = true
-      if (!decodeGenaiToolCall(b)) return false
-    } else if (field === 2) {
-      hasToolCallOrResult = true
-      return walkProto(b, (rf, rwt, _rv, rb) => {
-        if (rwt !== 2 || !rb) return false
-        if (rf === 1) {
-          if (decodeUtf8(rb) === null) return false
-        } else if (rf === 3) {
-          if (!walkProto(rb, () => {})) return false
-        } else if (rf === 4) {
-          // media validated in extractVerifiedToolStep
-        } else if (rf === 8) {
-          if (!decodeGenaiToolCall(rb)) return false
-        } else if (rf === 9) {
-          if (!decodeGenaiToolResult(rb)) return false
-        } else {
-          return false
-        }
-      })
-    }
-  })
-  return ok ? { hasToolCallOrResult } : null
-}
-
 export function decodePlannerResponse(bytes: Uint8Array) {
   let response: string | undefined
   let modifiedResponse: string | undefined

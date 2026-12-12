@@ -22,6 +22,7 @@ import { CALL_TOOL, CALL_TOOL_NAME, MCP_SERVER_NAME } from '../src/mcp-bridge.ts
 import { requestMessages } from '../src/pi-stream.ts'
 import { digest } from '../src/util.ts'
 import { structuredToolMeta } from '../src/permissions.ts'
+import { LlmError } from '../src/protocol.ts'
 import {
   assertDoorstopAligned,
   BRIDGE_AGENT,
@@ -124,6 +125,80 @@ test('runtime enforces doorstop alignment when requireDoorstop is true', async (
     await assert.rejects(() => runtime.warmup(), /missing dbghelp\.dll/)
   } finally {
     await runtime.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  }
+})
+
+test('AGY_DOORSTOP_DISABLE=1 fails required doorstop preflight with permanent config_error while preserving opt-out', async () => {
+  const dir = makeTempDir('pi-agy-disable-')
+  const home = makeTempDir('pi-agy-disable-home-')
+  try {
+    const bin = join(dir, 'agy.exe')
+    const modsDir = join(dir, 'agy-mods')
+    mkdirSync(modsDir, { recursive: true })
+    writeFileSync(bin, '')
+    chmodSync(bin, 0o755)
+    writeFileSync(join(dir, 'dbghelp.dll'), '')
+    for (const mod of REQUIRED_DOORSTOP_MODS) {
+      writeFileSync(
+        join(modsDir, mod),
+        JSON.stringify({ name: mod.replace('.json', ''), enabled: true }),
+      )
+    }
+
+    // Enabled by default and with AGY_DOORSTOP_DISABLE=0.
+    assert.doesNotThrow(() => assertDoorstopAligned(bin, {}, 'win32'))
+    assert.doesNotThrow(() =>
+      assertDoorstopAligned(bin, { AGY_DOORSTOP_DISABLE: '0' }, 'win32'),
+    )
+
+    // AGY_DOORSTOP_DISABLE=1 fails explicitly with permanent config_error LlmError.
+    for (const env of [
+      { AGY_DOORSTOP_DISABLE: '1' },
+      { agy_doorstop_disable: '1' },
+    ]) {
+      assert.throws(
+        () => assertDoorstopAligned(bin, env, 'win32'),
+        (err) =>
+          err instanceof LlmError &&
+          err.code === 'PROVIDER_ERROR' &&
+          err.kind === 'config_error' &&
+          err.disposition === 'permanent' &&
+          /AGY_DOORSTOP_DISABLE=1/.test(err.message),
+      )
+    }
+
+    // Standalone detectDoorstopMod remains unaffected.
+    assert.equal(detectDoorstopMod(bin, REQUIRED_DOORSTOP_MODS[0]), true)
+
+    // Runtime with inherited process.env.AGY_DOORSTOP_DISABLE=1:
+    const prev = process.env.AGY_DOORSTOP_DISABLE
+    process.env.AGY_DOORSTOP_DISABLE = '1'
+    const reqRuntime = new AntigravityRuntime(
+      fakeHost(home, { command: bin, requireDoorstop: true }),
+    )
+    const optOutRuntime = new AntigravityRuntime(
+      fakeHost(home, { requireDoorstop: false }),
+    )
+    try {
+      await assert.rejects(
+        () => reqRuntime.warmup(),
+        (err) =>
+          err instanceof LlmError &&
+          err.code === 'PROVIDER_ERROR' &&
+          err.kind === 'config_error' &&
+          err.disposition === 'permanent' &&
+          /AGY_DOORSTOP_DISABLE=1/.test(err.message),
+      )
+      await assert.doesNotReject(() => optOutRuntime.warmup())
+    } finally {
+      if (prev === undefined) delete process.env.AGY_DOORSTOP_DISABLE
+      else process.env.AGY_DOORSTOP_DISABLE = prev
+      await reqRuntime.dispose()
+      await optOutRuntime.dispose()
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
     rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   }
 })

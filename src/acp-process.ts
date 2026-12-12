@@ -11,6 +11,8 @@ import type { Readable, Writable } from 'node:stream'
 import { JsonRpcPeer, JsonRpcRemoteError } from './jsonrpc.ts'
 import { deferred, isRecord, isValidSessionId, sameSessionName } from './util.ts'
 
+const SAFE_PROTOCOL_DETAIL_RE = /^[a-z0-9 _()-]{1,120}$/i
+
 /** Minimal handle of a spawned ACP process. */
 export interface AcpChild {
   stdin: Writable
@@ -233,7 +235,11 @@ export class AcpProcess {
         this.fail(error)
       },
       onProtocolError: (detail) =>
-        this.options.log?.(`acp: dropped frame: ${detail}`),
+        this.options.log?.(
+          SAFE_PROTOCOL_DETAIL_RE.test(detail)
+            ? `acp: dropped frame: ${detail}`
+            : 'acp: dropped frame',
+        ),
     })
     this.peer = peer
     void child.exited.then(
@@ -387,13 +393,25 @@ export class AcpProcess {
     sessionId: string,
     configId: string,
     value: string,
+    onOptions?: (options: AcpConfigOption[]) => void,
   ): Promise<AcpConfigOption[]> {
     const result = await this.link().request<{
       configOptions?: AcpConfigOption[]
     }>(
       'session/set_config_option',
       { sessionId, configId, value },
-      { timeoutMs: 60_000 },
+      {
+        timeoutMs: 60_000,
+        onResult: onOptions
+          ? (res) => {
+              const opts =
+                isRecord(res) && Array.isArray(res.configOptions)
+                  ? (res.configOptions as AcpConfigOption[])
+                  : []
+              onOptions(opts)
+            }
+          : undefined,
+      },
     )
     return result?.configOptions ?? []
   }
@@ -498,7 +516,7 @@ export class AcpProcess {
       return { outcome: outcome ?? { outcome: 'cancelled' } }
     }
     // File-system, terminal, and elicitation capabilities are not advertised.
-    this.options.log?.(`acp: refused agent request ${method}`)
+    this.options.log?.('acp: refused unsupported agent request')
     throw new JsonRpcRemoteError(method, {
       code: -32601,
       message: `${method} is not supported by client`,

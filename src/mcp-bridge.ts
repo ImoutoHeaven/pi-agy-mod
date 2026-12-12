@@ -17,7 +17,7 @@ import {
   type ServerResponse,
 } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import type { ToolSchema } from './protocol.ts'
+import { LlmError, type ToolSchema } from './protocol.ts'
 import { digest, isRecord } from './util.ts'
 import { VERSION } from './version.ts'
 
@@ -42,6 +42,7 @@ export function isValidBridgeTools(raw: unknown): raw is BridgeTool[] {
         isRecord(t) &&
         typeof t.name === 'string' &&
         t.name.length > 0 &&
+        t.name !== CALL_TOOL_NAME &&
         typeof t.description === 'string' &&
         isRecord(t.inputSchema),
     )
@@ -641,12 +642,21 @@ export function consumeToolDelta(
 export function toBridgeTools(
   tools: readonly ToolSchema[] | undefined,
 ): BridgeTool[] {
-  return (tools ?? []).map((t) => ({
-    name: t.name,
-    description: t.description,
-    inputSchema:
-      t.parameters.type === undefined
-        ? { type: 'object', ...t.parameters }
-        : t.parameters,
-  }))
+  return (tools ?? []).map((t) => {
+    if (t.name === CALL_TOOL_NAME) {
+      throw new LlmError(
+        `Tool name "${CALL_TOOL_NAME}" is reserved by the Antigravity ACP bridge.`,
+        'INVALID_REQUEST',
+        { kind: 'config_error', disposition: 'permanent' },
+      )
+    }
+    return {
+      name: t.name,
+      description: t.description,
+      inputSchema:
+        t.parameters.type === undefined
+          ? { type: 'object', ...t.parameters }
+          : t.parameters,
+    }
+  })
 }

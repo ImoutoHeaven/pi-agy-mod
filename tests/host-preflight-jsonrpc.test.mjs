@@ -28,15 +28,22 @@ import {
   spawnAcp,
   terminateProcessTree,
 } from '../src/host.ts'
-import { JsonRpcClosedError, JsonRpcPeer, MAX_LINE_CHARS } from '../src/jsonrpc.ts'
+import {
+  JsonRpcClosedError,
+  JsonRpcPeer,
+  JsonRpcRemoteError,
+  MAX_LINE_CHARS,
+} from '../src/jsonrpc.ts'
+import { hasAnyLiveSessionOwner } from '../src/session-db.ts'
 import {
   isDefaultPiAgyHome,
   prepareHome,
   resolveAgyBinary,
   syncOAuthToken,
 } from '../src/preflight.ts'
-import { AntigravityRuntime } from '../src/runtime.ts'
+import { AntigravityRuntime, mapError } from '../src/runtime.ts'
 import { DEFAULT_CONFIG } from '../src/config.ts'
+import { LlmError } from '../src/protocol.ts'
 import {
   atomicWriteFile,
   digest,
@@ -896,11 +903,30 @@ extension(
     spawnAcp: () => {
       const stdin = new PassThrough()
       const stdout = new PassThrough()
-      stdin.on('data', () => {
-        stdout.write('not-valid-json\\n')
-        stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 1, result: { protocolVersion: 1 } }) + '\\n')
-        stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 2, result: { sessionId: 's1', configOptions: [] } }) + '\\n')
-        stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 3, result: null }) + '\\n')
+      stdin.setEncoding('utf8')
+      let sentMalicious = false
+      let buf = ''
+      stdin.on('data', (chunk) => {
+        buf += chunk
+        const lines = buf.split('\\n')
+        buf = lines.pop()
+        for (const raw of lines) {
+          if (!raw.trim()) continue
+          const req = JSON.parse(raw)
+          if (req.method === 'initialize') {
+            if (!sentMalicious) {
+              sentMalicious = true
+              stdout.write('not-valid-json SECRET_PROMPT_SENTINEL_1\\n')
+              stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 'bad', prompt: 'SECRET_PROMPT_SENTINEL_2' }) + '\\n')
+              stdout.write(JSON.stringify({ jsonrpc: '2.0', id: 99, method: 'fs/read_SECRET_METHOD_SENTINEL_3' }) + '\\n')
+            }
+            stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1 } }) + '\\n')
+          } else if (req.method === 'session/new') {
+            stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: 's1', configOptions: [] } }) + '\\n')
+          } else if (req.method === 'session/close') {
+            stdout.write(JSON.stringify({ jsonrpc: '2.0', id: req.id, result: null }) + '\\n')
+          }
+        }
       })
       return {
         stdin,
@@ -948,7 +974,13 @@ process.exit(0)
 
   const debugRes = await runDriver('on', { PI_AGY_DEBUG: '1' })
   assert.equal(debugRes.code, 0)
-  assert.match(debugRes.stderr, /\[pi-agy-acp\] acp: dropped frame: unparsable frame: not-valid-json/)
+  assert.match(debugRes.stderr, /\[pi-agy-acp\] acp: dropped frame: unparsable frame \(\d+ chars\)/)
+  assert.match(debugRes.stderr, /\[pi-agy-acp\] acp: dropped frame: response without numeric id \(\d+ chars\)/)
+  assert.match(debugRes.stderr, /\[pi-agy-acp\] acp: refused unsupported agent request/)
+  assert.doesNotMatch(
+    debugRes.stderr,
+    /SECRET_PROMPT_SENTINEL_1|SECRET_PROMPT_SENTINEL_2|SECRET_METHOD_SENTINEL_3|not-valid-json/,
+  )
 })
 
 test('JsonRpcPeer.write ignores late async onRequest settlement after close', async () => {
@@ -974,6 +1006,356 @@ test('JsonRpcPeer.write ignores late async onRequest settlement after close', as
   await Promise.resolve()
   await Promise.resolve()
   assert.deepEqual(written, [])
+})
+
+test('JsonRpcPeer enforces response envelopes, redacts protocol errors, and retains claim on malformed closeSession', async (t) => {
+  const input = new PassThrough()
+  const output = new PassThrough()
+  const protocolErrors = []
+  const peer = new JsonRpcPeer(input, output, {
+    onRequest: async () => null,
+    onNotification() {
+      throw new Error('SECRET_EXCEPTION_SENTINEL')
+    },
+    onProtocolError: (detail) => protocolErrors.push(detail),
+  })
+
+  // 1. Explicit result: null resolves to null.
+  const okNull = peer.request('session/close', { sessionId: 's0' })
+  input.write('{"jsonrpc":"2.0","id":1,"result":null}\n')
+  assert.equal(await okNull, null)
+
+  // 2. Malformed response envelopes reject as non-remote transport errors (never JsonRpcRemoteError).
+  const badFrames = [
+    { method: 'session/close', frame: '{"jsonrpc":"2.0","id":2,"secret":"SECRET_ENVELOPE_SENTINEL"}\n' },
+    { method: 'session/set_config_option', frame: '{"jsonrpc":"2.0","id":3,"result":null,"error":null}\n' },
+    { method: 'session/close', frame: '{"id":4,"result":null}\n' },
+    { method: 'session/set_config_option', frame: '{"jsonrpc":"1.0","id":5,"result":{}}\n' },
+    { method: 'session/resume', frame: '{"jsonrpc":"2.0","id":6,"error":"SECRET_ERROR_SENTINEL"}\n' },
+    { method: 'session/fork', frame: '{"jsonrpc":"2.0","id":7,"method":123,"secret":"SECRET_METHOD_SENTINEL"}\n' },
+    { method: 'session/resume', frame: '{"jsonrpc":"2.0","id":8,"error":{}}\n' },
+    { method: 'session/resume', frame: '{"jsonrpc":"2.0","id":9,"error":{"code":1.5,"message":"SECRET_NONINT_SENTINEL"}}\n' },
+    { method: 'session/resume', frame: '{"jsonrpc":"2.0","id":10,"error":{"code":-32603,"message":123}}\n' },
+  ]
+  for (const { method, frame } of badFrames) {
+    const req = peer.request(method, { sessionId: 's1' })
+    input.write(frame)
+    await assert.rejects(req, (err) => {
+      assert.ok(err instanceof Error)
+      assert.equal(err instanceof JsonRpcRemoteError, false)
+      const mapped = mapError(err)
+      assert.equal(mapped.code, 'TRANSPORT')
+      assert.equal(mapped.kind, 'network_error')
+      assert.equal(mapped.disposition, 'transient')
+      return true
+    })
+  }
+
+  // Valid explicit RPC error responses continue to reject as JsonRpcRemoteError.
+  const explicitRpc = peer.request('session/resume', { sessionId: 's-missing' })
+  input.write('{"jsonrpc":"2.0","id":11,"error":{"code":-32002,"message":"session not found"}}\n')
+  await assert.rejects(explicitRpc, (err) => {
+    assert.ok(err instanceof JsonRpcRemoteError)
+    assert.equal(err.rpc.code, -32002)
+    assert.equal(err.rpc.message, 'session not found')
+    return true
+  })
+
+  // 3. Throwing notification handler does not leak raw method or exception text.
+  input.write('{"jsonrpc":"2.0","method":"SECRET_NOTIFY_METHOD","params":{"token":"SECRET_PARAM"}}\n')
+  assert.equal(protocolErrors.length, badFrames.length + 1)
+  for (const detail of protocolErrors) {
+    assert.match(detail, /\(\d+ chars\)$/)
+    assert.doesNotMatch(
+      detail,
+      /SECRET_EXCEPTION_SENTINEL|SECRET_ENVELOPE_SENTINEL|SECRET_ERROR_SENTINEL|SECRET_METHOD_SENTINEL|SECRET_NONINT_SENTINEL|SECRET_NOTIFY_METHOD|SECRET_PARAM/,
+    )
+  }
+
+  // 4. AcpProcess.closeSession confirms result:null but rejects missing result/error,
+  // and AntigravityRuntime retains live claim + DB on malformed close until process exit.
+  const home = makeTempRoot(t, 'pi-malformed-close-')
+  const sid = 's-malformed-close'
+  let nextCloseMalformed = true
+  const childExited = Promise.withResolvers()
+  const configOptions = [
+    {
+      id: 'model',
+      type: 'select',
+      currentValue: 'gemini-4-argon',
+      options: [{ value: 'gemini-4-argon', name: 'Gemini 4 Argon' }],
+    },
+  ]
+  const runtime = new AntigravityRuntime({
+    config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false },
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+    log: { info() {}, warn() {} },
+    onModelsChanged() {},
+    spawnAcp: () => {
+      const stdin = new PassThrough()
+      const stdout = new PassThrough()
+      stdin.setEncoding('utf8')
+      let buf = ''
+      stdin.on('data', (chunk) => {
+        buf += chunk
+        const lines = buf.split('\n')
+        buf = lines.pop()
+        for (const raw of lines) {
+          if (!raw.trim()) continue
+          const req = JSON.parse(raw)
+          if (req.method === 'initialize') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1 } })}\n`)
+          } else if (req.method === 'session/new') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: sid, configOptions } })}\n`)
+          } else if (req.method === 'session/set_config_option') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { configOptions } })}\n`)
+          } else if (req.method === 'session/prompt') {
+            const targetSid = req.params?.sessionId ?? sid
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: targetSid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } } })}\n`)
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } })}\n`)
+          } else if (req.method === 'session/close') {
+            const targetSid = req.params?.sessionId
+            const malformed = targetSid === sid && nextCloseMalformed
+            stdout.write(
+              malformed
+                ? `${JSON.stringify({ jsonrpc: '2.0', id: req.id })}\n`
+                : `${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: null })}\n`,
+            )
+          }
+        }
+      })
+      return {
+        stdin,
+        stdout,
+        exited: childExited.promise,
+        terminate() {
+          childExited.resolve({ code: 0, signal: null })
+        },
+        stderrTail: () => '',
+      }
+    },
+  })
+  t.after(() => runtime.dispose())
+
+  for await (const _chunk of runtime.stream({
+    model: 'gemini-4-argon',
+    sessionId: 'PI-CLOSE-1',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+  })) {
+    // consume turn
+  }
+  const convDir = ensureRealDirectory(home, ['agy', 'conversations'])
+  const dbPath = join(convDir, `${sid}.db`)
+  writeFileSync(dbPath, '')
+  assert.equal(hasAnyLiveSessionOwner(home, sid), true)
+
+  // Malformed closeSession must NOT confirm close: claim and DB stay protected until exit.
+  await runtime.resetConversation('PI-CLOSE-1', { preserveArtifacts: false })
+  assert.equal(hasAnyLiveSessionOwner(home, sid), true, 'malformed close must retain live claim')
+  assert.equal(existsSync(dbPath), true, 'malformed close must not delete DB before exit')
+
+  await runtime.dispose()
+  assert.equal(hasAnyLiveSessionOwner(home, sid), false, 'claim releases after process exit')
+
+  // Direct AcpProcess.closeSession returns true on explicit result:null and false on {jsonrpc:'2.0',id}.
+  const cStdin = new PassThrough()
+  const cStdout = new PassThrough()
+  cStdin.setEncoding('utf8')
+  const proc = new AcpProcess({
+    argv: ['fake-agy', 'acp'],
+    cwd: tmpdir(),
+    clientName: 'pi-agy-acp',
+    clientVersion: '0.2.3',
+    spawn: () => ({
+      stdin: cStdin,
+      stdout: cStdout,
+      exited: new Promise(() => {}),
+      terminate() {},
+      stderrTail: () => '',
+    }),
+  })
+  cStdin.on('data', (chunk) => {
+    for (const raw of chunk.toString().split('\n').filter(Boolean)) {
+      const req = JSON.parse(raw)
+      if (req.method === 'initialize') {
+        cStdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1 } })}\n`)
+      } else if (req.method === 'session/close') {
+        cStdout.write(
+          nextCloseMalformed
+            ? `${JSON.stringify({ jsonrpc: '2.0', id: req.id })}\n`
+            : `${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: null })}\n`,
+        )
+      }
+    }
+  })
+  await proc.start(5_000)
+  nextCloseMalformed = true
+  assert.equal(await proc.closeSession('s-x'), false)
+  nextCloseMalformed = false
+  assert.equal(await proc.closeSession('s-x'), true)
+  proc.stop()
+})
+
+test('AntigravityRuntime retains claim and surfaces transient TRANSPORT on malformed openClaimed/config replies while releasing on explicit RPC error', async (t) => {
+  const runCase = async (mode) => {
+    const home = makeTempRoot(t, `pi-malformed-${mode}-`)
+    let configMalformed = mode === 'malformed_config'
+    let sid1
+    const rt = new AntigravityRuntime({
+      config: {
+        ...DEFAULT_CONFIG,
+        command: fakeAgy,
+        home,
+        requireDoorstop: false,
+        maxLiveSessions: 1,
+      },
+      runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+      log: { info() {}, warn() {} },
+      onModelsChanged() {},
+      spawnAcp: (argv, cwd) => {
+        const real = spawnAcp([process.execPath, ...argv], cwd)
+        const proxyStdout = new PassThrough()
+        const reqMethodById = new Map()
+        let inBuf = ''
+        const origWrite = real.stdin.write.bind(real.stdin)
+        real.stdin.write = (chunk, ...rest) => {
+          inBuf += chunk.toString('utf8')
+          const lines = inBuf.split('\n')
+          inBuf = lines.pop()
+          for (const raw of lines) {
+            if (!raw.trim()) continue
+            const msg = JSON.parse(raw)
+            if (typeof msg.id === 'number' && typeof msg.method === 'string') {
+              reqMethodById.set(msg.id, msg.method)
+            }
+          }
+          return origWrite(chunk, ...rest)
+        }
+        let outBuf = ''
+        real.stdout.on('data', (chunk) => {
+          outBuf += chunk.toString('utf8')
+          const lines = outBuf.split('\n')
+          outBuf = lines.pop()
+          for (const raw of lines) {
+            if (!raw.trim()) continue
+            const msg = JSON.parse(raw)
+            const method = typeof msg.id === 'number' ? reqMethodById.get(msg.id) : undefined
+            if (method === 'session/new' && sid1 === undefined && typeof msg.result?.sessionId === 'string') {
+              sid1 = msg.result.sessionId
+            }
+            if (method === 'session/set_config_option' && configMalformed) {
+              proxyStdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id })}\n`)
+              continue
+            }
+            if (method === 'session/resume' && mode === 'malformed_resume') {
+              assert.equal(msg.result?.sessionId, sid1, 'server resume must succeed before malformed error:{} rewrite')
+              proxyStdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: {} })}\n`)
+              continue
+            }
+            if (method === 'session/resume' && mode === 'explicit_rpc_resume') {
+              proxyStdout.write(
+                `${JSON.stringify({ jsonrpc: '2.0', id: msg.id, error: { code: -32002, message: 'session not found' } })}\n`,
+              )
+              continue
+            }
+            proxyStdout.write(`${raw}\n`)
+          }
+        })
+        real.stdout.on('end', () => proxyStdout.end())
+        return {
+          stdin: real.stdin,
+          stdout: proxyStdout,
+          exited: real.exited,
+          terminate: () => real.terminate(),
+          stderrTail: () => real.stderrTail(),
+        }
+      },
+    })
+
+    try {
+      const collectTurn = async (sessionId, messages, reasoningEffort) => {
+        const chunks = []
+        for await (const c of rt.stream({
+          model: 'gemini-4-argon',
+          sessionId,
+          messages,
+          ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
+        })) {
+          chunks.push(c)
+        }
+        return chunks
+      }
+
+      if (mode === 'malformed_config') {
+        await assert.rejects(
+          () =>
+            collectTurn(
+              'PI-CFG',
+              [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+              'low',
+            ),
+          (err) =>
+            err instanceof LlmError &&
+            err.code === 'TRANSPORT' &&
+            err.disposition === 'transient',
+        )
+        return
+      }
+
+      // Turn 1 on PI-1 opens sid1, then PI-2 (maxLiveSessions=1) parks PI-1 dormant.
+      const t1Chunks = await collectTurn('PI-1', [{ role: 'user', content: [{ type: 'text', text: 'turn 1' }] }])
+      const a1Text = t1Chunks
+        .filter((c) => c.type === 'text-delta')
+        .map((c) => c.text)
+        .join('')
+      assert.ok(sid1)
+      assert.ok(a1Text.length > 0)
+      await collectTurn('PI-2', [{ role: 'user', content: [{ type: 'text', text: 'evict pi-1' }] }])
+      assert.equal(hasAnyLiveSessionOwner(home, sid1), false)
+
+      const turn2Msgs = [
+        { role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
+        {
+          role: 'assistant',
+          source: { kind: 'model', provider: 'antigravity-acp' },
+          content: [{ type: 'text', text: a1Text }],
+        },
+        { role: 'user', content: [{ type: 'text', text: 'turn 2' }] },
+      ]
+
+      if (mode === 'malformed_resume') {
+        await assert.rejects(
+          () => collectTurn('PI-1', turn2Msgs),
+          (err) =>
+            err instanceof LlmError &&
+            err.code === 'TRANSPORT' &&
+            err.disposition === 'transient',
+        )
+        assert.equal(
+          hasAnyLiveSessionOwner(home, sid1),
+          true,
+          'malformed session/resume must retain claim while worker is alive',
+        )
+        await rt.dispose()
+        assert.equal(hasAnyLiveSessionOwner(home, sid1), false)
+      } else {
+        // Explicit RPC -32002 on session/resume releases sid1 claim immediately and falls back to session/new.
+        const chunks = await collectTurn('PI-1', turn2Msgs)
+        assert.ok(chunks.some((c) => c.type === 'finish' && c.reason.kind === 'stop'))
+        assert.equal(
+          hasAnyLiveSessionOwner(home, sid1),
+          false,
+          'explicit JsonRpcRemoteError -32002 releases source claim before exit',
+        )
+      }
+    } finally {
+      await rt.dispose()
+    }
+  }
+
+  await runCase('malformed_config')
+  await runCase('malformed_resume')
+  await runCase('explicit_rpc_resume')
 })
 
 test('AcpProcess guards malformed session/update and session/request_permission params', async () => {

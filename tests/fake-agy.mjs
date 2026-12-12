@@ -106,29 +106,57 @@ const availableModels = () => [
   { modelId: 'gemini-pro-orchestrator-argon', name: 'Orchestrator (Argon)' },
   { modelId: 'gpt-oss-120b-medium', name: 'GPT-OSS 120B (Medium)' },
 ]
-const configOptions = (s) => [
-  {
-    id: 'model',
-    name: 'Model',
-    category: 'model',
-    type: 'select',
-    currentValue: s.model,
-    options: MODELS,
-  },
-  {
-    id: 'thought_level',
-    name: 'Thinking Level',
-    category: 'thought_level',
-    type: 'select',
-    currentValue: s.level,
-    options: [
-      { value: 'low', name: 'Low' },
-      { value: 'medium', name: 'Medium' },
-      { value: 'high', name: 'High' },
-      { value: 'xhigh', name: 'Extra High' },
-    ],
-  },
-]
+const LEVEL_NAMES = {
+  low: 'Low',
+  medium: 'Medium',
+  high: 'High',
+  xhigh: 'Extra High',
+}
+const offeredLevelsForModel = (modelId) => {
+  if (
+    typeof modelId !== 'string' ||
+    modelId.startsWith('gpt-oss') ||
+    modelId.startsWith('gemini-pro-orchestrator')
+  ) {
+    return []
+  }
+  if (modelId === 'gemini-4-neon' || modelId === 'gemini-4-hydrogen') {
+    return ['low', 'medium', 'high', 'xhigh']
+  }
+  return ['low', 'medium', 'high']
+}
+const currentModelIdFor = (s) =>
+  s.level ? `${s.model}-${s.level}` : s.model
+const configOptions = (s) => {
+  const offered = offeredLevelsForModel(s.model)
+  return [
+    {
+      id: 'model',
+      name: 'Model',
+      category: 'model',
+      type: 'select',
+      currentValue: s.model,
+      options: MODELS,
+    },
+    ...(offered.length > 0
+      ? [
+          {
+            id: 'thought_level',
+            name: 'Thinking Level',
+            category: 'thought_level',
+            type: 'select',
+            currentValue: offered.includes(s.level)
+              ? s.level
+              : (offered.includes('medium') ? 'medium' : offered[0]),
+            options: offered.map((value) => ({
+              value,
+              name: LEVEL_NAMES[value] ?? value,
+            })),
+          },
+        ]
+      : []),
+  ]
+}
 const update = (sessionId, u) =>
   send({
     jsonrpc: '2.0',
@@ -1420,7 +1448,7 @@ async function handleLine(line) {
           configOptions: configOptions(s),
           models: {
             availableModels: availableModels(),
-            currentModelId: `${s.model}-${s.level}`,
+            currentModelId: currentModelIdFor(s),
           },
         },
       })
@@ -1533,7 +1561,7 @@ async function handleLine(line) {
           configOptions: configOptions(s),
           models: {
             availableModels: availableModels(),
-            currentModelId: `${s.model}-${s.level}`,
+            currentModelId: currentModelIdFor(s),
           },
         },
       })
@@ -1632,7 +1660,7 @@ async function handleLine(line) {
           configOptions: configOptions(s),
           models: {
             availableModels: availableModels(),
-            currentModelId: `${s.model}-${s.level}`,
+            currentModelId: currentModelIdFor(s),
           },
         },
       })
@@ -1649,13 +1677,33 @@ async function handleLine(line) {
           },
         })
       }
-      if (params.configId === 'model') s.model = params.value
+      if (params.configId === 'model') {
+        s.model = params.value
+        if (s.model.startsWith('gpt-oss')) {
+          s.level = 'medium'
+        } else {
+          const offered = offeredLevelsForModel(s.model)
+          if (offered.length === 0) {
+            s.level = undefined
+          } else if (
+            process.env.FAKE_AGY_MODEL_SWITCH_LEVEL &&
+            offered.includes(process.env.FAKE_AGY_MODEL_SWITCH_LEVEL)
+          ) {
+            s.level = process.env.FAKE_AGY_MODEL_SWITCH_LEVEL
+          } else if (!offered.includes(s.level)) {
+            s.level =
+              s.level === 'xhigh' && offered.includes('high')
+                ? 'high'
+                : offered.includes('medium')
+                  ? 'medium'
+                  : offered[0]
+          }
+        }
+      }
       if (params.configId === 'thought_level') {
         // Fixed-variant families and orchestrators do not expose a thinking-level selector.
-        if (
-          s.model.startsWith('gpt-oss') ||
-          s.model.startsWith('gemini-pro-orchestrator')
-        ) {
+        const offered = offeredLevelsForModel(s.model)
+        if (!offered.includes(params.value)) {
           return send({
             jsonrpc: '2.0',
             id,

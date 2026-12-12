@@ -26,7 +26,9 @@ import {
 import { homedir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { MIN_AGY_VERSION, unsupportedAgyVersionMessage } from './agy-version.mjs'
 import { readJson } from './config.ts'
+import { LlmError } from './protocol.ts'
 import {
   pruneDeadLiveMarkers,
   pruneStaleSessionArtifacts,
@@ -44,7 +46,7 @@ import {
 /** Agent id installed in the isolated home. */
 export const BRIDGE_AGENT = 'host-bridge'
 /** Minimum official CLI version supported (`>= 1.5.29`). */
-export const MIN_AGY_VERSION: readonly [number, number, number] = [1, 5, 29]
+export { MIN_AGY_VERSION }
 
 /** Output of one finished helper command. */
 export interface CommandOutput {
@@ -142,6 +144,13 @@ export function vendoredAgyBinary(): string {
   )
 }
 
+function configError(message: string): LlmError {
+  return new LlmError(message, 'PROVIDER_ERROR', {
+    kind: 'config_error',
+    disposition: 'permanent',
+  })
+}
+
 /**
  * Locate the `agy` executable.
  * @param configured - configured absolute path, or empty.
@@ -155,11 +164,11 @@ export function resolveAgyBinary(
   const platform = options.platform ?? process.platform
   if (configured.length > 0) {
     if (!isAbsolute(configured))
-      throw new Error(
+      throw configError(
         `antigravity-acp: command must be an absolute path, got ${configured}`,
       )
     if (!isExecutableFile(configured, platform))
-      throw new Error(
+      throw configError(
         `antigravity-acp: configured agy binary not found at ${configured}`,
       )
     return configured
@@ -197,7 +206,7 @@ export function resolveAgyBinary(
     isExecutableFile(candidate, platform),
   )
   if (found === undefined) {
-    throw new Error(
+    throw configError(
       'antigravity-acp: the Antigravity CLI (agy) was not found; install it from https://antigravity.google/docs/install?tab=cli and sign in once with `agy` (or `agy acp --login` for headless/SSH setups)',
     )
   }
@@ -214,22 +223,9 @@ export function assertSupportedAgyVersion(
   version: string,
   binary: string,
 ): void {
-  const match = /^(?:antigravity(?:\s+cli)?\s+)?v?(\d+)\.(\d+)\.(\d+)\b/i.exec(
-    version.trim(),
-  )
-  if (match === null) return
-  const major = Number(match[1])
-  const minor = Number(match[2])
-  const patch = Number(match[3])
-  const [minMajor, minMinor, minPatch] = MIN_AGY_VERSION
-  const supported =
-    major > minMajor ||
-    (major === minMajor &&
-      (minor > minMinor || (minor === minMinor && patch >= minPatch)))
-  if (!supported) {
-    throw new Error(
-      `antigravity-acp: Antigravity CLI ${version.trim()} at ${binary} is too old (requires >= ${MIN_AGY_VERSION.join('.')}); run \`agy update\` to upgrade`,
-    )
+  const message = unsupportedAgyVersionMessage(version, binary)
+  if (message !== undefined) {
+    throw configError(message)
   }
 }
 
@@ -660,16 +656,31 @@ export function detectDoorstopMod(
  * Verify that `binaryPath` is paired with `dbghelp.dll` and all required
  * `agy-mods/*.json` files so native patches and the TS runtime stay aligned.
  */
-export function assertDoorstopAligned(binaryPath: string): void {
+export function assertDoorstopAligned(
+  binaryPath: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): void {
+  const disabled =
+    platform === 'win32'
+      ? getEnvCaseInsensitive(env, 'AGY_DOORSTOP_DISABLE')
+      : env.AGY_DOORSTOP_DISABLE
+  if (disabled === '1') {
+    throw new LlmError(
+      'antigravity-acp: AGY_DOORSTOP_DISABLE=1 disables required doorstop patches; unset AGY_DOORSTOP_DISABLE or set requireDoorstop to false',
+      'PROVIDER_ERROR',
+      { kind: 'config_error', disposition: 'permanent' },
+    )
+  }
   const dir = dirname(binaryPath)
   if (!existsSync(join(dir, 'dbghelp.dll'))) {
-    throw new Error(
+    throw configError(
       `antigravity-acp: missing dbghelp.dll alongside ${binaryPath}; run \`npm run pin-agy\` to deploy doorstop and mods`,
     )
   }
   const missing = REQUIRED_DOORSTOP_MODS.filter((mod) => !isModEnabled(dir, mod))
   if (missing.length > 0) {
-    throw new Error(
+    throw configError(
       `antigravity-acp: missing or disabled required doorstop mods alongside ${binaryPath}: ${missing.join(', ')}; run \`npm run pin-agy\``,
     )
   }

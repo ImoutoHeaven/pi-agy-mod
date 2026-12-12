@@ -158,6 +158,7 @@ export class KeyedMutex {
    * @returns the release function.
    */
   async acquire(key: string, signal?: AbortSignal): Promise<() => void> {
+    signal?.throwIfAborted()
     const previous = this.tails.get(key) ?? Promise.resolve()
     let release!: () => void
     const current = new Promise<void>((resolve) => {

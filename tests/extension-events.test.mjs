@@ -1706,8 +1706,8 @@ test('intra-provider model_select retargets pending settle while invalidating in
   assert.match(h.notices[0].text, /Antigravity Quota/)
 })
 
-test('pre-aborted streamSimple settles parked session turn and delivers finish(aborted) chunk', async (t) => {
-  const cancelled = Promise.withResolvers()
+test('pre-aborted streamSimple delivers finish(aborted) chunk without abandoning parked session turn', async (t) => {
+  let cancelCount = 0
   let mcpServer
   let promptId
   const spawnAcp = () => {
@@ -1772,10 +1772,10 @@ test('pre-aborted streamSimple settles parked session turn and delivers finish(a
         }).catch(() => {})
       },
       'session/cancel': () => {
+        cancelCount++
         stdout.write(
           `${JSON.stringify({ jsonrpc: '2.0', id: promptId, result: { stopReason: 'cancelled' } })}\n`,
         )
-        cancelled.resolve()
       },
       'session/close': (req) => {
         stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: {} })}\n`)
@@ -1846,8 +1846,8 @@ test('pre-aborted streamSimple settles parked session turn and delivers finish(a
       },
     })
     .result()
-  await cancelled.promise
   assert.equal(aborted.stopReason, 'aborted')
+  assert.equal(cancelCount, 0)
   assert.deepEqual(providerEvents, [
     {
       type: 'finish',
@@ -1858,7 +1858,7 @@ test('pre-aborted streamSimple settles parked session turn and delivers finish(a
     },
   ])
   await h.command.handler('status', h.ctx)
-  assert.match(h.notices.at(-1).text, /0 live · 0 active turn\(s\)/)
+  assert.match(h.notices.at(-1).text, /1 live · 1 active turn\(s\)/)
 })
 
 function makeFakeResetChild(sessionId, modelOption) {
@@ -3986,4 +3986,364 @@ test('§6 real SessionManager multi-candidate fallback forks earlier valid check
   assert.equal(allBadPrompt.includes('turn 1'), true)
   assert.equal(allBadPrompt.includes('turn 2'), true)
   await mAllBad.shutdown('quit')
+})
+
+test('#367.9: appendEntry failure leaves markers and tool proof intact for retry, and idempotent post-append/equivalent retirement works', async (t) => {
+  const fakeAgy = fileURLToPath(new URL('./fake-agy.mjs', import.meta.url))
+
+  const setupHarness = (subT, prefix, appendBehavior) => {
+    const home = isolateHome(subT)
+    const sessionDir = mkdtempSync(join(tmpdir(), prefix))
+    const children = new Set()
+    writeFileSync(
+      join(home, 'catalog.json'),
+      JSON.stringify({
+        models: [{ id: 'gemini-4-argon', name: 'Gemini 4 Argon' }],
+        byModel: { 'gemini-4-argon': ['low', 'medium', 'high'] },
+        supportsImage: false,
+        binaryFingerprint: binaryFingerprint(process.execPath),
+      }),
+    )
+    const spawnFakeAcp = (argv, cwd) => {
+      const child = spawn(process.execPath, [fakeAgy, ...argv.slice(1)], {
+        cwd,
+        env: { ...process.env, FAKE_AGY_REALISTIC_STEPS: '1' },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      })
+      children.add(child)
+      let stderr = ''
+      child.stderr.on('data', (chunk) => {
+        stderr += String(chunk)
+      })
+      const exited = new Promise((resolve) => {
+        child.once('exit', (code, signal) => {
+          children.delete(child)
+          resolve({ code, signal })
+        })
+      })
+      return {
+        stdin: child.stdin,
+        stdout: child.stdout,
+        exited,
+        stderrTail: () => stderr,
+        terminate: () => child.kill(),
+      }
+    }
+
+    const sm = SessionManager.create(sessionDir, sessionDir)
+    const piSid = sm.getSessionId()
+    const handlers = new Map()
+    const registrations = []
+    let runtime
+
+    extension(
+      {
+        registerProvider(_name, def) {
+          registrations.push(def)
+        },
+        registerCommand() {},
+        on(event, handler) {
+          handlers.set(event, handler)
+        },
+        appendEntry(customType, data) {
+          appendBehavior(sm, customType, data)
+        },
+      },
+      {
+        requireDoorstop: false,
+        runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+        spawnAcp: spawnFakeAcp,
+        createRuntime: (runtimeHost) => {
+          runtime = new AntigravityRuntime(runtimeHost)
+          return runtime
+        },
+      },
+    )
+
+    const ctx = {
+      sessionManager: sm,
+      hasUI: false,
+      model: { provider, id: 'gemini-4-argon', name: 'Gemini 4 Argon' },
+      ui: { setStatus() {}, notify() {} },
+    }
+    const model = {
+      id: 'gemini-4-argon',
+      name: 'Gemini 4 Argon',
+      api: 'antigravity-acp',
+      provider,
+      baseUrl: 'acp://local',
+      reasoning: true,
+      input: ['text'],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 1_000_000,
+      maxTokens: 65536,
+    }
+    const sysWithTools = {
+      role: 'system',
+      content: 'System prompt.',
+      toolsAdded: [
+        {
+          name: 'calc_tool',
+          description: 'Neutral tool',
+          parameters: {
+            type: 'object',
+            properties: { value: { type: 'string' } },
+            required: ['value'],
+            additionalProperties: false,
+          },
+        },
+      ],
+      timestamp: 0,
+    }
+    const cleanup = async () => {
+      await handlers.get('session_shutdown')?.({}, ctx)
+      for (const child of children) child.kill()
+      rmSync(sessionDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    }
+    return { home, sm, piSid, handlers, reg: registrations[0], runtime, ctx, model, sysWithTools, cleanup }
+  }
+
+  // 1. Clean checkpoint appendEntry throws once -> marker not advanced, verifiedToolSnapshot & DB preserved;
+  //    retry succeeds, retires verifiedToolSnapshot, cleans oldToolSid DB, and 3rd call is idempotent.
+  await t.test('clean checkpoint retry after appendEntry throw', async (subT) => {
+    let throwNextAppend = false
+    const h = setupHarness(subT, 'pi-ext-367-9-cp-', (sm, customType, data) => {
+      if (throwNextAppend) {
+        throwNextAppend = false
+        throw new Error('transient checkpoint append failure')
+      }
+      sm.appendCustomEntry(customType, data)
+    })
+    try {
+      await h.handlers.get('session_start')({ reason: 'startup' }, h.ctx)
+      h.sm.appendMessage(makeUserMsg('INPLACE_CALL calc_tool {"value":"retry-cp"}\nSTOP cancelled', 1))
+      await h.handlers.get('before_agent_start')({}, h.ctx)
+      const r1a = await h.reg
+        .streamSimple(
+          h.model,
+          { messages: [h.sysWithTools, ...convertToLlm(h.sm.buildSessionContext().messages)] },
+          { sessionId: h.piSid },
+        )
+        .result()
+      const tc1 = r1a.content.find((b) => b.type === 'toolCall')
+      assert.ok(tc1)
+      h.sm.appendMessage(r1a)
+      h.sm.appendMessage({
+        role: 'toolResult',
+        toolCallId: tc1.id,
+        toolName: tc1.name,
+        content: [{ type: 'text', text: 'neutral:calc_tool:retry-cp' }],
+        isError: false,
+        timestamp: 2,
+      })
+      await h.handlers.get('turn_start')({}, h.ctx)
+      const r1b = await h.reg
+        .streamSimple(
+          h.model,
+          { messages: [h.sysWithTools, ...convertToLlm(h.sm.buildSessionContext().messages)] },
+          { sessionId: h.piSid },
+        )
+        .result()
+      assert.equal(r1b.stopReason, 'error')
+      const toolSid = h.runtime.conversations.get(h.piSid)?.verifiedToolSnapshot?.acpSessionId
+      assert.ok(toolSid)
+
+      h.sm.appendMessage(makeUserMsg('SAY clean-after-tool', 3))
+      await h.handlers.get('turn_start')({}, h.ctx)
+      const r2 = await h.reg
+        .streamSimple(
+          h.model,
+          { messages: [h.sysWithTools, ...convertToLlm(h.sm.buildSessionContext().messages)] },
+          { sessionId: h.piSid },
+        )
+        .result()
+      assert.equal(r2.stopReason, 'stop')
+      h.sm.appendMessage(r2)
+      const cleanSid = h.runtime.conversations.get(h.piSid)?.lastCleanCheckpoint?.acpSessionId
+      assert.ok(cleanSid)
+      assert.notEqual(cleanSid, toolSid)
+
+      throwNextAppend = true
+      assert.throws(
+        () => h.handlers.get('agent_settled')({ aborted: false }, h.ctx),
+        /transient checkpoint append failure/,
+      )
+      assert.equal(
+        h.sm.getEntries().filter((e) => e.type === 'custom' && e.customType === 'pi-agy-checkpoint').length,
+        0,
+      )
+      assert.equal(
+        h.runtime.conversations.get(h.piSid)?.verifiedToolSnapshot?.acpSessionId,
+        toolSid,
+        'failed appendEntry must not retire verifiedToolSnapshot',
+      )
+      assert.equal(existsSync(join(h.home, 'agy', 'conversations', `${toolSid}.db`)), true)
+      assert.equal(h.runtime.publishedCheckpointAcpIds.has(cleanSid), false)
+
+      await h.handlers.get('agent_settled')({ aborted: false }, h.ctx)
+      const cpsAfterRetry = h.sm
+        .getEntries()
+        .filter((e) => e.type === 'custom' && e.customType === 'pi-agy-checkpoint')
+      assert.equal(cpsAfterRetry.length, 1)
+      assert.equal(cpsAfterRetry[0].data.acpSessionId, cleanSid)
+      assert.equal(h.runtime.conversations.get(h.piSid)?.verifiedToolSnapshot, undefined)
+      assert.equal(existsSync(join(h.home, 'agy', 'conversations', `${toolSid}.db`)), false)
+      assert.equal(h.runtime.publishedCheckpointAcpIds.has(cleanSid), true)
+
+      await h.handlers.get('agent_settled')({ aborted: false }, h.ctx)
+      assert.equal(
+        h.sm.getEntries().filter((e) => e.type === 'custom' && e.customType === 'pi-agy-checkpoint').length,
+        1,
+      )
+    } finally {
+      await h.cleanup()
+    }
+  })
+
+  // 2. Recovery-ref appendEntry throws once -> lastPersistedRecoveryRef does not block retry; retry persists once and 3rd call is idempotent.
+  await t.test('recovery-ref retry after appendEntry throw', async (subT) => {
+    let throwNextAppend = false
+    const h = setupHarness(subT, 'pi-ext-367-9-ref-', (sm, customType, data) => {
+      if (throwNextAppend) {
+        throwNextAppend = false
+        throw new Error('transient recovery-ref append failure')
+      }
+      sm.appendCustomEntry(customType, data)
+    })
+    try {
+      await h.handlers.get('session_start')({ reason: 'startup' }, h.ctx)
+      h.sm.appendMessage(makeUserMsg('INPLACE_CALL calc_tool {"value":"retry-ref"}\nSTOP cancelled', 1))
+      await h.handlers.get('before_agent_start')({}, h.ctx)
+      const r1a = await h.reg
+        .streamSimple(
+          h.model,
+          { messages: [h.sysWithTools, ...convertToLlm(h.sm.buildSessionContext().messages)] },
+          { sessionId: h.piSid },
+        )
+        .result()
+      const tc1 = r1a.content.find((b) => b.type === 'toolCall')
+      assert.ok(tc1)
+      h.sm.appendMessage(r1a)
+      h.sm.appendMessage({
+        role: 'toolResult',
+        toolCallId: tc1.id,
+        toolName: tc1.name,
+        content: [{ type: 'text', text: 'neutral:calc_tool:retry-ref' }],
+        isError: false,
+        timestamp: 2,
+      })
+      await h.handlers.get('turn_start')({}, h.ctx)
+      const r1b = await h.reg
+        .streamSimple(
+          h.model,
+          { messages: [h.sysWithTools, ...convertToLlm(h.sm.buildSessionContext().messages)] },
+          { sessionId: h.piSid },
+        )
+        .result()
+      assert.equal(r1b.stopReason, 'error')
+      const toolSid = h.runtime.conversations.get(h.piSid)?.verifiedToolSnapshot?.acpSessionId
+      assert.ok(toolSid)
+
+      throwNextAppend = true
+      assert.throws(
+        () => h.handlers.get('agent_settled')({ aborted: false }, h.ctx),
+        /transient recovery-ref append failure/,
+      )
+      assert.equal(
+        h.sm.getEntries().filter((e) => e.type === 'custom' && e.customType === 'pi-agy-recovery-ref').length,
+        0,
+      )
+      assert.equal(h.runtime.publishedCheckpointAcpIds.has(toolSid), false)
+
+      await h.handlers.get('agent_settled')({ aborted: false }, h.ctx)
+      const refsAfterRetry = h.sm
+        .getEntries()
+        .filter((e) => e.type === 'custom' && e.customType === 'pi-agy-recovery-ref')
+      assert.equal(refsAfterRetry.length, 1)
+      assert.equal(refsAfterRetry[0].data.acpSessionId, toolSid)
+      assert.equal(h.runtime.publishedCheckpointAcpIds.has(toolSid), true)
+
+      await h.handlers.get('agent_settled')({ aborted: false }, h.ctx)
+      assert.equal(
+        h.sm.getEntries().filter((e) => e.type === 'custom' && e.customType === 'pi-agy-recovery-ref').length,
+        1,
+      )
+    } finally {
+      await h.cleanup()
+    }
+  })
+
+  // 3. Equivalent persisted entry already on branch (alreadyOnBranch=true, lastPersistedCheckpoint empty)
+  //    retires verifiedToolSnapshot and cleans oldToolSid without calling appendEntry.
+  await t.test('equivalent persisted entry retires tool proof without appendEntry', async (subT) => {
+    let appendCalls = 0
+    const h = setupHarness(subT, 'pi-ext-367-9-equiv-', (sm, customType, data) => {
+      appendCalls++
+      sm.appendCustomEntry(customType, data)
+    })
+    try {
+      await h.handlers.get('session_start')({ reason: 'startup' }, h.ctx)
+      h.sm.appendMessage(makeUserMsg('INPLACE_CALL calc_tool {"value":"equiv-cp"}\nSTOP cancelled', 1))
+      await h.handlers.get('before_agent_start')({}, h.ctx)
+      const r1a = await h.reg
+        .streamSimple(
+          h.model,
+          { messages: [h.sysWithTools, ...convertToLlm(h.sm.buildSessionContext().messages)] },
+          { sessionId: h.piSid },
+        )
+        .result()
+      const tc1 = r1a.content.find((b) => b.type === 'toolCall')
+      assert.ok(tc1)
+      h.sm.appendMessage(r1a)
+      h.sm.appendMessage({
+        role: 'toolResult',
+        toolCallId: tc1.id,
+        toolName: tc1.name,
+        content: [{ type: 'text', text: 'neutral:calc_tool:equiv-cp' }],
+        isError: false,
+        timestamp: 2,
+      })
+      await h.handlers.get('turn_start')({}, h.ctx)
+      const r1b = await h.reg
+        .streamSimple(
+          h.model,
+          { messages: [h.sysWithTools, ...convertToLlm(h.sm.buildSessionContext().messages)] },
+          { sessionId: h.piSid },
+        )
+        .result()
+      assert.equal(r1b.stopReason, 'error')
+      const toolSid = h.runtime.conversations.get(h.piSid)?.verifiedToolSnapshot?.acpSessionId
+      assert.ok(toolSid)
+
+      h.sm.appendMessage(makeUserMsg('SAY clean-equiv', 3))
+      await h.handlers.get('turn_start')({}, h.ctx)
+      const r2 = await h.reg
+        .streamSimple(
+          h.model,
+          { messages: [h.sysWithTools, ...convertToLlm(h.sm.buildSessionContext().messages)] },
+          { sessionId: h.piSid },
+        )
+        .result()
+      assert.equal(r2.stopReason, 'stop')
+      h.sm.appendMessage(r2)
+      const cleanSid = h.runtime.conversations.get(h.piSid)?.lastCleanCheckpoint?.acpSessionId
+      assert.ok(cleanSid)
+
+      const { inspectCommittedBranch } = await import('../src/branch.ts')
+      const inspPre = inspectCommittedBranch(h.sm, provider)
+      h.runtime.syncBranchState(h.piSid, inspPre.state)
+      const preCp = h.runtime.captureCheckpoint(h.piSid, inspPre.anchorEvidence)
+      assert.ok(preCp)
+      assert.equal(h.runtime.conversations.get(h.piSid)?.verifiedToolSnapshot?.acpSessionId, toolSid)
+      h.sm.appendCustomEntry('pi-agy-checkpoint', preCp)
+
+      await h.handlers.get('agent_settled')({ aborted: false }, h.ctx)
+      assert.equal(appendCalls, 0, 'equivalent persisted entry must not call appendEntry again')
+      assert.equal(h.runtime.conversations.get(h.piSid)?.verifiedToolSnapshot, undefined)
+      assert.equal(existsSync(join(h.home, 'agy', 'conversations', `${toolSid}.db`)), false)
+      assert.equal(h.runtime.publishedCheckpointAcpIds.has(cleanSid), true)
+    } finally {
+      await h.cleanup()
+    }
+  })
 })

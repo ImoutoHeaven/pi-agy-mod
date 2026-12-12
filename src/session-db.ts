@@ -1029,6 +1029,14 @@ function extractFailureFacts(input: FailureClassifyInput) {
         const s = v.trim().slice(0, 64)
         statuses.push(s)
         snippets.push(`status:${s}`)
+      } else if (
+        k === 'status' &&
+        typeof v === 'number' &&
+        Number.isSafeInteger(v) &&
+        v >= 100 &&
+        v <= 599
+      ) {
+        numericCodes.push(v)
       }
     }
     if (typeof node.reason === 'string' && node.reason.trim().length > 0) {

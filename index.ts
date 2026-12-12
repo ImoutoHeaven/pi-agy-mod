@@ -571,20 +571,23 @@ export default function (
       ) {
         const cp = current.captureCheckpoint(sid, inspection.anchorEvidence)
         const anchorId = inspection.anchorEvidence.anchorEntryId
-        if (cp !== undefined) capturedClean = true
-        const alreadyOnBranch =
-          cp !== undefined &&
-          inspection.candidates.some(
+        if (cp !== undefined) {
+          const alreadyOnBranch = inspection.candidates.some(
             (existing) =>
               existing.anchorEntryId === anchorId &&
               checkpointDedupKey(existing, existing.anchorEntryId) ===
                 checkpointDedupKey(cp, anchorId),
           )
-        if (cp !== undefined && !alreadyOnBranch) {
           const marker = `${cp.acpSessionId}:${cp.lastStepIdx}:${cp.lastGenMetaIdx}:${cp.lastExecMetaIdx}:${cp.anchorEntryId ?? ''}`
-          if (lastPersistedCheckpoint.get(sid) !== marker) {
+          if (alreadyOnBranch || lastPersistedCheckpoint.get(sid) === marker) {
+            capturedClean = true
             lastPersistedCheckpoint.set(sid, marker)
+            current.confirmCheckpointPublished?.(sid, cp)
+          } else {
             pi.appendEntry(CHECKPOINT_ENTRY_TYPE, cp)
+            capturedClean = true
+            lastPersistedCheckpoint.set(sid, marker)
+            current.confirmCheckpointPublished?.(sid, cp)
             inspectionCacheBySession.delete(sid)
             const updated = inspectSessionBranch(sid, ctx?.sessionManager)
             current.syncBranchState(sid, updated.state)
@@ -599,18 +602,20 @@ export default function (
         inspection.toolAnchors.length > 0
       ) {
         const ref = current.captureRecoveryRef(sid, inspection)
-        const alreadyOnBranch =
-          ref !== undefined &&
-          inspection.recoveryRefs.some(
+        if (ref !== undefined) {
+          const alreadyOnBranch = inspection.recoveryRefs.some(
             (existing) =>
               checkpointDedupKey(existing, existing.anchorEntryId) ===
               checkpointDedupKey(ref, ref.anchorEntryId),
           )
-        if (ref !== undefined && !alreadyOnBranch) {
           const marker = checkpointDedupKey(ref, ref.anchorEntryId)
-          if (lastPersistedRecoveryRef.get(sid) !== marker) {
+          if (alreadyOnBranch || lastPersistedRecoveryRef.get(sid) === marker) {
             lastPersistedRecoveryRef.set(sid, marker)
+            current.confirmRecoveryRefPublished?.(sid, ref)
+          } else {
             pi.appendEntry(RECOVERY_REF_ENTRY_TYPE, ref)
+            lastPersistedRecoveryRef.set(sid, marker)
+            current.confirmRecoveryRefPublished?.(sid, ref)
             inspectionCacheBySession.delete(sid)
             const updated = inspectSessionBranch(sid, ctx?.sessionManager)
             current.syncBranchState(sid, updated.state)

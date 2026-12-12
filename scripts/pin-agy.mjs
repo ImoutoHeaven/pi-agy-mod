@@ -4,15 +4,26 @@ import {
   chmodSync,
   copyFileSync,
   existsSync,
+  lstatSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
+  renameSync,
+  rmdirSync,
   rmSync,
   statSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { unsupportedAgyVersionMessage } from '../src/agy-version.mjs'
+
+function assertSupportedAgyVersion(version, binary) {
+  const message = unsupportedAgyVersionMessage(version, binary)
+  if (message !== undefined) throw new Error(message)
+}
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(__dirname, '..')
@@ -58,6 +69,26 @@ function readAgyVersion(binary) {
   return firstLine
 }
 
+function assertNotSameFile(sourceAgy, agyDest) {
+  if (!existsSync(agyDest)) return
+  const srcReal = realpathSync(sourceAgy)
+  const destReal = realpathSync(agyDest)
+  const sameReal =
+    process.platform === 'win32'
+      ? srcReal.toLowerCase() === destReal.toLowerCase()
+      : srcReal === destReal
+  const srcStat = statSync(srcReal, { bigint: true })
+  const destStat = statSync(destReal, { bigint: true })
+  const sameInode =
+    srcStat.ino !== 0n &&
+    destStat.ino !== 0n &&
+    srcStat.dev === destStat.dev &&
+    srcStat.ino === destStat.ino
+  if (sameReal || sameInode) {
+    throw new Error(`Refusing to pin agy.exe onto itself: ${sourceAgy} -> ${agyDest}`)
+  }
+}
+
 function isDoorstopStale(dllPath) {
   if (!existsSync(dllPath)) return true
   const dllMtime = statSync(dllPath).mtimeMs
@@ -75,7 +106,13 @@ function isDoorstopStale(dllPath) {
 function main() {
   const opts = parseArgs(process.argv.slice(2))
   const sourceAgy = findSourceAgy(opts.source)
-  readAgyVersion(sourceAgy)
+  const destDir = opts.dest
+    ? resolve(opts.dest)
+    : join(repoRoot, 'vendor', 'agy')
+  const agyDest = join(destDir, 'agy.exe')
+
+  assertNotSameFile(sourceAgy, agyDest)
+  assertSupportedAgyVersion(readAgyVersion(sourceAgy), sourceAgy)
 
   const dllSrc = join(repoRoot, 'agy-doorstop', 'dist', 'dbghelp.dll')
   if (isDoorstopStale(dllSrc)) {
@@ -84,69 +121,175 @@ function main() {
     })
   }
 
-  const destDir = opts.dest
-    ? resolve(opts.dest)
-    : join(repoRoot, 'vendor', 'agy')
   const modsSrcDir = join(repoRoot, 'agy-mods')
   const modsDestDir = join(destDir, 'agy-mods')
 
-  mkdirSync(modsDestDir, { recursive: true })
-
-  const agyDest = join(destDir, 'agy.exe')
-  if (existsSync(agyDest)) {
-    chmodSync(agyDest, 0o644)
-  }
-  copyFileSync(sourceAgy, agyDest)
-  copyFileSync(dllSrc, join(destDir, 'dbghelp.dll'))
-
+  mkdirSync(dirname(destDir), { recursive: true })
+  const stageDir = mkdtempSync(join(dirname(destDir), '.pin-agy-stage-'))
+  const stageAgy = join(stageDir, 'agy.exe')
+  const stageDll = join(stageDir, 'dbghelp.dll')
+  const stageModsDir = join(stageDir, 'agy-mods')
   const enabledModNames = []
   const sourceModFiles = new Set()
-  for (const entry of readdirSync(modsSrcDir).sort()) {
-    if (!entry.endsWith('.json')) continue
-    sourceModFiles.add(entry)
-    const src = join(modsSrcDir, entry)
-    copyFileSync(src, join(modsDestDir, entry))
-    const parsed = JSON.parse(readFileSync(src, 'utf8'))
-    if (parsed.enabled !== false && typeof parsed.name === 'string') {
-      enabledModNames.push(parsed.name)
+  let pinnedVersion = ''
+  let logText = ''
+  let preserveStageOnRollbackFailure = false
+
+  try {
+    mkdirSync(stageModsDir, { recursive: true })
+    copyFileSync(sourceAgy, stageAgy)
+    copyFileSync(dllSrc, stageDll)
+
+    for (const entry of readdirSync(modsSrcDir).sort()) {
+      if (!entry.endsWith('.json')) continue
+      sourceModFiles.add(entry)
+      const src = join(modsSrcDir, entry)
+      copyFileSync(src, join(stageModsDir, entry))
+      const parsed = JSON.parse(readFileSync(src, 'utf8'))
+      if (parsed.enabled !== false && typeof parsed.name === 'string') {
+        enabledModNames.push(parsed.name)
+      }
     }
-  }
-  for (const entry of readdirSync(modsDestDir)) {
-    if (entry.endsWith('.json') && !sourceModFiles.has(entry)) {
-      rmSync(join(modsDestDir, entry), { force: true })
+
+    // Smoke in a private sibling staging dir before touching deployed files.
+    chmodSync(stageAgy, 0o444)
+
+    const stageLogPath = join(stageModsDir, 'doorstop.log')
+    pinnedVersion = execFileSync(stageAgy, ['--version'], {
+      encoding: 'utf8',
+      timeout: 30_000,
+      env: { ...process.env, AGY_DOORSTOP_LOG: '1', AGY_DOORSTOP_DISABLE: '0' },
+    }).trim()
+
+    if (!pinnedVersion) {
+      throw new Error('Pinned agy.exe --version returned empty output')
     }
-  }
+    assertSupportedAgyVersion(pinnedVersion, stageAgy)
+    if (!existsSync(stageLogPath)) {
+      throw new Error(`Doorstop log was not created at ${stageLogPath}`)
+    }
 
-  // Mark pinned agy.exe read-only as defense-in-depth against self-update overwrites.
-  chmodSync(agyDest, 0o444)
+    logText = readFileSync(stageLogPath, 'utf8')
+    const errorLines = logText
+      .split(/\r?\n/)
+      .filter((line) => line.includes('[ERROR]'))
+    if (errorLines.length > 0) {
+      throw new Error(`Doorstop reported errors:\n${errorLines.join('\n')}`)
+    }
 
-  const logPath = join(modsDestDir, 'doorstop.log')
-  rmSync(logPath, { force: true })
+    for (const name of enabledModNames) {
+      if (!logText.includes(`[OK] ${name} `)) {
+        throw new Error(`Expected [OK] for mod "${name}" in ${stageLogPath}, got:\n${logText}`)
+      }
+    }
 
-  const pinnedVersion = execFileSync(agyDest, ['--version'], {
-    encoding: 'utf8',
-    timeout: 30_000,
-    env: { ...process.env, AGY_DOORSTOP_LOG: '1', AGY_DOORSTOP_DISABLE: '0' },
-  }).trim()
+    const createdDestDir = !existsSync(destDir)
+    const createdModsDir = !existsSync(modsDestDir)
+    mkdirSync(modsDestDir, { recursive: true })
 
-  if (!pinnedVersion) {
-    throw new Error('Pinned agy.exe --version returned empty output')
-  }
-  if (!existsSync(logPath)) {
-    throw new Error(`Doorstop log was not created at ${logPath}`)
-  }
+    const backupDir = join(stageDir, '.backup')
+    const backups = []
+    const installed = []
 
-  const logText = readFileSync(logPath, 'utf8')
-  const errorLines = logText
-    .split(/\r?\n/)
-    .filter((line) => line.includes('[ERROR]'))
-  if (errorLines.length > 0) {
-    throw new Error(`Doorstop reported errors:\n${errorLines.join('\n')}`)
-  }
+    const backupTarget = (target, backup) => {
+      const st = lstatSync(target, { throwIfNoEntry: false })
+      if (st === undefined) return
+      if (!st.isFile()) {
+        throw new Error(`Refusing to overwrite non-regular target: ${target}`)
+      }
+      const mode = st.mode & 0o777
+      if ((mode & 0o200) === 0) chmodSync(target, 0o644)
+      try {
+        mkdirSync(dirname(backup), { recursive: true })
+        renameSync(target, backup)
+      } catch (err) {
+        if ((mode & 0o200) === 0) chmodSync(target, mode)
+        throw err
+      }
+      backups.push({ target, backup, mode })
+    }
 
-  for (const name of enabledModNames) {
-    if (!logText.includes(`[OK] ${name} `)) {
-      throw new Error(`Expected [OK] for mod "${name}" in ${logPath}, got:\n${logText}`)
+    const commitFile = (src, target, backup, finalMode) => {
+      backupTarget(target, backup)
+      renameSync(src, target)
+      installed.push(target)
+      if (finalMode !== undefined) chmodSync(target, finalMode)
+    }
+
+    try {
+      commitFile(stageAgy, agyDest, join(backupDir, 'agy.exe'), 0o444)
+      commitFile(stageDll, join(destDir, 'dbghelp.dll'), join(backupDir, 'dbghelp.dll'))
+      for (const entry of readdirSync(stageModsDir)) {
+        commitFile(
+          join(stageModsDir, entry),
+          join(modsDestDir, entry),
+          join(backupDir, 'agy-mods', entry),
+        )
+      }
+      for (const entry of readdirSync(modsDestDir)) {
+        if (entry.endsWith('.json') && !sourceModFiles.has(entry)) {
+          const stalePath = join(modsDestDir, entry)
+          if (lstatSync(stalePath, { throwIfNoEntry: false })?.isFile()) {
+            backupTarget(stalePath, join(backupDir, 'agy-mods', entry))
+          }
+        }
+      }
+    } catch (installErr) {
+      const rollbackErrors = []
+      const failedTargets = new Set()
+      for (const target of installed.reverse()) {
+        try {
+          const st = lstatSync(target, { throwIfNoEntry: false })
+          if (st?.isFile()) {
+            if ((st.mode & 0o200) === 0) chmodSync(target, 0o644)
+            rmSync(target, { force: true })
+          }
+        } catch (err) {
+          failedTargets.add(target)
+          rollbackErrors.push(`${target}: ${err instanceof Error ? err.message : String(err)}`)
+        }
+      }
+      for (const { target, backup, mode } of backups.reverse()) {
+        if (failedTargets.has(target)) continue
+        try {
+          renameSync(backup, target)
+          chmodSync(target, mode)
+        } catch (err) {
+          rollbackErrors.push(
+            `${target} (backup preserved at ${backup}): ${err instanceof Error ? err.message : String(err)}`,
+          )
+        }
+      }
+      if (rollbackErrors.length === 0) {
+        if (
+          createdModsDir &&
+          lstatSync(modsDestDir, { throwIfNoEntry: false })?.isDirectory() &&
+          readdirSync(modsDestDir).length === 0
+        ) {
+          rmdirSync(modsDestDir)
+        }
+        if (
+          createdDestDir &&
+          lstatSync(destDir, { throwIfNoEntry: false })?.isDirectory() &&
+          readdirSync(destDir).length === 0
+        ) {
+          rmdirSync(destDir)
+        }
+        throw installErr
+      }
+      preserveStageOnRollbackFailure = true
+      throw new Error(
+        `Install failed (${installErr instanceof Error ? installErr.message : String(installErr)}) and rollback was incomplete; backups preserved in ${backupDir}:\n${rollbackErrors.join('\n')}`,
+        { cause: installErr },
+      )
+    }
+  } finally {
+    if (!preserveStageOnRollbackFailure) {
+      const st = lstatSync(stageAgy, { throwIfNoEntry: false })
+      if (st?.isFile() && (st.mode & 0o200) === 0) {
+        chmodSync(stageAgy, 0o644)
+      }
+      rmSync(stageDir, { recursive: true, force: true })
     }
   }
 

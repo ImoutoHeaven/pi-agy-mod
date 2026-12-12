@@ -33,6 +33,8 @@ export interface ParkedCall {
   readonly id: string
   readonly name: string
   readonly arguments: Record<string, unknown>
+  readonly wireName?: string
+  readonly wireArguments?: Record<string, unknown>
   readonly result: Deferred<BridgeToolResult>
 }
 
@@ -635,6 +637,8 @@ export class AcpTurn {
     name: string,
     args: Record<string, unknown>,
     signal?: AbortSignal,
+    wireName?: string,
+    wireArguments?: Record<string, unknown>,
   ): Promise<BridgeToolResult> {
     if (this.terminal !== undefined) {
       if (this.terminal.kind !== 'cancelled') this.outOfOrderObserved = true
@@ -663,6 +667,12 @@ export class AcpTurn {
       id,
       name,
       arguments: args,
+      ...(wireName !== undefined
+        ? {
+            wireName,
+            wireArguments: wireArguments ?? {},
+          }
+        : {}),
       result: deferred<BridgeToolResult>(),
     }
     this.parked.set(id, call)

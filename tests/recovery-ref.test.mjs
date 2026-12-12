@@ -1599,14 +1599,26 @@ test('strict verified_tool_snapshot rejects reasoning/branch edits and supersede
     true,
   )
 
-  // Now captureCheckpoint actually publishes clean checkpoint -> clears verifiedToolSnapshot & removes uncheckpointed unpubToolSid DB.
+  // Capture alone does not drop verifiedToolSnapshot before actual append confirmation;
+  // confirmCheckpointPublished (post-append commit) clears it and removes uncheckpointed unpubToolSid DB.
   const captured = rt2.captureCheckpoint(piSid2)
   assert.ok(captured)
+  assert.equal(
+    rt2.conversations.get(piSid2)?.verifiedToolSnapshot?.acpSessionId,
+    unpubToolSid,
+    'captureCheckpoint alone must not drop verifiedToolSnapshot before append confirmation',
+  )
+  assert.equal(
+    existsSync(join(h.home, 'agy', 'conversations', `${unpubToolSid}.db`)),
+    true,
+  )
+  sm2.appendCustomEntry(CHECKPOINT_ENTRY_TYPE, captured)
+  rt2.confirmCheckpointPublished(piSid2, captured)
   assert.equal(rt2.conversations.get(piSid2)?.verifiedToolSnapshot, undefined)
   assert.equal(
     existsSync(join(h.home, 'agy', 'conversations', `${unpubToolSid}.db`)),
     false,
-    'captureCheckpoint must clean uncheckpointed superseded tool snapshot DB',
+    'confirmCheckpointPublished after append must clean uncheckpointed superseded tool snapshot DB',
   )
 
   // 3. System change full session/new preserves ALREADY-PUBLISHED recovery-ref artifacts while clearing in-memory verifiedToolSnapshot.
@@ -1622,6 +1634,7 @@ test('strict verified_tool_snapshot rejects reasoning/branch edits and supersede
   const pubRef = rt3.captureRecoveryRef(piSid3, insp3)
   assert.ok(pubRef)
   sm3.appendCustomEntry(RECOVERY_REF_ENTRY_TYPE, pubRef)
+  rt3.confirmRecoveryRefPublished(piSid3, pubRef)
   rt3.syncBranchState(piSid3, inspectCommittedBranch(sm3, PROVIDER).state)
 
   for await (const _ch of rt3.stream({
@@ -1903,4 +1916,432 @@ test('revalidates nonempty base boundary/digest under exclusive ownership after 
     false,
   )
   await hValidRestart.agentRuntime.dispose()
+})
+
+test('dynamic call_tool wire proof preserves outer call_tool in SQLite 15/132 while Pi sees unwrapped tool and verifies cleanly', async (t) => {
+  // 1. Abnormal settle (17+error) after INPLACE_CALL call_tool {"name":"echo","arguments":{"value":"x"}}
+  //    proves wire call_tool in SQLite while Pi sees unwrapped echo, writes pi-agy-recovery-ref, and forks cleanly on restart.
+  const h1 = await createRecoveryHarness(t, { toolNames: ['echo', 'ninechars'] })
+  await h1.session.prompt(
+    'INPLACE_CALL call_tool {"name":"echo","arguments":{"value":"x"}}\nSTEP 17 UNAVAILABLE (code 503): err after call_tool\nSTOP end_turn',
+  )
+  assert.equal(h1.extensionErrors.length, 0)
+  assert.equal(h1.toolExecCounts.get('echo'), 1)
+  assert.equal(h1.toolExecCounts.get('call_tool'), undefined)
+
+  const sm1 = h1.session.sessionManager
+  const entries1 = sm1.getEntries()
+  const assistantTool = entries1.find(
+    (e) =>
+      e.type === 'message' &&
+      e.message.role === 'assistant' &&
+      e.message.content.some((b) => b.type === 'toolCall'),
+  )
+  assert.equal(
+    assistantTool?.message.content.find((b) => b.type === 'toolCall')?.name,
+    'echo',
+  )
+  const refs1 = entries1.filter(
+    (e) => e.type === 'custom' && e.customType === RECOVERY_REF_ENTRY_TYPE,
+  )
+  assert.equal(refs1.length, 1, 'dynamic call_tool batch must prove SQLite wire and emit recovery-ref')
+  const parsedRef = parseSessionRecoveryRef(refs1[0].data)
+  assert.ok(parsedRef)
+  assert.equal(parsedRef.coveredCount, 3)
+
+  const sid1 = h1.acpTrace.opens[0].sessionId
+  const sessionFile = sm1.getSessionFile()
+  assert.ok(sessionFile)
+  await h1.agentRuntime.dispose()
+
+  const reopenedSm = SessionManager.open(sessionFile, h1.sessionDir)
+  const h2 = await createRecoveryHarness(t, {
+    home: h1.home,
+    agentDir: h1.agentDir,
+    sessionDir: h1.sessionDir,
+    workDir: h1.workDir,
+    toolNames: ['echo', 'ninechars'],
+    sessionManager: reopenedSm,
+    sessionStartEvent: { type: 'session_start', reason: 'resume' },
+  })
+  await h2.session.prompt('SAY recovered-wire')
+  assert.equal(h2.toolExecCounts.get('echo'), undefined)
+  assert.deepEqual(
+    h2.acpTrace.opens.map((o) => o.method),
+    ['session/fork', 'session/resume'],
+  )
+  assert.equal(h2.acpTrace.opens[0].sourceSessionId, sid1)
+  assert.equal(
+    h2.acpTrace.prompts[0].text.includes('<conversation_history>'),
+    false,
+  )
+  assert.equal(
+    reopenedSm
+      .getEntries()
+      .filter((e) => e.type === 'custom' && e.customType === CHECKPOINT_ENTRY_TYPE)
+      .length,
+    1,
+  )
+  await h2.agentRuntime.dispose()
+
+  // 2. Clean completion after dynamic call_tool writes clean pi-agy-checkpoint and reuses live_fast.
+  const hClean = await createRecoveryHarness(t, { toolNames: ['echo'] })
+  await hClean.session.prompt(
+    'INPLACE_CALL call_tool {"name":"echo","arguments":{"value":"clean"}}\nSAY clean-wire',
+  )
+  assert.equal(hClean.toolExecCounts.get('echo'), 1)
+  assert.equal(
+    hClean.session.sessionManager
+      .getEntries()
+      .filter((e) => e.type === 'custom' && e.customType === CHECKPOINT_ENTRY_TYPE)
+      .length,
+    1,
+    'clean completion after dynamic call_tool must prove batch and write clean checkpoint',
+  )
+  await hClean.session.prompt('SAY follow-up-live')
+  assert.equal(hClean.acpTrace.opens.length, 1, 'must reuse live session after clean call_tool turn')
+  await hClean.agentRuntime.dispose()
+
+  // 3. Negative control A: Pi-level name/arg matching rejects mutated unwrapped tool name before delivery.
+  const hPiMismatch = await createRecoveryHarness(t, { toolNames: ['echo', 'ninechars'] })
+  const rtPi = new AntigravityRuntime({
+    config: {
+      home: hPiMismatch.home,
+      command: fakeAgy,
+      provider: PROVIDER,
+      displayName: 'Antigravity',
+      requireDoorstop: false,
+      maxLiveSessions: 2,
+      idleSessionTtlMs: 60_000,
+      turnInactivityTimeoutMs: 10_000,
+      parkSettleMs: 50,
+      longDecodeContinuations: 1,
+      defaultEffort: 'medium',
+      steerAckTimeoutMs: 5_000,
+    },
+    spawnAcp: hPiMismatch.spawnTracedFakeAcp,
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+    log: { info: () => {}, warn: () => {} },
+    onModelsChanged: () => {},
+  })
+  t.after(async () => {
+    await rtPi.dispose()
+  })
+  const toolsSchema = [
+    {
+      name: 'echo',
+      description: 'echo',
+      parameters: { type: 'object', properties: { value: { type: 'string' } }, required: ['value'] },
+    },
+    {
+      name: 'ninechars',
+      description: 'ninechars',
+      parameters: { type: 'object', properties: { value: { type: 'string' } }, required: ['value'] },
+    },
+  ]
+  let offeredCall
+  for await (const ch of rtPi.stream({
+    model: 'gemini-4-argon',
+    sessionId: 's-pi-mismatch',
+    tools: toolsSchema,
+    messages: [
+      {
+        id: 'u1',
+        role: 'user',
+        content: [{ type: 'text', text: 'INPLACE_CALL call_tool {"name":"echo","arguments":{"value":"x"}}\nSAY ok' }],
+      },
+    ],
+  })) {
+    if (ch.type === 'block-end' && ch.block.type === 'tool-call') offeredCall = ch.block
+  }
+  assert.ok(offeredCall)
+  assert.equal(offeredCall.name, 'echo')
+  hPiMismatch.acpTrace.opens.length = 0
+  for await (const _ch of rtPi.stream({
+    model: 'gemini-4-argon',
+    sessionId: 's-pi-mismatch',
+    tools: toolsSchema,
+    messages: [
+      {
+        id: 'u1',
+        role: 'user',
+        content: [{ type: 'text', text: 'INPLACE_CALL call_tool {"name":"echo","arguments":{"value":"x"}}\nSAY ok' }],
+      },
+      {
+        id: 'a1',
+        role: 'assistant',
+        source: { kind: 'model', provider: PROVIDER },
+        content: [
+          {
+            type: 'tool-call',
+            id: offeredCall.id,
+            name: 'ninechars',
+            arguments: offeredCall.arguments,
+          },
+        ],
+      },
+      {
+        id: 't1',
+        role: 'tool',
+        toolCallId: offeredCall.id,
+        isError: false,
+        content: [{ type: 'text', text: 'neutral:echo:x' }],
+      },
+    ],
+  })) {
+    // drain
+  }
+  assert.equal(
+    hPiMismatch.acpTrace.opens[0]?.method,
+    'session/new',
+    'Pi-level name mismatch must abandon call_tool parked handoff and never deliver',
+  )
+  await hPiMismatch.agentRuntime.dispose()
+
+  // 4. Negative control B: SQLite wire proof rejects step 15/132 tampering from call_tool to direct tool name.
+  const hSqlTamper = await createRecoveryHarness(t, {
+    toolNames: ['echo', 'ninechars'],
+    onToolExecute: async (_name, params, st) => {
+      if (params.value === 'tamper-wire') {
+        const sid = st.acpTrace.opens[0]?.sessionId
+        assert.ok(sid)
+        const db = new DatabaseSync(join(st.home, 'agy', 'conversations', `${sid}.db`))
+        try {
+          // Replace 9-byte 'call_tool' with 9-byte 'ninechars' in step 15 planner toolCall (valid protobuf length, wrong wire name).
+          const row = db
+            .prepare('SELECT idx, step_payload FROM steps WHERE step_type = 15 ORDER BY idx DESC LIMIT 1')
+            .get()
+          assert.ok(row)
+          const patched = Buffer.from(
+            Buffer.from(row.step_payload).toString('latin1').replaceAll('call_tool', 'ninechars'),
+            'latin1',
+          )
+          db.prepare('UPDATE steps SET step_payload = ? WHERE idx = ?').run(patched, row.idx)
+        } finally {
+          db.close()
+        }
+      }
+    },
+  })
+  await hSqlTamper.session.prompt(
+    'INPLACE_CALL call_tool {"name":"ninechars","arguments":{"value":"tamper-wire"}}\nSTEP 17 UNAVAILABLE (code 503): err\nSTOP end_turn',
+  )
+  assert.equal(
+    hSqlTamper.session.sessionManager
+      .getEntries()
+      .filter((e) => e.type === 'custom' && e.customType === RECOVERY_REF_ENTRY_TYPE)
+      .length,
+    0,
+    'tampered SQLite wire name must fail proof and write zero recovery-refs',
+  )
+})
+
+test('#367.8: clean publication rejects truncated DB or replaced valid sidecar before supersession and retains usable tool ref', async (t) => {
+  const runScenario = async (corruptMode) => {
+    const h = await createRecoveryHarness(t)
+    const sm = SessionManager.create(h.workDir, h.sessionDir)
+    const piSid = sm.getSessionId()
+    const handlers = new Map()
+    const registrations = []
+    let runtime
+
+    agyExtension(
+      {
+        registerProvider(_name, def) {
+          registrations.push(def)
+        },
+        registerCommand() {},
+        on(event, handler) {
+          handlers.set(event, handler)
+        },
+        appendEntry(customType, data) {
+          sm.appendCustomEntry(customType, data)
+        },
+      },
+      {
+        requireDoorstop: false,
+        runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+        spawnAcp: h.spawnTracedFakeAcp,
+        createRuntime: (runtimeHost) => {
+          runtime = new AntigravityRuntime(runtimeHost)
+          return runtime
+        },
+      },
+    )
+
+    const ctx = {
+      sessionManager: sm,
+      hasUI: false,
+      model: { provider: PROVIDER, id: 'gemini-4-argon', name: 'Gemini 4 Argon' },
+      ui: { setStatus() {}, notify() {} },
+    }
+    t.after(async () => {
+      await handlers.get('session_shutdown')?.({}, ctx)
+    })
+
+    const model = {
+      id: 'gemini-4-argon',
+      name: 'Gemini 4 Argon',
+      api: 'antigravity-acp',
+      provider: PROVIDER,
+      baseUrl: 'acp://local',
+      reasoning: true,
+      input: ['text'],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 1_000_000,
+      maxTokens: 65536,
+    }
+    const sysWithTools = {
+      role: 'system',
+      content: 'System prompt.',
+      toolsAdded: [
+        {
+          name: 'calc_tool',
+          description: 'Neutral test tool calc_tool',
+          parameters: {
+            type: 'object',
+            properties: { value: { type: 'string' } },
+            required: ['value'],
+            additionalProperties: false,
+          },
+        },
+      ],
+      timestamp: 0,
+    }
+
+    await handlers.get('session_start')({ reason: 'startup' }, ctx)
+
+    // Turn 1: deliver tool batch and settle abnormally -> promotes verifiedToolSnapshot on toolSid.
+    sm.appendMessage({
+      role: 'user',
+      content: [{ type: 'text', text: 'INPLACE_CALL calc_tool {"value":"keep-ref"}\nSTOP cancelled' }],
+      timestamp: Date.now(),
+    })
+    await handlers.get('before_agent_start')({}, ctx)
+    const r1a = await registrations[0]
+      .streamSimple(
+        model,
+        { messages: [sysWithTools, ...convertToLlm(sm.buildSessionContext().messages)] },
+        { sessionId: piSid },
+      )
+      .result()
+    const toolCall = r1a.content.find((b) => b.type === 'toolCall')
+    assert.ok(toolCall)
+    sm.appendMessage(r1a)
+    sm.appendMessage({
+      role: 'toolResult',
+      toolCallId: toolCall.id,
+      toolName: toolCall.name,
+      content: [{ type: 'text', text: 'neutral:calc_tool:keep-ref' }],
+      isError: false,
+      timestamp: Date.now(),
+    })
+    await handlers.get('turn_start')({}, ctx)
+    const r1b = await registrations[0]
+      .streamSimple(
+        model,
+        { messages: [sysWithTools, ...convertToLlm(sm.buildSessionContext().messages)] },
+        { sessionId: piSid },
+      )
+      .result()
+    assert.equal(r1b.stopReason, 'error')
+    const toolSid = runtime.conversations.get(piSid)?.verifiedToolSnapshot?.acpSessionId
+    assert.ok(toolSid)
+
+    // Turn 2: fork toolSid into cleanSid and complete cleanly -> binds lastCleanCheckpoint(cleanSid)
+    // while keeping verifiedToolSnapshot(toolSid) until clean publication succeeds.
+    sm.appendMessage({
+      role: 'user',
+      content: [{ type: 'text', text: 'SAY clean-turn-2' }],
+      timestamp: Date.now(),
+    })
+    await handlers.get('turn_start')({}, ctx)
+    const r2 = await registrations[0]
+      .streamSimple(
+        model,
+        { messages: [sysWithTools, ...convertToLlm(sm.buildSessionContext().messages)] },
+        { sessionId: piSid },
+      )
+      .result()
+    assert.equal(r2.stopReason, 'stop')
+    sm.appendMessage(r2)
+
+    const cleanSid = runtime.conversations.get(piSid)?.lastCleanCheckpoint?.acpSessionId
+    assert.ok(cleanSid)
+    assert.notEqual(cleanSid, toolSid)
+
+    // Mutate cleanSid artifacts AFTER turn 2 succeeded and BEFORE agent_settled runs.
+    if (corruptMode === 'truncate_db') {
+      const db = new DatabaseSync(join(h.home, 'agy', 'conversations', `${cleanSid}.db`))
+      try {
+        db.exec('DELETE FROM steps WHERE idx = (SELECT MAX(idx) FROM steps)')
+      } finally {
+        db.close()
+      }
+    } else {
+      writeFileSync(
+        join(h.home, 'agy', 'conversations', `${cleanSid}.tools.json`),
+        JSON.stringify([
+          {
+            name: 'other_valid_tool',
+            description: 'Different valid tool list',
+            parameters: { type: 'object', properties: {} },
+          },
+        ]),
+      )
+    }
+
+    await handlers.get('agent_settled')({ aborted: false }, ctx)
+
+    const entries = sm.getEntries()
+    assert.equal(
+      entries.filter((e) => e.type === 'custom' && e.customType === CHECKPOINT_ENTRY_TYPE).length,
+      0,
+      `${corruptMode}: dead clean checkpoint must not be published`,
+    )
+    assert.equal(
+      runtime.publishedCheckpointAcpIds.has(cleanSid),
+      false,
+      `${corruptMode}: dead cleanSid must not be marked published`,
+    )
+    assert.equal(
+      runtime.conversations.get(piSid)?.verifiedToolSnapshot?.acpSessionId,
+      toolSid,
+      `${corruptMode}: usable verifiedToolSnapshot must be retained when clean publication fails`,
+    )
+    assert.equal(
+      existsSync(join(h.home, 'agy', 'conversations', `${toolSid}.db`)),
+      true,
+      `${corruptMode}: retained tool proof DB must remain on disk`,
+    )
+    const refEntries = entries.filter(
+      (e) => e.type === 'custom' && e.customType === RECOVERY_REF_ENTRY_TYPE,
+    )
+    assert.equal(refEntries.length, 1, `${corruptMode}: must publish retained tool recovery-ref`)
+    assert.equal(parseSessionRecoveryRef(refEntries[0].data)?.acpSessionId, toolSid)
+
+    // After restart/reset, Turn 3 recovers from persisted toolSid recovery-ref via fork, never dead cleanSid.
+    await runtime.resetConversation(piSid, { preserveArtifacts: true })
+    await handlers.get('session_start')({ reason: 'resume' }, ctx)
+    sm.appendMessage({
+      role: 'user',
+      content: [{ type: 'text', text: 'SAY recover-from-tool-ref' }],
+      timestamp: Date.now(),
+    })
+    await handlers.get('turn_start')({}, ctx)
+    h.acpTrace.opens.length = 0
+    const r3 = await registrations[0]
+      .streamSimple(
+        model,
+        { messages: [sysWithTools, ...convertToLlm(sm.buildSessionContext().messages)] },
+        { sessionId: piSid },
+      )
+      .result()
+    assert.equal(r3.stopReason, 'stop')
+    assert.equal(h.acpTrace.opens[0]?.method, 'session/fork')
+    assert.equal(h.acpTrace.opens[0]?.sourceSessionId, toolSid)
+  }
+
+  await runScenario('truncate_db')
+  await runScenario('replace_sidecar_valid_list')
 })

@@ -378,6 +378,68 @@ test('matchParkedToolDelivery validates call IDs, names, canonical arguments, or
     matchParkedToolDelivery([u1, a1, tr1, tr2, tr2], 1, expected, provider),
     undefined,
   )
+
+  // Rejects unapproved text or image blocks on the parked assistant even when calls match.
+  assert.equal(
+    matchParkedToolDelivery(
+      [u1, { ...a1, content: [{ type: 'text', text: 'added' }, ...a1.content] }, tr1, tr2],
+      1,
+      expected,
+      provider,
+    ),
+    undefined,
+  )
+  assert.equal(
+    matchParkedToolDelivery(
+      [u1, { ...a1, content: [...a1.content, img('QUJD')] }, tr1, tr2],
+      1,
+      expected,
+      provider,
+    ),
+    undefined,
+  )
+
+  // Matches published visible blocks (ignoring reasoning, allowing canonical JSON args) and rejects edits/removals/reordering.
+  const published = [{ type: 'text', text: 'Checking' }, ...a1.content]
+  assert.ok(
+    matchParkedToolDelivery(
+      [u1, { ...a1, content: [{ type: 'reasoning', text: 'thought' }, { type: 'text', text: 'Checking' }, ...a1.content] }, tr1, tr2],
+      1,
+      expected,
+      provider,
+      published,
+    ),
+  )
+  assert.equal(
+    matchParkedToolDelivery(
+      [u1, { ...a1, content: [{ type: 'text', text: 'Edited' }, ...a1.content] }, tr1, tr2],
+      1,
+      expected,
+      provider,
+      published,
+    ),
+    undefined,
+  )
+  assert.equal(
+    matchParkedToolDelivery(
+      [u1, { ...a1, content: [...a1.content, { type: 'text', text: 'Checking' }] }, tr1, tr2],
+      1,
+      expected,
+      provider,
+      published,
+    ),
+    undefined,
+  )
+  assert.equal(
+    matchParkedToolDelivery(
+      [u1, a1, tr1, tr2],
+      1,
+      expected,
+      provider,
+      published,
+    ),
+    undefined,
+  )
 })
 
 test('renderTranscript escapes historical attribute and boundary collisions without mangling normal code or live user input', () => {

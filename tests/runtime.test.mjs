@@ -27,7 +27,9 @@ import { AcpProcess } from '../src/acp-process.ts'
 import { inspectCommittedBranch } from '../src/branch.ts'
 import { CONTEXT_WINDOW_1M, DEFAULT_CONFIG } from '../src/config.ts'
 import {
+  BranchPayloadHasher,
   computeBranchPayloadDigest,
+  computeCheckpointProjectionDigest,
   EMPTY_INPUT_CONTINUATION,
   messagePrefixKey,
   prefixContentKey,
@@ -52,7 +54,7 @@ import {
   removeSessionArtifacts,
 } from '../src/session-db.ts'
 import { AcpTurn, pumpStep, settleSegment } from '../src/turn.ts'
-import { digest } from '../src/util.ts'
+import { digest, KeyedMutex } from '../src/util.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
 const fakeAgy = join(here, 'fake-agy.mjs')
@@ -198,6 +200,629 @@ test('warmup discovers models, efforts, tier and caches catalog.json', async (t)
   assert.ok(runtime.catalog.list().length > 0)
   assert.equal(runtime.status().contextWindow, CONTEXT_WINDOW_1M)
   assert.equal(runtime.status().liveSessions, 0)
+  assert.equal(runtime.process, undefined)
+  assert.equal(runtime.sweeper, undefined)
+})
+
+test('ensureProcess & warmup lifecycle: stops child on post-start errors/failures, stops sweeper, preserves warmupPromise on caller abort, and cleans only owned claims', async (t) => {
+  // Helper creating runtime with tracked spawned child processes.
+  const makeTracked = (overrides = {}) => {
+    const home = mkdtempSync(join(tmpdir(), 'pi-agy-proc-life-'))
+    const spawned = []
+    const runtime = new AntigravityRuntime({
+      config: {
+        ...DEFAULT_CONFIG,
+        command: fakeAgy,
+        home,
+        requireDoorstop: false,
+        parkSettleMs: 30,
+        keepAliveMs: 500,
+        ...overrides.config,
+      },
+      spawnAcp: (argv, cwd) => {
+        const child = spawn(process.execPath, [argv[0], ...argv.slice(1)], {
+          cwd,
+          env: { ...process.env, ...overrides.env },
+          stdio: ['pipe', 'pipe', 'pipe'],
+        })
+        let stderr = ''
+        child.stderr.on('data', (d) => {
+          stderr += d
+        })
+        const exited = new Promise((resolve) =>
+          child.on('exit', (code, signal) => resolve({ code, signal })),
+        )
+        spawned.push({ exited, get killed() { return child.killed } })
+        return {
+          stdin: child.stdin,
+          stdout: child.stdout,
+          exited,
+          terminate: () => child.kill(),
+          stderrTail: () => stderr,
+        }
+      },
+      runCommand: async (argv) => ({
+        code: 0,
+        stdout: argv.includes('--version') ? '1.5.29\n' : '{}',
+        stderr: '',
+      }),
+      log: { info: () => {}, warn: () => {} },
+      onModelsChanged: overrides.onModelsChanged ?? (() => {}),
+    })
+    t.after(async () => {
+      await runtime.dispose()
+      rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    })
+    return { runtime, home, spawned }
+  }
+
+  // 1a. ensureProcess stops child and does not orphan it when ACP agentInfo.version is too old.
+  {
+    const { runtime, spawned } = makeTracked({ env: { FAKE_AGY_VERSION: '1.5.28' } })
+    await assert.rejects(
+      () =>
+        collect(
+          runtime.stream({
+            model: 'gemini-4-argon',
+            sessionId: 'S-OLD-AGENTINFO',
+            system: 'Sys.',
+            messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+          }),
+        ),
+      (err) => err?.code === 'PROVIDER_ERROR',
+    )
+    assert.equal(spawned.length, 1)
+    await spawned[0].exited
+    assert.equal(runtime.process, undefined)
+    assert.equal(runtime.startingProc, undefined)
+    assert.equal(runtime.sweeper, undefined)
+    assert.equal(runtime.status().state, 'error')
+    assert.match(runtime.status().error ?? '', /too old/i)
+  }
+
+  // 1b. ensureProcess stops child and does not orphan it when onModelsChanged throws post-start.
+  {
+    const { runtime, spawned } = makeTracked({
+      env: { FAKE_AGY_IMAGE: '0' },
+      onModelsChanged: () => {
+        throw new Error('onModelsChanged exploded')
+      },
+    })
+    await assert.rejects(
+      () =>
+        collect(
+          runtime.stream({
+            model: 'gemini-4-argon',
+            sessionId: 'S-MODELS-THROW',
+            system: 'Sys.',
+            messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+          }),
+        ),
+      (err) => err?.code === 'PROVIDER_ERROR',
+    )
+    assert.equal(spawned.length, 1)
+    await spawned[0].exited
+    assert.equal(runtime.process, undefined)
+    assert.equal(runtime.startingProc, undefined)
+    assert.equal(runtime.sweeper, undefined)
+    assert.equal(runtime.status().state, 'error')
+    assert.match(runtime.status().error ?? '', /onModelsChanged exploded/)
+  }
+
+  // 1c. openSessionWithTenant cleans up SID, claim, tenant, and unprotected DB if onModelsChanged throws
+  //     or triggers abort during post-open catalog.observe, and skips observe when disposed/dead.
+  {
+    const { runtime, home } = makeTracked({
+      onModelsChanged: () => {
+        throw new Error('post-open onModelsChanged exploded')
+      },
+    })
+    let openedSid1
+    const origNew = AcpProcess.prototype.newSession
+    const newHook = t.mock.method(AcpProcess.prototype, 'newSession', async function (...args) {
+      const res = await origNew.apply(this, args)
+      openedSid1 = res.sessionId
+      return res
+    })
+    try {
+      await assert.rejects(
+        () =>
+          collect(
+            runtime.stream({
+              model: 'gemini-4-argon',
+              sessionId: 'S-OPEN-OBS-THROW',
+              system: 'Sys.',
+              tools: [{ name: 'bash', description: 'cmd', parameters: { type: 'object' } }],
+              messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+            }),
+          ),
+        (err) => err?.code === 'PROVIDER_ERROR',
+      )
+      assert.ok(openedSid1)
+      assert.equal(runtime.conversations.get('S-OPEN-OBS-THROW')?.session, undefined)
+      assert.equal(runtime.tenants.size, 0)
+      assert.equal(runtime.claimedByProc.size, 0)
+      assert.equal(hasAnyLiveSessionOwner(home, openedSid1), false)
+      assert.equal(existsSync(join(home, 'agy', 'conversations', `${openedSid1}.db`)), false)
+    } finally {
+      newHook.mock.restore()
+    }
+
+    // Post-callback revalidation catches synchronous abort triggered inside onModelsChanged.
+    const ac = new AbortController()
+    const { runtime: runtimeAbort, home: homeAbort } = makeTracked({
+      onModelsChanged: () => {
+        ac.abort()
+      },
+    })
+    let openedSid2
+    const newHook2 = t.mock.method(AcpProcess.prototype, 'newSession', async function (...args) {
+      const res = await origNew.apply(this, args)
+      openedSid2 = res.sessionId
+      return res
+    })
+    try {
+      const abortRes = await collect(
+        runtimeAbort.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-OPEN-OBS-ABORT',
+          system: 'Sys.',
+          signal: ac.signal,
+          tools: [{ name: 'bash', description: 'cmd', parameters: { type: 'object' } }],
+          messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        }),
+      )
+      assert.equal(abortRes.at(-1)?.reason.kind, 'aborted')
+      assert.ok(openedSid2)
+      assert.equal(runtimeAbort.conversations.get('S-OPEN-OBS-ABORT')?.session, undefined)
+      assert.equal(runtimeAbort.tenants.size, 0)
+      assert.equal(runtimeAbort.claimedByProc.size, 0)
+      assert.equal(hasAnyLiveSessionOwner(homeAbort, openedSid2), false)
+      assert.equal(existsSync(join(homeAbort, 'agy', 'conversations', `${openedSid2}.db`)), false)
+    } finally {
+      newHook2.mock.restore()
+    }
+
+    // Disposed/dead proc skips catalog.observe/onModelsChanged post-open.
+    let modelsCallsOnDispose = 0
+    const { runtime: runtimeDisposed } = makeTracked({
+      onModelsChanged: () => {
+        modelsCallsOnDispose++
+      },
+    })
+    const origOpenWithTenant = runtimeDisposed.openSessionWithTenant.bind(runtimeDisposed)
+    const disposeHook = t.mock.method(runtimeDisposed, 'openSessionWithTenant', async function (conv, proc, opts) {
+      return origOpenWithTenant(conv, proc, {
+        ...opts,
+        open: async (ctx) => {
+          const res = await opts.open(ctx)
+          void runtimeDisposed.dispose()
+          return res
+        },
+      })
+    })
+    try {
+      await assert.rejects(
+        () =>
+          collect(
+            runtimeDisposed.stream({
+              model: 'gemini-4-argon',
+              sessionId: 'S-OPEN-DISPOSE-SKIP',
+              system: 'Sys.',
+              messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+            }),
+          ),
+        (err) => err?.code === 'ABORTED' || err?.code === 'PROVIDER_ERROR',
+      )
+      assert.equal(modelsCallsOnDispose, 0, 'disposed runtime must skip catalog.observe/onModelsChanged')
+    } finally {
+      disposeHook.mock.restore()
+    }
+  }
+
+  // 2a. warmup on idle newSession failure detaches child immediately and stops sweeper.
+  {
+    const { runtime, spawned } = makeTracked()
+    const newFail = t.mock.method(AcpProcess.prototype, 'newSession', async () => {
+      throw new Error('warmup newSession boom')
+    })
+    try {
+      await assert.rejects(() => runtime.warmup({ force: true }), /warmup newSession boom/)
+    } finally {
+      newFail.mock.restore()
+    }
+    assert.equal(spawned.length, 1)
+    await spawned[0].exited
+    assert.equal(runtime.process, undefined)
+    assert.equal(runtime.sweeper, undefined)
+    assert.equal(runtime.claimedByProc.size, 0)
+  }
+
+  // 2b. warmup on idle claim failure detaches child, stops sweeper, and never deletes/cleans unowned session artifacts.
+  {
+    const { runtime, home, spawned } = makeTracked()
+    const convDir = join(home, 'agy', 'conversations')
+    mkdirSync(convDir, { recursive: true })
+    const foreignDb = join(convDir, 's-foreign-owned.db')
+    writeFileSync(foreignDb, 'keep-foreign-db')
+    assert.equal(claimLiveSession(home, 's-foreign-owned', 'aabbccddeeff0011'), true)
+
+    const newSpy = t.mock.method(AcpProcess.prototype, 'newSession', async () => ({
+      sessionId: 's-foreign-owned',
+      configOptions: [],
+    }))
+    const closeSpy = t.mock.method(AcpProcess.prototype, 'closeSession')
+    try {
+      await assert.rejects(() => runtime.warmup({ force: true }), /Could not claim session s-foreign-owned/)
+      assert.equal(closeSpy.mock.callCount(), 1, 'warmup finally must not issue extra closeSession for unowned session')
+    } finally {
+      newSpy.mock.restore()
+      closeSpy.mock.restore()
+    }
+    assert.equal(spawned.length, 1)
+    await spawned[0].exited
+    assert.equal(runtime.process, undefined)
+    assert.equal(runtime.sweeper, undefined)
+    assert.equal(existsSync(foreignDb), true, 'warmup must never remove artifacts for an unowned session')
+    assert.equal(hasAnyLiveSessionOwner(home, 's-foreign-owned'), true)
+  }
+
+  // 2c. Caller abort on warmup does NOT clear warmupPromise prematurely; joining caller shares probe,
+  //     and active stream prevents idle warmup from detaching shared proc or stopping sweeper.
+  {
+    const { runtime, spawned } = makeTracked()
+    const gate = Promise.withResolvers()
+    const entered = Promise.withResolvers()
+    const origNew = AcpProcess.prototype.newSession
+    let newCalls = 0
+    const gatedNew = t.mock.method(AcpProcess.prototype, 'newSession', async function (...args) {
+      newCalls++
+      if (newCalls === 1) {
+        entered.resolve()
+        await gate.promise
+      }
+      return origNew.apply(this, args)
+    })
+    try {
+      const ac1 = new AbortController()
+      const p1 = runtime.warmup({ force: true, signal: ac1.signal })
+      await entered.promise
+      ac1.abort(new Error('caller 1 aborted'))
+      await assert.rejects(() => p1, /caller 1 aborted/)
+      assert.ok(runtime.warmupPromise, 'warmupPromise must stay active until probe finishes')
+
+      const p2 = runtime.warmup({ force: true })
+      const pStream = collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-CONCURRENT-STREAM',
+          system: 'Sys.',
+          messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'concurrent stream' }] }],
+        }),
+      )
+      gate.resolve()
+      const [, streamRes] = await Promise.all([p2, pStream])
+      assert.equal(streamRes.at(-1)?.reason.kind, 'stop')
+      assert.equal(spawned.length, 1, 'shared warmup + stream must reuse single process')
+      assert.ok(runtime.process?.alive, 'warmup must not detach proc while stream/conversation is active')
+      assert.ok(runtime.sweeper, 'warmup must not stop sweeper while stream/conversation is active')
+      assert.equal(runtime.warmupPromise, undefined)
+    } finally {
+      gate.resolve()
+      gatedNew.mock.restore()
+    }
+  }
+
+  // 3a. #367.13: warmup respects maxLiveSessions=1 and never displaces an active stream or abandons parked tools.
+  {
+    const { runtime } = makeTracked({ config: { maxLiveSessions: 1 } })
+    const origPrompt = AcpProcess.prototype.prompt
+    const promptEntered = Promise.withResolvers()
+    const releasePrompt = Promise.withResolvers()
+    let promptGateOnce = true
+    const gatedPrompt = t.mock.method(AcpProcess.prototype, 'prompt', async function (...args) {
+      if (promptGateOnce) {
+        promptGateOnce = false
+        promptEntered.resolve()
+        await releasePrompt.promise
+      }
+      return origPrompt.apply(this, args)
+    })
+    const newSpy = t.mock.method(AcpProcess.prototype, 'newSession')
+    try {
+      const pActive = collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-WARM-ACT',
+          system: 'Sys.',
+          messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'active stream' }] }],
+        }),
+      )
+      await promptEntered.promise
+      assert.equal(newSpy.mock.callCount(), 1)
+      await assert.rejects(
+        () => runtime.warmup({ force: true }),
+        (err) => err?.code === 'RATE_LIMIT',
+      )
+      assert.equal(newSpy.mock.callCount(), 1, 'warmup must reject RATE_LIMIT before calling newSession')
+      releasePrompt.resolve()
+      const activeRes = await pActive
+      assert.equal(activeRes.at(-1)?.reason.kind, 'stop')
+    } finally {
+      releasePrompt.resolve()
+      gatedPrompt.mock.restore()
+      newSpy.mock.restore()
+    }
+
+    // Parked tool call occupies the 1 slot: warmup must fail RATE_LIMIT without abandoning parkedHandoff.
+    const tool = { name: 'bash', description: 'Run cmd.', parameters: { type: 'object' } }
+    const rPark = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-WARM-PARK',
+        system: 'Sys.',
+        tools: [tool],
+        messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'CALL bash {"cmd":"pwd"}' }] }],
+      }),
+    )
+    const tc = rPark.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    assert.ok(tc)
+    const parkConv = runtime.conversations.get('S-WARM-PARK')
+    const parkSid = parkConv.session.sessionId
+    await assert.rejects(
+      () => runtime.warmup({ force: true }),
+      (err) => err?.code === 'RATE_LIMIT',
+    )
+    assert.ok(parkConv.parkedHandoff, 'warmup must never abandon parked tools')
+    assert.equal(parkConv.session?.sessionId, parkSid)
+
+    const rDone = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-WARM-PARK',
+        system: 'Sys.',
+        tools: [tool],
+        messages: [
+          { id: 'u1', role: 'user', content: [{ type: 'text', text: 'CALL bash {"cmd":"pwd"}' }] },
+          { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tc] },
+          { id: 'tr1', role: 'tool', toolCallId: tc.id, content: [{ type: 'text', text: '/tmp' }] },
+        ],
+      }),
+    )
+    assert.equal(rDone.at(-1)?.reason.kind, 'stop')
+    assert.equal(parkConv.session?.sessionId, parkSid)
+  }
+
+  // 3b. #367.13: warmup reserves slot during newSession + closeSession under maxLiveSessions=1,
+  //     releases slot on throws, and evicts only idle sessions (preserving resumableSessions).
+  {
+    const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-warm-cap-'))
+    t.after(() => rmSync(logDir, { recursive: true, force: true }))
+    const logFile = join(logDir, 'prompts.jsonl')
+    const { runtime } = makeTracked({
+      config: { maxLiveSessions: 1 },
+      env: { FAKE_AGY_LOG: logFile },
+    })
+
+    // First, in-flight warmup blocks concurrent stream under maxLiveSessions=1, then releases on failure.
+    const origNew = AcpProcess.prototype.newSession
+    const newEntered = Promise.withResolvers()
+    const releaseNew = Promise.withResolvers()
+    let failProbe = true
+    const newGateHook = t.mock.method(AcpProcess.prototype, 'newSession', async function (...args) {
+      if (failProbe) {
+        failProbe = false
+        newEntered.resolve()
+        await releaseNew.promise
+        throw new Error('probe failed after reserving slot')
+      }
+      return origNew.apply(this, args)
+    })
+    try {
+      const pWarmFail = runtime.warmup({ force: true })
+      await newEntered.promise
+      await assert.rejects(
+        () =>
+          collect(
+            runtime.stream({
+              model: 'gemini-4-argon',
+              sessionId: 'S-WHILE-WARM',
+              system: 'Sys.',
+              messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'blocked by warmup slot' }] }],
+            }),
+          ),
+        (err) => err?.code === 'RATE_LIMIT',
+      )
+      releaseNew.resolve()
+      await assert.rejects(() => pWarmFail, /probe failed after reserving slot/)
+      assert.equal(runtime.pendingSessionSlots.size, 0)
+      assert.equal(runtime.closingSessionSlots.size, 0)
+    } finally {
+      releaseNew.resolve()
+      newGateHook.mock.restore()
+    }
+
+    // Slot was released after warmup throw: S-IDLE now runs, gets cleanly evicted by warmup, and resumes via session/resume!
+    const u1Idle = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'idle seed' }] }
+    const rIdle = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-IDLE-WARM',
+        system: 'Sys.',
+        messages: [u1Idle],
+      }),
+    )
+    const a1Idle = makeOwnAssistant('a1', rIdle)
+    const idleSid = runtime.conversations.get('S-IDLE-WARM').session.sessionId
+
+    // Delay warmup's closeSession to verify closing slot holds maxLiveSessions=1 until cleanup completes.
+    const origClose = AcpProcess.prototype.closeSession
+    const closeStarted = Promise.withResolvers()
+    const releaseClose = Promise.withResolvers()
+    let delayProbeClose = false
+    const closeGateHook = t.mock.method(AcpProcess.prototype, 'closeSession', async function (sid) {
+      if (delayProbeClose && sid !== idleSid) {
+        delayProbeClose = false
+        closeStarted.resolve()
+        await releaseClose.promise
+      }
+      return origClose.call(this, sid)
+    })
+    try {
+      const origNew2 = AcpProcess.prototype.newSession
+      const armCloseDelay = t.mock.method(AcpProcess.prototype, 'newSession', async function (...args) {
+        const res = await origNew2.apply(this, args)
+        if (res.sessionId !== idleSid) delayProbeClose = true
+        return res
+      })
+      let pWarmOk
+      try {
+        pWarmOk = runtime.warmup({ force: true })
+        await closeStarted.promise
+        await assert.rejects(
+          () =>
+            collect(
+              runtime.stream({
+                model: 'gemini-4-argon',
+                sessionId: 'S-LOAD-AFTER',
+                system: 'Sys.',
+                messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'blocked by closing warmup' }] }],
+              }),
+            ),
+          (err) => err?.code === 'RATE_LIMIT',
+        )
+        releaseClose.resolve()
+        await pWarmOk
+      } finally {
+        releaseClose.resolve()
+        armCloseDelay.mock.restore()
+      }
+    } finally {
+      closeGateHook.mock.restore()
+    }
+    assert.equal(runtime.pendingSessionSlots.size, 0)
+    assert.equal(runtime.closingSessionSlots.size, 0)
+    assert.equal(runtime.claimedByProc.size, 0)
+    assert.equal(runtime.resumableSessions.get('S-IDLE-WARM')?.snapshot.acpSessionId, idleSid)
+
+    // S-IDLE-WARM resumes without full replay after warmup evicted it.
+    const resumeRes = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-IDLE-WARM',
+        system: 'Sys.',
+        messages: [
+          u1Idle,
+          a1Idle,
+          { id: 'u2', role: 'user', content: [{ type: 'text', text: 'after warmup evict' }] },
+        ],
+      }),
+    )
+    assert.equal(resumeRes.at(-1)?.reason.kind, 'stop')
+    assert.equal(runtime.conversations.get('S-IDLE-WARM').session?.sessionId, idleSid)
+    const logs = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    assert.equal(logs.at(-1).text.includes('<conversation_history>'), false)
+  }
+
+  // 4. #400.4: dispose while --version or ensureCapacity is pending prevents prepareHome from
+  //    recreating pids/<pid> or pruning aged preserved DBs after checkpointedAcpIds clears.
+  {
+    const home = mkdtempSync(join(tmpdir(), 'pi-agy-dispose-preflight-'))
+    t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+    const convDir = join(home, 'agy', 'conversations')
+    mkdirSync(convDir, { recursive: true })
+    const agedDb = join(convDir, 's-aged-preserved.db')
+    writeFileSync(agedDb, 'preserved-aged-db')
+    const agedDate = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000)
+    utimesSync(agedDb, agedDate, agedDate)
+
+    const versionEntered = Promise.withResolvers()
+    const releaseVersion = Promise.withResolvers()
+    const spawned = []
+    const runtime = new AntigravityRuntime({
+      config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false },
+      spawnAcp: (argv, cwd) => {
+        const child = spawn(process.execPath, [argv[0], ...argv.slice(1)], {
+          cwd,
+          env: process.env,
+          stdio: ['pipe', 'pipe', 'pipe'],
+        })
+        const exited = new Promise((resolve) =>
+          child.on('exit', (code, signal) => resolve({ code, signal })),
+        )
+        spawned.push({ exited })
+        return {
+          stdin: child.stdin,
+          stdout: child.stdout,
+          exited,
+          terminate: () => child.kill(),
+          stderrTail: () => '',
+        }
+      },
+      runCommand: async (argv) => {
+        if (argv.includes('--version')) {
+          versionEntered.resolve()
+          await releaseVersion.promise
+        }
+        return { code: 0, stdout: '1.5.29\n', stderr: '' }
+      },
+      log: { info: () => {}, warn: () => {} },
+      onModelsChanged: () => {},
+    })
+    t.after(() => runtime.dispose({ preserveArtifacts: true }))
+    runtime.stageCheckpoint('S-AGED-PRESERVED', {
+      version: 1,
+      acpSessionId: 's-aged-preserved',
+      lastStepIdx: 0,
+      lastGenMetaIdx: 0,
+      lastExecMetaIdx: -1,
+      systemHash: 'h',
+      knownIds: [],
+      issuedIds: [],
+      hasHistory: false,
+    })
+    utimesSync(agedDb, agedDate, agedDate)
+
+    const pWarm = runtime.warmup({ force: true })
+    await versionEntered.promise
+    await runtime.dispose({ preserveArtifacts: true })
+    releaseVersion.resolve()
+    await assert.rejects(() => pWarm, (err) => err?.code === 'PROVIDER_ERROR')
+    assert.equal(spawned.length, 0, 'disposed runtime must not spawn ACP child')
+    assert.equal(existsSync(join(home, 'pids', String(process.pid))), false, 'prepareHome must not recreate pids/<pid> after dispose')
+    assert.equal(existsSync(agedDb), true, 'prepareHome must not prune aged preserved DB after dispose cleared checkpointedAcpIds')
+    assert.equal(runtime.pendingSessionSlots.size, 0)
+
+    // Dispose while ensureCapacity is pending must also skip ensureProcess/runCommand.
+    let runCmdCalls = 0
+    const { runtime: rCap, spawned: sCap } = makeTracked()
+    const origEnsureCap = rCap.ensureCapacity.bind(rCap)
+    const capEntered = Promise.withResolvers()
+    const releaseCap = Promise.withResolvers()
+    const capHook = t.mock.method(rCap, 'ensureCapacity', async function (k) {
+      await origEnsureCap(k)
+      capEntered.resolve()
+      await releaseCap.promise
+    })
+    const cmdSpy = t.mock.method(rCap.host, 'runCommand', async () => {
+      runCmdCalls++
+      return { code: 0, stdout: '1.5.29\n', stderr: '' }
+    })
+    try {
+      const pCapWarm = rCap.warmup({ force: true })
+      await capEntered.promise
+      await rCap.dispose({ preserveArtifacts: true })
+      releaseCap.resolve()
+      await assert.rejects(() => pCapWarm, (err) => err?.code === 'PROVIDER_ERROR')
+      assert.equal(runCmdCalls, 0, 'disposed after ensureCapacity must not invoke runPreflight/runCommand')
+      assert.equal(sCap.length, 0)
+      assert.equal(rCap.pendingSessionSlots.size, 0)
+    } finally {
+      releaseCap.resolve()
+      capHook.mock.restore()
+      cmdSpy.mock.restore()
+    }
+  }
 })
 
 test('stream handles multi-turn conversation, dynamic tool delta, and resetConversations', async (t) => {
@@ -1672,7 +2297,12 @@ test('parked tool delivery hitting 503 preserves live session for both Pi retry 
 test('hidden 429 and 503 retryDelay enforce per-model abortable cooldown without blocking other models', async (t) => {
   const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-cooldown-')), 'prompts.jsonl')
   t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
-  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+  const now = 1_000
+  const setTimeoutSpy = t.mock.method(globalThis, 'setTimeout')
+  const { runtime } = makeRuntime(t, {
+    env: { FAKE_AGY_LOG: logFile },
+    monotonicNow: () => now,
+  })
 
   await assert.rejects(
     () =>
@@ -1701,8 +2331,8 @@ test('hidden 429 and 503 retryDelay enforce per-model abortable cooldown without
     /429 RESOURCE_EXHAUSTED/,
   )
 
-  // A different model is not blocked by gemini-4-argon's cooldown.
-  const otherStart = performance.now()
+  // A different model is not blocked by gemini-4-argon's cooldown (frozen clock guarantees 250ms stays active).
+  const timerCallsBeforeOther = setTimeoutSpy.mock.calls.length
   await collect(
     runtime.stream({
       model: 'gemini-4-neon',
@@ -1713,8 +2343,9 @@ test('hidden 429 and 503 retryDelay enforce per-model abortable cooldown without
       ],
     }),
   )
-  assert.ok(
-    performance.now() - otherStart < 200,
+  assert.equal(
+    setTimeoutSpy.mock.calls.slice(timerCallsBeforeOther).some((c) => c.arguments[1] === 250),
+    false,
     'other model should not wait for gemini-4-argon cooldown',
   )
 
@@ -1735,6 +2366,7 @@ test('hidden 429 and 503 retryDelay enforce per-model abortable cooldown without
   assert.equal(abortedChunks.at(-1)?.reason.kind, 'aborted')
 
   // Next retry on the same model waits out the remaining cooldown then succeeds.
+  const timerCallsBeforeRetry = setTimeoutSpy.mock.calls.length
   const t0 = performance.now()
   await collect(
     runtime.stream({
@@ -1747,6 +2379,10 @@ test('hidden 429 and 503 retryDelay enforce per-model abortable cooldown without
     }),
   )
   assert.ok(performance.now() - t0 >= 50, 'expected cooldown wait before retry')
+  assert.ok(
+    setTimeoutSpy.mock.calls.slice(timerCallsBeforeRetry).some((c) => c.arguments[1] === 250),
+    'expected 250ms cooldown timer on same-model retry',
+  )
 
   // 503 server_unavailable with retryDelay also sets per-model cooldown.
   await assert.rejects(
@@ -10080,7 +10716,7 @@ test('CP3b #279 part4: pre-dispatch rechecks catch late update during model conf
 
     const origSetConfig = AcpProcess.prototype.setConfigOption
     let injectedLate = false
-    const cfgHook = t.mock.method(AcpProcess.prototype, 'setConfigOption', async function (sid, cfgId, val) {
+    const cfgHook = t.mock.method(AcpProcess.prototype, 'setConfigOption', async function (sid, cfgId, val, onOptions) {
       if (!injectedLate && sid === sid1 && cfgId === 'model') {
         injectedLate = true
         proc1.onNotification('session/update', {
@@ -10088,7 +10724,7 @@ test('CP3b #279 part4: pre-dispatch rechecks catch late update during model conf
           update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'LATE_DURING_CFG' } },
         })
       }
-      return origSetConfig.call(this, sid, cfgId, val)
+      return origSetConfig.call(this, sid, cfgId, val, onOptions)
     })
     const promptSpy = t.mock.method(AcpProcess.prototype, 'prompt')
     try {
@@ -10260,8 +10896,8 @@ test('CP3b r3 Neon #320: late update during/before config awaits in-flight close
     const origClose = AcpProcess.prototype.closeSession
     const origFork = AcpProcess.prototype.forkSession
     let injectedLate = false
-    const cfgHook = t.mock.method(AcpProcess.prototype, 'setConfigOption', async function (sid, cfgId, val) {
-      const res = await origSetConfig.call(this, sid, cfgId, val)
+    const cfgHook = t.mock.method(AcpProcess.prototype, 'setConfigOption', async function (sid, cfgId, val, onOptions) {
+      const res = await origSetConfig.call(this, sid, cfgId, val, onOptions)
       if (!injectedLate && sid === sid1 && cfgId === 'model') {
         injectedLate = true
         events.push('cfg:sent')
@@ -11856,22 +12492,29 @@ test('CP3b r3 (#314): non-steered parked batch followed by max_tokens continuati
     const cp = runtime.captureCheckpoint('S-PARK-MAXTOK')
     assert.ok(cp, 'non-steered parked batch + MAXTOK continuation must publish clean checkpoint')
     assert.equal(cp.lastStepIdx, postCursors.lastStepIdx)
+    assert.deepEqual(cp.issuedIds, [tc1.id])
 
-    // Next same-SID turn delta reuses the same live session without replaying history or re-running tools.
+    // Park idle session (clears conv.session and conv.snapshot), then resume same SID -> issuedIds preserved!
+    await runtime.parkOrCloseIdleSession(conv)
+
+    const msgsBeforeU2 = [...msgsAfterTool, makeOwnAssistant('a2', r1b)]
     const r2 = await collect(
       runtime.stream({
         model: 'gemini-4-argon',
         sessionId: 'S-PARK-MAXTOK',
         system: 'Sys.',
         tools,
-        messages: [...msgsAfterTool, makeOwnAssistant('a2', r1b), { id: 'u2', role: 'user', content: [{ type: 'text', text: 'after maxtok' }] }],
+        messages: [...msgsBeforeU2, { id: 'u2', role: 'user', content: [{ type: 'text', text: 'after maxtok' }] }],
       }),
     )
     assert.equal(r2.at(-1)?.reason.kind, 'stop')
     assert.equal(conv.session?.sessionId, sid)
     assert.equal(newSpy.mock.callCount(), 1)
     assert.equal(forkSpy.mock.callCount(), 0)
-    assert.equal(resumeSpy.mock.callCount(), 0)
+    assert.equal(resumeSpy.mock.callCount(), 1)
+    const cpAfterResume = runtime.captureCheckpoint('S-PARK-MAXTOK')
+    assert.ok(cpAfterResume)
+    assert.deepEqual(cpAfterResume.issuedIds, [tc1.id])
     const prompts = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
     assert.equal(prompts.at(-1).text.includes('<conversation_history>'), false)
     assert.match(prompts.at(-1).text, /after maxtok/)
@@ -12186,4 +12829,1171 @@ test('CP4 #335.2: non-clean completed paths (length/refusal/no-15) promote verif
   assert.equal(convUnp.liveDirty, true)
   assert.equal(convUnp.verifiedToolSnapshot, undefined, 'unproved 132 must never promote verifiedToolSnapshot')
   assert.equal(rUnp.captureCheckpoint('S-UNP-NC'), undefined)
+})
+
+test('issuedIds syncs to accepted snapshots across branch rollback, failed tool handoff, and full replay without inferring foreign calls', async (t) => {
+  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_REALISTIC_STEPS: '1' } })
+  const tools = [{ name: 'bash', description: 'Run', parameters: { type: 'object' } }]
+
+  // Turn 1: emits tc1 -> cp1.issuedIds = [tc1.id].
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'INPLACE_CALL bash {"cmd":"t1"}' }] }
+  const r1a = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-IDS-BRANCH', system: 'Sys.', tools, messages: [u1] }))
+  const tc1 = r1a.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  assert.ok(tc1)
+  const msgs1 = [
+    u1,
+    { id: 'a1-call', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tc1] },
+    { id: 'tr1', role: 'tool', toolCallId: tc1.id, content: [{ type: 'text', text: 'R1' }] },
+  ]
+  const r1b = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-IDS-BRANCH', system: 'Sys.', tools, messages: msgs1 }))
+  const a1 = makeOwnAssistant('a1', r1b)
+  const cp1 = captureAnchoredCheckpoint(runtime, 'S-IDS-BRANCH', msgs1, 'a1', a1)
+  assert.ok(cp1)
+  assert.deepEqual(cp1.issuedIds, [tc1.id])
+
+  // Turn 2: emits tc2 -> cp2.issuedIds = [tc1.id, tc2.id].
+  const u2 = { id: 'u2', role: 'user', content: [{ type: 'text', text: 'INPLACE_CALL bash {"cmd":"t2"}' }] }
+  const r2a = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-IDS-BRANCH', system: 'Sys.', tools, messages: [...msgs1, a1, u2] }))
+  const tc2 = r2a.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  assert.ok(tc2)
+  const msgs2 = [
+    ...msgs1,
+    a1,
+    u2,
+    { id: 'a2-call', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tc2] },
+    { id: 'tr2', role: 'tool', toolCallId: tc2.id, content: [{ type: 'text', text: 'R2' }] },
+  ]
+  const r2b = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-IDS-BRANCH', system: 'Sys.', tools, messages: msgs2 }))
+  const a2 = makeOwnAssistant('a2', r2b)
+  const cp2 = captureAnchoredCheckpoint(runtime, 'S-IDS-BRANCH', msgs2, 'a2', a2)
+  assert.ok(cp2)
+  assert.deepEqual(cp2.issuedIds, [tc1.id, tc2.id])
+
+  // Turn 3a: parks tc3, then user abandons without delivering tr3 -> abandoned tc3.id is NOT promoted.
+  const u3park = { id: 'u3park', role: 'user', content: [{ type: 'text', text: 'INPLACE_CALL bash {"cmd":"t3-abandon"}' }] }
+  const r3park = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-IDS-BRANCH', system: 'Sys.', tools, messages: [...msgs2, a2, u3park] }))
+  const tc3 = r3park.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  assert.ok(tc3)
+  const r3abandon = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-IDS-BRANCH',
+      system: 'Sys.',
+      tools,
+      messages: [...msgs2, a2, { id: 'u3alt', role: 'user', content: [{ type: 'text', text: 'override abandoned tool' }] }],
+    }),
+  )
+  assert.equal(r3abandon.at(-1)?.reason.kind, 'stop')
+  const cpAfterAbandon = runtime.captureCheckpoint('S-IDS-BRANCH')
+  assert.ok(cpAfterAbandon)
+  assert.deepEqual(cpAfterAbandon.issuedIds, [tc1.id, tc2.id], 'abandoned tc3 must not remain in issuedIds')
+
+  // Turn 4: proven 132 DONE tc4 followed by post-tool 503 promotes [tc1, tc2, tc4] in snapshot.issuedIds.
+  const u4bad = {
+    id: 'u4bad',
+    role: 'user',
+    content: [{ type: 'text', text: 'INPLACE_CALL bash {"cmd":"t4"}\nSTEP 17 UNAVAILABLE (code 503): fail\nSTOP end_turn' }],
+  }
+  const r4a = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-IDS-BRANCH', system: 'Sys.', tools, messages: [...msgs2, a2, { id: 'u3alt', role: 'user', content: [{ type: 'text', text: 'override abandoned tool' }] }, makeOwnAssistant('a3alt', r3abandon), u4bad] }))
+  const tc4 = r4a.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  assert.ok(tc4)
+  await assert.rejects(() =>
+    collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-IDS-BRANCH',
+        system: 'Sys.',
+        tools,
+        messages: [
+          ...msgs2,
+          a2,
+          { id: 'u3alt', role: 'user', content: [{ type: 'text', text: 'override abandoned tool' }] },
+          makeOwnAssistant('a3alt', r3abandon),
+          u4bad,
+          { id: 'a4-call', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tc4] },
+          { id: 'tr4', role: 'tool', toolCallId: tc4.id, content: [{ type: 'text', text: 'R4' }] },
+        ],
+      }),
+    ),
+  )
+  const conv = runtime.conversations.get('S-IDS-BRANCH')
+  assert.deepEqual(conv.snapshot?.issuedIds, [tc1.id, tc2.id, tc4.id], 'proven post-tool failure must include verified tc4 in snapshot.issuedIds')
+
+  // Branch rollback to cp1 (without resetConversation): replaces snapshot.issuedIds with cp1.issuedIds [tc1.id], dropping tc2.id and tc4.id!
+  stageAnchoredCheckpoint(runtime, 'S-IDS-BRANCH', cp1, [...msgs1, a1])
+  const rBranch = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-IDS-BRANCH',
+      system: 'Sys.',
+      tools,
+      messages: [...msgs1, a1, { id: 'ub-alt', role: 'user', content: [{ type: 'text', text: 'branch from cp1' }] }],
+    }),
+  )
+  assert.equal(rBranch.at(-1)?.reason.kind, 'stop')
+  const cpBranch = runtime.captureCheckpoint('S-IDS-BRANCH')
+  assert.ok(cpBranch)
+  assert.deepEqual(cpBranch.issuedIds, [tc1.id], 'branch rollback to cp1 must not retain discarded tc2.id')
+
+  // Full replay with foreign/replayed tool call (no matching checkpoint): clears issuedIds and never infers foreign ownership.
+  stageAnchoredCheckpoint(runtime, 'S-IDS-BRANCH', undefined, [])
+  const foreignCall = { type: 'tool-call', id: 'foreign-tc-99', name: 'bash', arguments: '{"cmd":"ext"}' }
+  const rFull = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-IDS-BRANCH',
+      system: 'Sys.',
+      tools,
+      messages: [
+        { id: 'fu1', role: 'user', content: [{ type: 'text', text: 'foreign turn' }] },
+        { id: 'fa1-call', role: 'assistant', source: { kind: 'model', provider: 'other-provider' }, content: [foreignCall] },
+        { id: 'ftr1', role: 'tool', toolCallId: 'foreign-tc-99', content: [{ type: 'text', text: 'EXT_OK' }] },
+        { id: 'fa1', role: 'assistant', source: { kind: 'model', provider: 'other-provider' }, content: [{ type: 'text', text: 'foreign done' }] },
+        { id: 'fu2', role: 'user', content: [{ type: 'text', text: 'new local turn' }] },
+      ],
+    }),
+  )
+  assert.equal(rFull.at(-1)?.reason.kind, 'stop')
+  const cpFull = runtime.captureCheckpoint('S-IDS-BRANCH')
+  assert.ok(cpFull)
+  assert.deepEqual(cpFull.issuedIds, [], 'full replay must clear prior issuedIds and never infer ownership of foreign tool calls')
+})
+
+test('CP4 #367.1: onPayload adding text or image to parked tool-calling assistant abandons handoff, replays edit or rejects unsupported image', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-onpayload-vis-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logFile = join(logDir, 'prompts.jsonl')
+
+  const piModel = {
+    id: 'gemini-4-argon',
+    provider: 'antigravity-acp',
+    api: 'antigravity-acp',
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  }
+  const piSystem = {
+    role: 'system',
+    content: 'Sys.',
+    timestamp: 0,
+    toolsAdded: [
+      {
+        name: 'bash',
+        description: 'Run',
+        parameters: { type: 'object', properties: { cmd: { type: 'string' } } },
+      },
+    ],
+  }
+  const readPrompts = () =>
+    readFileSync(logFile, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l))
+
+  // 1. Adding text in second onPayload (keeping call id/name/args fixed) abandons parked handoff and replays the edit without re-running the tool.
+  {
+    const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile, FAKE_AGY_REALISTIC_STEPS: '1' } })
+    const s1 = streamPi(runtime, piModel, {
+      messages: [
+        piSystem,
+        { role: 'user', timestamp: 1, content: [{ type: 'text', text: 'INPLACE_CALL bash {"cmd":"keep"}' }] },
+      ],
+    }, { sessionId: 'S-VIS-TEXT' })
+    for await (const _ of s1) { /* drain */ }
+    const m1 = await s1.result()
+    const tc1 = m1.content.find((b) => b.type === 'toolCall')
+    assert.ok(tc1)
+    const sidBefore = runtime.conversations.get('S-VIS-TEXT').session.sessionId
+
+    const injectText = (payload) => ({
+      ...payload,
+      messages: payload.messages.map((msg) =>
+        msg.role === 'assistant' && msg.content.some((b) => b.type === 'tool-call')
+          ? { ...msg, content: [...msg.content, { type: 'text', text: 'ONPAYLOAD_ADDED_TEXT' }] }
+          : msg,
+      ),
+    })
+    const s2 = streamPi(runtime, piModel, {
+      messages: [
+        piSystem,
+        { role: 'user', timestamp: 1, content: [{ type: 'text', text: 'INPLACE_CALL bash {"cmd":"keep"}' }] },
+        m1,
+        { role: 'toolResult', toolCallId: tc1.id, toolName: 'bash', isError: false, timestamp: 2, content: [{ type: 'text', text: 'TOOL_RES_1' }] },
+      ],
+    }, { sessionId: 'S-VIS-TEXT', onPayload: injectText })
+    for await (const _ of s2) { /* drain */ }
+    const m2 = await s2.result()
+    assert.equal(m2.stopReason, 'stop')
+    const sidAfter = runtime.conversations.get('S-VIS-TEXT').session.sessionId
+    assert.notEqual(sidAfter, sidBefore, 'added text on parked assistant must abandon live parked session')
+    assert.equal(runtime.isolatedSids.has(sidBefore), true)
+    const prompts = readPrompts()
+    assert.equal(prompts.at(-1).session, sidAfter)
+    assert.ok(prompts.at(-1).text.includes('ONPAYLOAD_ADDED_TEXT'), 'added assistant text must be replayed')
+    assert.ok(prompts.at(-1).text.includes('TOOL_RES_1'), 'tool result must be replayed once')
+
+    const s3 = streamPi(runtime, piModel, {
+      messages: [
+        piSystem,
+        { role: 'user', timestamp: 1, content: [{ type: 'text', text: 'INPLACE_CALL bash {"cmd":"keep"}' }] },
+        m1,
+        { role: 'toolResult', toolCallId: tc1.id, toolName: 'bash', isError: false, timestamp: 2, content: [{ type: 'text', text: 'TOOL_RES_1' }] },
+        m2,
+        { role: 'user', timestamp: 3, content: [{ type: 'text', text: 'SAY follow_ok' }] },
+      ],
+    }, { sessionId: 'S-VIS-TEXT', onPayload: injectText })
+    for await (const _ of s3) { /* drain */ }
+    const m3 = await s3.result()
+    assert.equal(m3.stopReason, 'stop')
+    assert.equal(runtime.conversations.get('S-VIS-TEXT').session.sessionId, sidAfter, 'subsequent turn reuses recovered session')
+  }
+
+  // 2. Adding an image in second onPayload: image-capable model replays the image; text-only model rejects with invalid_image instead of silently dropping it.
+  {
+    const imgB64 = Buffer.from('fake-png-bytes').toString('base64')
+    const injectImg = (payload) => ({
+      ...payload,
+      messages: payload.messages.map((msg) =>
+        msg.role === 'assistant'
+          ? { ...msg, content: [...msg.content, { type: 'image', data: imgB64, mimeType: 'image/png' }] }
+          : msg,
+      ),
+    })
+
+    // (a) Image-capable model replays the image.
+    const { runtime: rImg } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile, FAKE_AGY_IMAGE: '1', FAKE_AGY_REALISTIC_STEPS: '1' } })
+    const si1 = streamPi(rImg, piModel, {
+      messages: [
+        piSystem,
+        { role: 'user', timestamp: 1, content: [{ type: 'text', text: 'INPLACE_CALL bash {"cmd":"img-ok"}' }] },
+      ],
+    }, { sessionId: 'S-VIS-IMG-OK' })
+    for await (const _ of si1) { /* drain */ }
+    const mi1 = await si1.result()
+    const tci1 = mi1.content.find((b) => b.type === 'toolCall')
+    const sidImgBefore = rImg.conversations.get('S-VIS-IMG-OK').session.sessionId
+
+    const si2 = streamPi(rImg, piModel, {
+      messages: [
+        piSystem,
+        { role: 'user', timestamp: 1, content: [{ type: 'text', text: 'INPLACE_CALL bash {"cmd":"img-ok"}' }] },
+        mi1,
+        { role: 'toolResult', toolCallId: tci1.id, toolName: 'bash', isError: false, timestamp: 2, content: [{ type: 'text', text: 'IMG_OK_RES' }] },
+      ],
+    }, { sessionId: 'S-VIS-IMG-OK', onPayload: injectImg })
+    for await (const _ of si2) { /* drain */ }
+    const mi2 = await si2.result()
+    assert.equal(mi2.stopReason, 'stop')
+    assert.notEqual(rImg.conversations.get('S-VIS-IMG-OK').session.sessionId, sidImgBefore)
+    assert.equal(readPrompts().at(-1).images, 1, 'added assistant image must be replayed on image-capable model')
+
+    // (b) Image-unsupported model rejects instead of silently dropping the image.
+    const { runtime: rNoImg } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile, FAKE_AGY_IMAGE: '0', FAKE_AGY_REALISTIC_STEPS: '1' } })
+    const sn1 = streamPi(rNoImg, piModel, {
+      messages: [
+        piSystem,
+        { role: 'user', timestamp: 1, content: [{ type: 'text', text: 'INPLACE_CALL bash {"cmd":"img-no"}' }] },
+      ],
+    }, { sessionId: 'S-VIS-IMG-NO' })
+    for await (const _ of sn1) { /* drain */ }
+    const mn1 = await sn1.result()
+    const tcn1 = mn1.content.find((b) => b.type === 'toolCall')
+    const sidNoBefore = rNoImg.conversations.get('S-VIS-IMG-NO').session.sessionId
+    const promptCountBefore = readPrompts().length
+
+    const sn2 = streamPi(rNoImg, piModel, {
+      messages: [
+        piSystem,
+        { role: 'user', timestamp: 1, content: [{ type: 'text', text: 'INPLACE_CALL bash {"cmd":"img-no"}' }] },
+        mn1,
+        { role: 'toolResult', toolCallId: tcn1.id, toolName: 'bash', isError: false, timestamp: 2, content: [{ type: 'text', text: 'IMG_NO_RES' }] },
+      ],
+    }, { sessionId: 'S-VIS-IMG-NO', onPayload: injectImg })
+    for await (const _ of sn2) { /* drain */ }
+    const mn2 = await sn2.result()
+    assert.equal(mn2.stopReason, 'error')
+    assert.match(mn2.errorMessage ?? '', /unsupported image/i)
+    assert.equal(rNoImg.isolatedSids.has(sidNoBefore), true)
+    assert.equal(readPrompts().length, promptCountBefore, 'unsupported image must fail before opening/sending a new prompt')
+  }
+})
+
+test('audit #367.2: selectModelAndEffort reconciles configOptions, invalidates absent effort, verifies before prompt/release, and fake-agy drops stale values', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-agy-cfg-reconcile-'))
+  const logFile = join(dir, 'prompts.jsonl')
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+
+  // 1. A/high -> B/high when setting B resets thought_level=low must still write thought_level=high.
+  const { runtime } = makeRuntime(t, {
+    env: {
+      FAKE_AGY_LOG: logFile,
+      FAKE_AGY_REALISTIC_STEPS: '1',
+      FAKE_AGY_MODEL_SWITCH_LEVEL: 'low',
+    },
+  })
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1 argon high' }] }
+  const c1 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      reasoningEffort: 'high',
+      sessionId: 'S-CFG-RECONCILE',
+      system: 'Sys.',
+      messages: [u1],
+    }),
+  )
+  assert.equal(c1.at(-1)?.reason.kind, 'stop')
+  const a1 = makeOwnAssistant('a1', c1)
+
+  const u2 = { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2 neon high' }] }
+  const c2 = await collect(
+    runtime.stream({
+      model: 'gemini-4-neon',
+      reasoningEffort: 'high',
+      sessionId: 'S-CFG-RECONCILE',
+      system: 'Sys.',
+      messages: [u1, a1, u2],
+    }),
+  )
+  assert.equal(c2.at(-1)?.reason.kind, 'stop')
+  const prompts = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+  assert.equal(prompts.at(-1).model, 'gemini-4-neon')
+  assert.equal(prompts.at(-1).level, 'high')
+
+  // 2. fake-agy realism: without switch override, neon xhigh -> argon clamps to high (rejects xhigh), -> gpt-oss omits thought_level.
+  const { runtime: rtReal } = makeRuntime(t, { env: { FAKE_AGY_REALISTIC_STEPS: '1' } })
+  const rReal1 = await collect(
+    rtReal.stream({
+      model: 'gemini-4-neon',
+      reasoningEffort: 'xhigh',
+      sessionId: 'S-FAKE-REALISM',
+      system: 'Sys.',
+      messages: [{ id: 'ur1', role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    }),
+  )
+  assert.equal(rReal1.at(-1)?.reason.kind, 'stop')
+  const realConv = rtReal.conversations.get('S-FAKE-REALISM')
+  const realProc = realConv.session.process
+  const realSid = realConv.session.sessionId
+  const afterArgon = await realProc.setConfigOption(realSid, 'model', 'gemini-4-argon')
+  assert.equal(afterArgon.find((o) => o.id === 'thought_level')?.currentValue, 'high')
+  assert.equal(
+    afterArgon.find((o) => o.id === 'thought_level')?.options?.some((o) => o.value === 'xhigh'),
+    false,
+  )
+  await assert.rejects(
+    () => realProc.setConfigOption(realSid, 'thought_level', 'xhigh'),
+    /not offered/,
+  )
+  const afterOss = await realProc.setConfigOption(realSid, 'model', 'gpt-oss-120b-medium')
+  assert.equal(afterOss.find((o) => o.id === 'thought_level'), undefined)
+
+  // 3. Omitting thought_level on model write invalidates stale effort; silent server mismatch rejects before prompt.
+  const conv = runtime.conversations.get('S-CFG-RECONCILE')
+  const liveProc = conv.session.process
+  const sid = conv.session.sessionId
+  await liveProc.setConfigOption(sid, 'model', 'gemini-4-argon')
+  liveProc.onNotification('session/update', {
+    sessionId: sid,
+    update: {
+      sessionUpdate: 'config_option_update',
+      configOptions: await liveProc.setConfigOption(sid, 'thought_level', 'high'),
+    },
+  })
+
+  // 3. Omitting thought_level on model write invalidates stale effort; silent server mismatch rejects before prompt.
+  const origSetConfig = AcpProcess.prototype.setConfigOption
+  let promptAttempted = 0
+  const origPrompt = AcpProcess.prototype.prompt
+  const promptSpy = t.mock.method(AcpProcess.prototype, 'prompt', function (...args) {
+    promptAttempted++
+    return origPrompt.apply(this, args)
+  })
+  const mockCalls = []
+  const cfgSpy = t.mock.method(AcpProcess.prototype, 'setConfigOption', async function (targetSid, cfgId, val, onOptions) {
+    mockCalls.push([cfgId, val])
+    if (cfgId === 'model' && val === 'gemini-4-neon') {
+      const opts = [{ id: 'model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon' }] }]
+      onOptions?.(opts)
+      return opts
+    }
+    if (cfgId === 'thought_level' && val === 'high') {
+      const opts = [
+        { id: 'model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon' }] },
+        { id: 'thought_level', currentValue: 'low', options: [{ value: 'low' }, { value: 'high' }] },
+      ]
+      onOptions?.(opts)
+      return opts
+    }
+    return origSetConfig.call(this, targetSid, cfgId, val, onOptions)
+  })
+  const a2 = makeOwnAssistant('a2', c2)
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-neon',
+          reasoningEffort: 'high',
+          sessionId: 'S-CFG-RECONCILE',
+          system: 'Sys.',
+          messages: [u1, a1, u2, a2, { id: 'u3', role: 'user', content: [{ type: 'text', text: 'must not dispatch' }] }],
+        }),
+      ),
+    (err) => err?.code === 'INVALID_REQUEST',
+  )
+  assert.deepEqual(mockCalls, [['model', 'gemini-4-neon'], ['thought_level', 'high']])
+  assert.equal(promptAttempted, 0, 'mismatching config must reject before session/prompt')
+  cfgSpy.mock.restore()
+  promptSpy.mock.restore()
+
+  // 4. config_option_update reporting different model while parked abandons without releasing results.
+  const tools = [{ name: 'bash', description: 'Run', parameters: { type: 'object' } }]
+  const uPark = { id: 'upark', role: 'user', content: [{ type: 'text', text: 'INPLACE_CALL bash {"cmd":"ok"}' }] }
+  const park1 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      reasoningEffort: 'high',
+      sessionId: 'S-PARK-CFG-UPD',
+      system: 'Sys.',
+      tools,
+      messages: [uPark],
+    }),
+  )
+  const tcPark = park1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  assert.ok(tcPark)
+  const convPark = runtime.conversations.get('S-PARK-CFG-UPD')
+  const parkSid = convPark.session.sessionId
+  convPark.session.process.onNotification('session/update', {
+    sessionId: parkSid,
+    update: {
+      sessionUpdate: 'config_option_update',
+      configOptions: [
+        { id: 'model', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-argon' }, { value: 'gemini-4-neon' }] },
+        { id: 'thought_level', currentValue: 'high', options: [{ value: 'low' }, { value: 'high' }] },
+      ],
+    },
+  })
+  assert.equal(convPark.session.model, 'gemini-4-neon')
+
+  const deliverSpy = t.mock.method(AcpTurn.prototype, 'deliverToolResult')
+  const park2 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      reasoningEffort: 'high',
+      sessionId: 'S-PARK-CFG-UPD',
+      system: 'Sys.',
+      tools,
+      messages: [
+        uPark,
+        { id: 'apark', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tcPark] },
+        { id: 'trpark', role: 'tool', toolCallId: tcPark.id, toolName: 'bash', content: [{ type: 'text', text: 'PARK_DONE' }] },
+      ],
+    }),
+  )
+  assert.equal(deliverSpy.mock.callCount(), 0, 'drifted parked session must not receive tool results')
+  deliverSpy.mock.restore()
+  assert.equal(park2.at(-1)?.reason.kind, 'stop')
+  const latestLog = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).at(-1)
+  assert.equal(latestLog.model, 'gemini-4-argon')
+  assert.equal(latestLog.level, 'high')
+  assert.match(latestLog.text, /PARK_DONE/)
+})
+
+test('audit #367.3: set_config_option timeout isolates uncertain SID and preserves proven prefix for safe fork', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-agy-cfg-timeout-'))
+  const logFile = join(dir, 'prompts.jsonl')
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const { runtime } = makeRuntime(t, {
+    env: {
+      FAKE_AGY_LOG: logFile,
+      FAKE_AGY_REALISTIC_STEPS: '1',
+    },
+  })
+
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1 on argon' }] }
+  const c1 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      reasoningEffort: 'medium',
+      sessionId: 'S-CFG-TIMEOUT',
+      system: 'Sys.',
+      messages: [u1],
+    }),
+  )
+  assert.equal(c1.at(-1)?.reason.kind, 'stop')
+  const a1 = makeOwnAssistant('a1', c1)
+  const conv = runtime.conversations.get('S-CFG-TIMEOUT')
+  const sid1 = conv.session.sessionId
+  assert.equal(conv.lastCleanCheckpoint?.acpSessionId, sid1)
+
+  // Turn 2: A -> B setConfigOption actually takes effect on fake-agy, then RPC times out.
+  const origSetConfig = AcpProcess.prototype.setConfigOption
+  const cfgTimeout = t.mock.method(AcpProcess.prototype, 'setConfigOption', async function (targetSid, cfgId, val, onOptions) {
+    if (targetSid === sid1 && cfgId === 'model' && val === 'gemini-4-neon') {
+      await origSetConfig.call(this, targetSid, cfgId, val, onOptions)
+      throw new Error('session/set_config_option: no response within 60000ms')
+    }
+    return origSetConfig.call(this, targetSid, cfgId, val, onOptions)
+  })
+  const u2 = { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2 switch timeout' }] }
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-neon',
+          reasoningEffort: 'medium',
+          sessionId: 'S-CFG-TIMEOUT',
+          system: 'Sys.',
+          messages: [u1, a1, u2],
+        }),
+      ),
+    (err) => err?.code === 'TIMEOUT',
+  )
+  cfgTimeout.mock.restore()
+
+  assert.equal(runtime.isolatedSids.has(sid1), true, 'uncertain SID must be isolated on config timeout')
+  assert.equal(conv.needsRebuild, true)
+  assert.equal(conv.session, undefined)
+  assert.equal(conv.lastCleanCheckpoint?.acpSessionId, sid1, 'proven prefix checkpoint must be preserved')
+
+  // Turn 3 back on model A must fork sid1 -> sid2 (never reuse sid1 or run on B) without full replay.
+  const c3 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      reasoningEffort: 'medium',
+      sessionId: 'S-CFG-TIMEOUT',
+      system: 'Sys.',
+      messages: [u1, a1, u2],
+    }),
+  )
+  assert.equal(c3.at(-1)?.reason.kind, 'stop')
+  const sid2 = conv.session?.sessionId
+  assert.ok(sid2 && sid2 !== sid1)
+  const logEntries = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+  assert.equal(logEntries.length, 2, 'timed-out turn must not have sent prompt on sid1')
+  assert.equal(logEntries[1].session, sid2)
+  assert.equal(logEntries[1].model, 'gemini-4-argon')
+  assert.equal(logEntries[1].text.includes('<conversation_history>'), false, 'fork must preserve proven prefix without full replay')
+})
+
+test('#367.16: cold 200-checkpoint branch with 2MiB image matches lazily when newest wins and batches same-source DB checks on fallback', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'pi-agy-cost200-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+
+  const provider = 'antigravity-acp'
+  const bigB64 = Buffer.alloc(1.5 * 1024 * 1024, 0x41).toString('base64')
+  let imageReads = 0
+  const u1 = {
+    id: 'u1',
+    role: 'user',
+    content: [
+      { type: 'text', text: 'turn 1 image' },
+      {
+        type: 'image',
+        mimeType: 'image/png',
+        get data() {
+          imageReads++
+          return bigB64
+        },
+      },
+    ],
+  }
+
+  // Establish a real checkpointed DB + sidecar on disk via runtime 1.
+  const { runtime: r1 } = makeRuntime(t, { home })
+  const c1 = await collect(
+    r1.stream({ model: 'gemini-4-argon', sessionId: 'S-COST-SEED', system: 'Sys.', messages: [u1] }),
+  )
+  const a1 = makeOwnAssistant('a1', c1)
+  const cpBase = captureAnchoredCheckpoint(r1, 'S-COST-SEED', [u1], 'a1', a1)
+  assert.ok(cpBase)
+  await r1.dispose({ preserveArtifacts: true })
+
+  // Construct 200 turns + 200 anchored checkpoints with a 2MiB image at index 0.
+  const systemHash = digest('Sys.')
+  const hasher = new BranchPayloadHasher()
+  const messages = [u1, a1]
+  const sharedIds = [messagePrefixKey(u1, 0, provider, false)]
+  const confirmedOwnAt = new Set([1])
+  const strictKeys = [
+    prefixContentKey(u1, provider, 'strict'),
+    prefixContentKey(a1, provider, 'strict'),
+  ]
+  const checkpoints = [cpBase]
+
+  hasher.pushPrefixMessage(u1, provider, false)
+  sharedIds.push(messagePrefixKey(a1, 1, provider, true))
+  hasher.pushPrefixMessage(a1, provider, true)
+
+  for (let turn = 2; turn <= 200; turn++) {
+    const u = { id: `u${turn}`, role: 'user', content: [{ type: 'text', text: `turn ${turn}` }] }
+    const a = {
+      id: `a${turn}`,
+      role: 'assistant',
+      source: { kind: 'model', provider },
+      content: [{ type: 'text', text: `echo:turn ${turn}` }],
+    }
+    const anchorEntryId = `a${turn}`
+    hasher.pushPrefixMessage(u, provider, false)
+    const branchPayloadDigest = hasher.digestWithAnchor(a, provider, true)
+    const projectionDigest = computeCheckpointProjectionDigest({
+      systemHash,
+      branchPayloadDigest,
+      toolsDigest: cpBase.toolsDigest,
+      knownTools: cpBase.knownTools,
+      anchorEntryId,
+    })
+    checkpoints.push({
+      ...cpBase,
+      knownIds: [...sharedIds, messagePrefixKey(u, messages.length, provider, false)],
+      anchorEntryId,
+      projectionDigest,
+    })
+    messages.push(u, a)
+    strictKeys.push(prefixContentKey(u, provider, 'strict'), prefixContentKey(a, provider, 'strict'))
+    sharedIds.push(
+      messagePrefixKey(u, messages.length - 2, provider, false),
+      messagePrefixKey(a, messages.length - 1, provider, true),
+    )
+    confirmedOwnAt.add(messages.length - 1)
+    hasher.pushPrefixMessage(a, provider, true)
+  }
+
+  let stepScanCount = 0
+  let imageReadsAtFork = -1
+  const origPrepare = DatabaseSync.prototype.prepare
+  const prepSpy = t.mock.method(DatabaseSync.prototype, 'prepare', function (sql, ...rest) {
+    if (typeof sql === 'string' && sql.includes('FROM steps WHERE idx <= ?')) {
+      stepScanCount++
+    }
+    return origPrepare.call(this, sql, ...rest)
+  })
+  const origFork = AcpProcess.prototype.forkSession
+  const forkSpy = t.mock.method(AcpProcess.prototype, 'forkSession', function (...args) {
+    if (imageReadsAtFork < 0) imageReadsAtFork = imageReads
+    return origFork.apply(this, args)
+  })
+  const newSpy = t.mock.method(AcpProcess.prototype, 'newSession')
+
+  // 1. Cold newest-wins: matches cp200 lazily without hashing/checking cp1..cp199.
+  const newestFirst = [...checkpoints].reverse()
+  const { runtime: r2 } = makeRuntime(t, { home })
+  try {
+    r2.syncBranchState('S-COST-200', {
+      sessionId: 'S-COST-200',
+      leafId: null,
+      branchEntryIds: [],
+      committedToolCallIds: new Set(),
+      completedToolCallIds: new Set(),
+      pendingToolCallIds: new Set(),
+      projectedToolCallIds: new Set(),
+      projectedToolResultIds: new Set(),
+      projectedStrictKeys: strictKeys,
+      candidates: newestFirst,
+    })
+
+    imageReads = 0
+    imageReadsAtFork = -1
+    stepScanCount = 0
+    const res1 = await collect(
+      r2.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-COST-200',
+        system: 'Sys.',
+        messages: [...messages, { id: 'u201', role: 'user', content: [{ type: 'text', text: 'follow 201' }] }],
+      }),
+    )
+    assert.equal(res1.at(-1)?.reason.kind, 'stop')
+    assert.equal(forkSpy.mock.callCount(), 1)
+    assert.equal(newSpy.mock.callCount(), 0)
+    assert.equal(imageReadsAtFork, 1, `expected lazy newest-wins to match 2MiB image once before fork, got ${imageReadsAtFork}`)
+    assert.ok(imageReads <= 4, `expected total 2MiB image reads <=4 (not ~200x), got ${imageReads}`)
+    assert.equal(stepScanCount, 3, 'expected 1 candidate DB check + 1 fork truncate check + 1 post-open incremental check')
+  } finally {
+    await r2.dispose({ preserveArtifacts: true })
+  }
+
+  // 2. Same-source fallback: cp2..cp200 have mismatched trajectoryDigest at existing cursors; cp1 succeeds in 1 batched fallback DB scan.
+  const badDigest = `sha256:v1:${'0'.repeat(64)}`
+  const fallbackCandidates = newestFirst.map((cp, idx) =>
+    idx < newestFirst.length - 1 ? { ...cp, trajectoryDigest: badDigest } : cp,
+  )
+  const { runtime: r3 } = makeRuntime(t, { home })
+  try {
+    r3.syncBranchState('S-COST-FB', {
+      sessionId: 'S-COST-FB',
+      leafId: null,
+      branchEntryIds: [],
+      committedToolCallIds: new Set(),
+      completedToolCallIds: new Set(),
+      pendingToolCallIds: new Set(),
+      projectedToolCallIds: new Set(),
+      projectedToolResultIds: new Set(),
+      projectedStrictKeys: strictKeys,
+      candidates: fallbackCandidates,
+    })
+
+    stepScanCount = 0
+    const forkBefore = forkSpy.mock.callCount()
+    const newBefore = newSpy.mock.callCount()
+    const res2 = await collect(
+      r3.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-COST-FB',
+        system: 'Sys.',
+        messages: [...messages, { id: 'u201-fb', role: 'user', content: [{ type: 'text', text: 'follow fb' }] }],
+      }),
+    )
+    assert.equal(res2.at(-1)?.reason.kind, 'stop')
+    assert.equal(forkSpy.mock.callCount() - forkBefore, 1)
+    assert.equal(newSpy.mock.callCount() - newBefore, 0)
+    // 1 single-target scan (cp200) + 1 batched fallback scan (cp199..cp1) + 1 fork truncate scan + 1 post-open scan.
+    assert.equal(stepScanCount, 4, `expected batched fallback DB verification (4 scans), got ${stepScanCount}`)
+  } finally {
+    prepSpy.mock.restore()
+    forkSpy.mock.restore()
+    newSpy.mock.restore()
+    await r3.dispose({ preserveArtifacts: true })
+  }
+})
+
+test('KeyedMutex preserves serialized FIFO order when queued waiters abort without hanging', async () => {
+  const mutex = new KeyedMutex()
+  const order = []
+
+  const releaseA = await mutex.acquire('k')
+  order.push('A:acquired')
+
+  const acB = new AbortController()
+  const acC = new AbortController()
+  const waitB = mutex.acquire('k', acB.signal).then(
+    (rel) => {
+      order.push('B:acquired')
+      rel()
+      return 'acquired'
+    },
+    (err) => {
+      order.push('B:aborted')
+      return err?.name
+    },
+  )
+  const waitC = mutex.acquire('k', acC.signal).then((rel) => {
+    order.push('C:acquired')
+    return rel
+  })
+
+  // Pre-aborted acquire fails immediately without enqueuing or hanging.
+  await assert.rejects(
+    () => mutex.acquire('k', AbortSignal.abort()),
+    (err) => err?.name === 'AbortError',
+  )
+
+  // Aborting B while A holds the lock resolves B immediately while C remains blocked behind A.
+  acB.abort()
+  assert.equal(await waitB, 'AbortError')
+  let cResolvedEarly = false
+  void waitC.then(() => {
+    cResolvedEarly = true
+  })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(cResolvedEarly, false, 'C must stay serialized behind active holder A after B aborts')
+
+  releaseA()
+  order.push('A:released')
+  const releaseC = await waitC
+  releaseC()
+  order.push('C:released')
+
+  // Unrelated queued waiter D aborts independently while E remains serialized behind it.
+  const relHold = await mutex.acquire('k')
+  const acD = new AbortController()
+  const waitD = mutex.acquire('k', acD.signal).catch((err) => err?.name)
+  const waitE = mutex.acquire('k')
+  acD.abort()
+  assert.equal(await waitD, 'AbortError')
+  relHold()
+  const relE = await waitE
+  relE()
+
+  assert.deepEqual(order, [
+    'A:acquired',
+    'B:aborted',
+    'A:released',
+    'C:acquired',
+    'C:released',
+  ])
+  // After microtask tail cleanup drains, lock is uncontended and re-acquirable without hanging.
+  await new Promise((r) => setImmediate(r))
+  const releaseF = mutex.tryAcquire('k')
+  assert.ok(releaseF, 'mutex must be uncontended after serialized queue drains')
+  releaseF()
+})
+
+test('queued cancellation on stalled session aborts before touching conv and preserves active parked handoff', async (t) => {
+  const { runtime } = makeRuntime(t)
+  const origPrompt = AcpProcess.prototype.prompt
+  const promptEntered = Promise.withResolvers()
+  const releaseA = Promise.withResolvers()
+  let gated = true
+  const newSpy = t.mock.method(AcpProcess.prototype, 'newSession')
+  const cancelSpy = t.mock.method(AcpProcess.prototype, 'cancel')
+  t.mock.method(AcpProcess.prototype, 'prompt', async function (sid, blocks) {
+    if (gated) {
+      gated = false
+      promptEntered.resolve()
+      await releaseA.promise
+    }
+    return origPrompt.call(this, sid, blocks)
+  })
+
+  const tools = [{ name: 'bash', description: 'run', parameters: { type: 'object' } }]
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'CALL bash {"command":"pwd"}' }] }
+  const streamA = collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-QUEUE-ABORT',
+      tools,
+      messages: [u1],
+    }),
+  )
+  await promptEntered.promise
+
+  const acB = new AbortController()
+  const streamB = collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-QUEUE-ABORT',
+      tools,
+      signal: acB.signal,
+      messages: [{ id: 'u-b', role: 'user', content: [{ type: 'text', text: 'queued B' }] }],
+    }),
+  )
+  // Pre-aborted C arriving while A is stalled must also return immediately without touching conv.
+  const resC = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-QUEUE-ABORT',
+      tools,
+      signal: AbortSignal.abort(),
+      messages: [{ id: 'u-c', role: 'user', content: [{ type: 'text', text: 'pre-aborted C' }] }],
+    }),
+  )
+  assert.equal(resC.at(-1)?.reason.kind, 'aborted')
+
+  // Abort queued B while A is still stalled inside the mutex; B must resolve immediately.
+  acB.abort()
+  const resB = await Promise.race([
+    streamB,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error('queued aborted B hung waiting for stalled A')), 1500),
+    ),
+  ])
+  assert.equal(resB.at(-1)?.reason.kind, 'aborted')
+  assert.equal(cancelSpy.mock.callCount(), 0, 'aborted queued B must not cancel A')
+
+  // Now let A finish and park its tool call; A's parkedHandoff must remain intact.
+  releaseA.resolve()
+  const resA = await streamA
+  assert.equal(resA.at(-1)?.reason.kind, 'tool-calls')
+  const conv = runtime.conversations.get('S-QUEUE-ABORT')
+  assert.ok(conv?.parkedHandoff, 'A must keep parkedHandoff intact after queued B aborted')
+  const parkedSnapshotBeforeD = conv.snapshot
+  const parkedTurnBeforeD = conv.parkedHandoff.turn
+  assert.equal(parkedTurnBeforeD.isActive, true)
+
+  // Regression (#400.3): abort microtask firing between mutex.acquire resolving and stream resuming
+  // must return aborted without entering finally cleanup on A's conversation.
+  const acD = new AbortController()
+  const origAcquire = runtime.mutex.acquire.bind(runtime.mutex)
+  const acqSpy = t.mock.method(runtime.mutex, 'acquire', async (k, sig) => {
+    const release = await origAcquire(k, sig)
+    queueMicrotask(() => acD.abort())
+    return release
+  })
+  let resD
+  try {
+    resD = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-QUEUE-ABORT',
+        tools,
+        signal: acD.signal,
+        messages: [{ id: 'u-d', role: 'user', content: [{ type: 'text', text: 'microtask aborted D' }] }],
+      }),
+    )
+  } finally {
+    acqSpy.mock.restore()
+  }
+  assert.equal(resD.at(-1)?.reason.kind, 'aborted')
+  assert.equal(cancelSpy.mock.callCount(), 0, 'microtask-aborted D must not cancel A')
+  assert.ok(conv.parkedHandoff, 'microtask-aborted D must not clear A parkedHandoff')
+  assert.equal(conv.parkedHandoff.turn, parkedTurnBeforeD)
+  assert.equal(parkedTurnBeforeD.isActive, true)
+  assert.equal(conv.snapshot, parkedSnapshotBeforeD, 'microtask-aborted D must not clear A snapshot')
+
+  const tc = resA.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  assert.ok(tc)
+  const turn2 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-QUEUE-ABORT',
+      tools,
+      messages: [
+        u1,
+        { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tc] },
+        { id: 'tr1', role: 'tool', toolCallId: tc.id, content: [{ type: 'text', text: '/tmp/ok' }] },
+      ],
+    }),
+  )
+  assert.equal(turn2.at(-1)?.reason.kind, 'stop')
+  assert.equal(newSpy.mock.callCount(), 1, 'Turn 2 must deliver into A parked handoff without rebuild')
+})
+
+test('CP5 r2 #400.1: same-chunk config_option_update preserves wire order over awaited set_config_option and throwing onModelsChanged keeps reconciled session fields', async (t) => {
+  const { PassThrough, Writable } = await import('node:stream')
+  const home = mkdtempSync(join(tmpdir(), 'pi-agy-wire-cfg-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+
+  const makeOpts = (modelVal, levelVal, extraModels = []) => [
+    {
+      id: 'model',
+      category: 'model',
+      type: 'select',
+      currentValue: modelVal,
+      options: [
+        { value: 'gemini-4-argon', name: 'Gemini 4 Argon' },
+        { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+        { value: 'gemini-4-carbon', name: 'Gemini 4 Carbon' },
+        ...extraModels,
+      ],
+    },
+    {
+      id: 'thought_level',
+      category: 'thought_level',
+      type: 'select',
+      currentValue: levelVal,
+      options: [
+        { value: 'low', name: 'Low' },
+        { value: 'medium', name: 'Medium' },
+        { value: 'high', name: 'High' },
+      ],
+    },
+  ]
+
+  let mode = 'normal'
+  let throwOnModelsChanged = false
+  let currentModel = 'gemini-4-argon'
+  let currentLevel = 'high'
+  const prompted = []
+  const configWrites = []
+  const runtime = new AntigravityRuntime({
+    config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false },
+    spawnAcp: () => {
+      const stdout = new PassThrough()
+      const exited = Promise.withResolvers()
+      const write = (payload) => stdout.write(`${JSON.stringify(payload)}\n`)
+      const stdin = new Writable({
+        write(chunk, _enc, done) {
+          for (const line of String(chunk).split('\n').filter(Boolean)) {
+            const req = JSON.parse(line)
+            if (req.method === 'initialize') {
+              write({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1 } })
+            } else if (req.method === 'session/new') {
+              currentModel = 'gemini-4-argon'
+              currentLevel = 'high'
+              write({
+                jsonrpc: '2.0',
+                id: req.id,
+                result: { sessionId: 's-wire-cfg', configOptions: makeOpts(currentModel, currentLevel) },
+              })
+            } else if (req.method === 'session/set_config_option') {
+              const cfgId = req.params.configId
+              const val = req.params.value
+              configWrites.push([cfgId, val])
+              if (cfgId === 'model') currentModel = val
+              if (cfgId === 'thought_level') currentLevel = val
+              if (mode === 'result_then_update_same_chunk' && cfgId === 'model' && val === 'gemini-4-neon') {
+                currentModel = 'gemini-4-carbon'
+                const resLine = JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: req.id,
+                  result: { configOptions: makeOpts('gemini-4-neon', 'high') },
+                })
+                const updLine = JSON.stringify({
+                  jsonrpc: '2.0',
+                  method: 'session/update',
+                  params: {
+                    sessionId: req.params.sessionId,
+                    update: {
+                      sessionUpdate: 'config_option_update',
+                      configOptions: makeOpts('gemini-4-carbon', 'high'),
+                    },
+                  },
+                })
+                // Single stdout chunk: response(B/high) followed by notification(C/high).
+                stdout.write(`${resLine}\n${updLine}\n`)
+              } else if (mode === 'update_then_result_same_chunk' && cfgId === 'model' && val === 'gemini-4-neon') {
+                currentModel = 'gemini-4-neon'
+                const updLine = JSON.stringify({
+                  jsonrpc: '2.0',
+                  method: 'session/update',
+                  params: {
+                    sessionId: req.params.sessionId,
+                    update: {
+                      sessionUpdate: 'config_option_update',
+                      configOptions: makeOpts('gemini-4-carbon', 'high'),
+                    },
+                  },
+                })
+                const resLine = JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: req.id,
+                  result: { configOptions: makeOpts('gemini-4-neon', 'high') },
+                })
+                stdout.write(`${updLine}\n${resLine}\n`)
+              } else if (mode === 'new_model_catalog_change' && cfgId === 'model') {
+                write({
+                  jsonrpc: '2.0',
+                  id: req.id,
+                  result: {
+                    configOptions: makeOpts(currentModel, currentLevel, [
+                      { value: 'gemini-4-extra', name: 'Gemini 4 Extra' },
+                    ]),
+                  },
+                })
+              } else {
+                write({
+                  jsonrpc: '2.0',
+                  id: req.id,
+                  result: { configOptions: makeOpts(currentModel, currentLevel) },
+                })
+              }
+            } else if (req.method === 'session/prompt') {
+              prompted.push({ model: currentModel, level: currentLevel })
+              write({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: req.params.sessionId,
+                  update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `ok:${currentModel}` } },
+                },
+              })
+              write({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } })
+            } else if (req.method === 'session/close') {
+              write({ jsonrpc: '2.0', id: req.id, result: {} })
+            }
+          }
+          done()
+        },
+      })
+      return {
+        stdin,
+        stdout,
+        exited: exited.promise,
+        stderrTail: () => '',
+        terminate: () => exited.resolve({ code: 0, signal: null }),
+      }
+    },
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+    log: { info() {}, warn() {} },
+    onModelsChanged() {
+      if (throwOnModelsChanged) throw new Error('onModelsChanged observer failure')
+    },
+  })
+  t.after(async () => {
+    await runtime.dispose()
+  })
+
+  // 1. Baseline turn on A/high.
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 't1' }] }
+  const c1 = await collect(
+    runtime.stream({ model: 'gemini-4-argon', reasoningEffort: 'high', sessionId: 'S-WIRE-CFG', system: 'Sys.', messages: [u1] }),
+  )
+  assert.equal(c1.at(-1)?.reason.kind, 'stop')
+  const conv = runtime.conversations.get('S-WIRE-CFG')
+  const a1 = makeOwnAssistant('a1', c1)
+
+  // 2. Single stdout chunk [set_config_option(B/high), config_option_update(C/high)] -> C wins, verification fails before prompt!
+  mode = 'result_then_update_same_chunk'
+  const promptsBeforeT2 = prompted.length
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-neon',
+          reasoningEffort: 'high',
+          sessionId: 'S-WIRE-CFG',
+          system: 'Sys.',
+          messages: [u1, a1, { id: 'u2', role: 'user', content: [{ type: 'text', text: 't2' }] }],
+        }),
+      ),
+    (err) => err?.code === 'INVALID_REQUEST' && /gemini-4-carbon/.test(err.message),
+  )
+  assert.equal(prompted.length, promptsBeforeT2, 'must never dispatch prompt on mismatched model C')
+  assert.equal(conv.session.model, 'gemini-4-carbon', 'older awaited write must not overwrite C with B')
+
+  // 3. Reverse wire order [config_option_update(C/high), set_config_option(B/high)] in one chunk -> B wins and succeeds!
+  mode = 'update_then_result_same_chunk'
+  const c3 = await collect(
+    runtime.stream({
+      model: 'gemini-4-neon',
+      reasoningEffort: 'high',
+      sessionId: 'S-WIRE-CFG',
+      system: 'Sys.',
+      messages: [u1, a1, { id: 'u3', role: 'user', content: [{ type: 'text', text: 't3' }] }],
+    }),
+  )
+  assert.equal(c3.at(-1)?.reason.kind, 'stop')
+  assert.equal(conv.session.model, 'gemini-4-neon')
+  assert.deepEqual(prompted.at(-1), { model: 'gemini-4-neon', level: 'high' })
+
+  // 4. Throwing onModelsChanged during A -> B write still reconciles session.model=B before throwing,
+  //    so subsequent turn back on A switches B -> A instead of skipping selection.
+  mode = 'normal'
+  const a3 = makeOwnAssistant('a3', c3)
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      reasoningEffort: 'high',
+      sessionId: 'S-WIRE-CFG',
+      system: 'Sys.',
+      messages: [u1, a1, { id: 'u3', role: 'user', content: [{ type: 'text', text: 't3' }] }, a3, { id: 'u4', role: 'user', content: [{ type: 'text', text: 't4' }] }],
+    }),
+  )
+  assert.equal(conv.session.model, 'gemini-4-argon')
+
+  mode = 'new_model_catalog_change'
+  throwOnModelsChanged = true
+  const promptsBeforeThrow = prompted.length
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-neon',
+          reasoningEffort: 'high',
+          sessionId: 'S-WIRE-CFG',
+          system: 'Sys.',
+          messages: [u1, a1, { id: 'u5', role: 'user', content: [{ type: 'text', text: 't5' }] }],
+        }),
+      ),
+    (err) => err?.code === 'PROVIDER_ERROR',
+  )
+  assert.equal(prompted.length, promptsBeforeThrow, 'throwing onModelsChanged must stop before prompt')
+  assert.equal(conv.session.model, 'gemini-4-neon', 'session.model must reflect B despite throwing onModelsChanged')
+
+  throwOnModelsChanged = false
+  mode = 'normal'
+  const writesBeforeT6 = configWrites.length
+  const c6 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      reasoningEffort: 'high',
+      sessionId: 'S-WIRE-CFG',
+      system: 'Sys.',
+      messages: [u1, a1, { id: 'u6', role: 'user', content: [{ type: 'text', text: 't6' }] }],
+    }),
+  )
+  assert.equal(c6.at(-1)?.reason.kind, 'stop')
+  assert.ok(
+    configWrites.slice(writesBeforeT6).some(([id, val]) => id === 'model' && val === 'gemini-4-argon'),
+    'subsequent A request must write model=A rather than reusing stale cached A',
+  )
+  assert.deepEqual(prompted.at(-1), { model: 'gemini-4-argon', level: 'high' })
 })

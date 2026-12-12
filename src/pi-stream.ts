@@ -22,6 +22,7 @@ import type {
   LlmErrorCode,
   RequestMessage,
   StreamChunk,
+  ToolSchema,
 } from './protocol.ts'
 import { LlmError } from './protocol.ts'
 import { mapError } from './runtime.ts'
@@ -58,7 +59,7 @@ export function requestMessages(messages: Message[]): RequestMessage[] {
                   arguments: JSON.stringify(block.arguments),
                 }
               default:
-                return block
+                return { ...block }
             }
           })
     if (message.role === 'toolResult') {
@@ -91,6 +92,34 @@ export function requestMessages(messages: Message[]): RequestMessage[] {
   })
 }
 
+function clonePayloadMessages(
+  messages: readonly RequestMessage[],
+): RequestMessage[] {
+  return messages.map((message) => {
+    const content = Array.isArray(message.content)
+      ? message.content.map((block) => ({ ...block }))
+      : message.content
+    if (message.role === 'assistant' && message.source) {
+      return {
+        ...message,
+        source: { ...message.source },
+        content,
+      }
+    }
+    return { ...message, content }
+  })
+}
+
+function clonePayloadTools(tools: readonly ToolSchema[]): ToolSchema[] {
+  return tools.map((t) => ({
+    ...t,
+    parameters:
+      t.parameters !== undefined
+        ? (JSON.parse(JSON.stringify(t.parameters)) as Record<string, unknown>)
+        : t.parameters,
+  }))
+}
+
 const SAFE_TIMESTAMP_RE = /^[0-9T:\-.Z+]{4,64}$/
 
 const PI_ERROR_MESSAGES: Record<LlmErrorCode, string> = {
@@ -114,6 +143,7 @@ const PI_ERROR_MESSAGES: Record<LlmErrorCode, string> = {
 
 const PI_KIND_MESSAGES: Partial<Record<FailureKind, string>> = {
   disposed: 'Antigravity ACP runtime is disposed.',
+  config_error: 'Antigravity ACP configuration or protocol error',
   stream_incomplete:
     'Antigravity network error: stream ended without a finish event',
   transient_not_found:
@@ -342,9 +372,15 @@ export function streamPi(
       // the original tools; passing `tools: []` explicitly disables them.
       let replacement: unknown
       if (options.onPayload !== undefined) {
+        const hookPayload: GenerateOptions = {
+          ...request,
+          messages: clonePayloadMessages(request.messages),
+          tools: clonePayloadTools(initialTools ?? []),
+        }
         inCallback = true
-        replacement = await options.onPayload(request, model)
+        replacement = await options.onPayload(hookPayload, model)
         inCallback = false
+        request = hookPayload
       }
       const candidate: unknown = replacement !== undefined ? replacement : request
       if (!isRecord(candidate)) {
@@ -388,12 +424,19 @@ export function streamPi(
       }
       request = {
         model: candidate.model,
-        messages: candidate.messages as GenerateOptions['messages'],
+        messages:
+          options.onPayload !== undefined
+            ? clonePayloadMessages(
+                candidate.messages as GenerateOptions['messages'],
+              )
+            : (candidate.messages as GenerateOptions['messages']),
         system: candidate.system,
         tools:
           candidate.tools === undefined
             ? initialTools
-            : (candidate.tools as GenerateOptions['tools']),
+            : options.onPayload !== undefined
+              ? clonePayloadTools(candidate.tools as readonly ToolSchema[])
+              : (candidate.tools as GenerateOptions['tools']),
         reasoningEffort: candidate.reasoningEffort,
         sessionId,
         signal,
