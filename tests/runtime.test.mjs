@@ -1162,7 +1162,7 @@ test('turnInactivityTimeoutMs aborts stalled prompts with TIMEOUT but pauses dur
   assert.ok(text2.includes('DONE_AFTER_WAIT'))
 })
 
-test('reused session returning -32002 before output transparently rebuilds and replays history once', async (t) => {
+test('reused session returning -32002 before output restores from checkpoint first and falls back to rebuild without checkpoint', async (t) => {
   const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-32002-')), 'prompts.jsonl')
   t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
   const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
@@ -1198,16 +1198,53 @@ test('reused session returning -32002 before output transparently rebuilds and r
     }),
   )
   assert.equal(chunks2.at(-1)?.reason.kind, 'stop')
-  assert.notEqual(runtime.conversations.get('S-STALE')?.session?.sessionId, staleSid)
+  const restoredSid = runtime.conversations.get('S-STALE')?.session?.sessionId
+  assert.notEqual(restoredSid, staleSid)
 
-  const entries = readFileSync(logFile, 'utf8')
+  let entries = readFileSync(logFile, 'utf8')
     .trim()
     .split('\n')
     .map((line) => JSON.parse(line))
-  const last = entries.at(-1)
-  assert.notEqual(last.session, staleSid)
-  assert.ok(last.text.includes('<conversation_history>'))
+  let last = entries.at(-1)
+  assert.equal(last.session, restoredSid)
+  assert.ok(!last.text.includes('<conversation_history>'))
   assert.ok(last.text.includes('turn 2 after drop'))
+
+  // Without a checkpoint, -32002 still falls back to openFreshSessionBlocks with <conversation_history>.
+  conv.lastCleanCheckpoint = undefined
+  await conv.session.process.closeSession(restoredSid)
+  const chunks3 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-STALE',
+      system: 'Sys.',
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
+        {
+          id: 'a1',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'antigravity-acp' },
+          content: [{ type: 'text', text: 'reply 1' }],
+        },
+        { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2 after drop' }] },
+        {
+          id: 'a2',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'antigravity-acp' },
+          content: [{ type: 'text', text: 'reply 2' }],
+        },
+        { id: 'u3', role: 'user', content: [{ type: 'text', text: 'turn 3 no checkpoint' }] },
+      ],
+    }),
+  )
+  assert.equal(chunks3.at(-1)?.reason.kind, 'stop')
+  entries = readFileSync(logFile, 'utf8')
+    .trim()
+    .split('\n')
+    .map((line) => JSON.parse(line))
+  last = entries.at(-1)
+  assert.ok(last.text.includes('<conversation_history>'))
+  assert.ok(last.text.includes('turn 3 no checkpoint'))
 })
 
 test('stale session returning -32002 during model switch transparently rebuilds once', async (t) => {
@@ -2698,6 +2735,7 @@ test('dispose({ preserveArtifacts: false }) defers deletion on hung stopAndWait 
           } else if (req.method === 'session/set_config_option') {
             stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { configOptions: [] } })}\n`)
           } else if (req.method === 'session/prompt') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's-hung', update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } } })}\n`)
             stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } })}\n`)
           }
         }
@@ -3402,5 +3440,610 @@ test('restoreFromCheckpoint mid-restore crash cleans forkedSid.db, dead-proc buf
     assert.equal(existsSync(join(home, 'agy', 'conversations', `${sid}.db`)), true)
     await runtime.dispose()
     assert.equal(existsSync(join(home, 'agy', 'conversations', `${sid}.db`)), false)
+  }
+})
+
+test('partial output + network step_type=17 rolls back SQLite in-place (Turn 1 and Turn 2) without session/new rebuild', async (t) => {
+  const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-rb-prompt-')), 'prompts.jsonl')
+  t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
+  const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+
+  // Turn 1 partial output + network error -> rolls back to (-1,-1,-1) with knownIds=[] and resumes in-place.
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-RB-1',
+          system: 'Sys.',
+          messages: [
+            {
+              id: 'u1',
+              role: 'user',
+              content: [
+                {
+                  type: 'text',
+                  text: [
+                    'SAY partial turn 1 answer',
+                    'STEP 15 partial-planner',
+                    'STEP 17 read tcp: connection reset by peer',
+                    'STOP end_turn',
+                  ].join('\n'),
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+    (err) => err?.code === 'TRANSPORT' && /network error/i.test(err.message),
+  )
+
+  const conv = runtime.conversations.get('S-RB-1')
+  const sid1 = conv.session.sessionId
+  assert.equal(conv.needsRebuild, false)
+  assert.deepEqual(conv.knownIds, [])
+  assert.equal(conv.failedTurn?.mode, 'prompt')
+  assert.deepEqual(conv.failedTurn?.rollbackCursors, {
+    lastStepIdx: -1,
+    lastGenMetaIdx: -1,
+    lastExecMetaIdx: -1,
+  })
+
+  // Retry Turn 1: resumes the SAME sessionId in-place after truncating DB, zero <conversation_history>.
+  const chunks1 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-RB-1',
+      system: 'Sys.',
+      messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'clean turn 1' }] }],
+    }),
+  )
+  assert.equal(chunks1.at(-1)?.reason.kind, 'stop')
+  assert.equal(conv.session.sessionId, sid1)
+  assert.equal(hasAnyLiveSessionOwner(home, sid1), true)
+  assert.equal(conv.failedTurn, undefined)
+
+  // Turn 2 partial output + EOF error -> rolls back to Turn 1's lastStepIdx and resumes in-place.
+  const turn1StepIdx = readSessionCursors(home, sid1).lastStepIdx
+  assert.ok(turn1StepIdx >= 0)
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-RB-1',
+          system: 'Sys.',
+          messages: [
+            { id: 'u1', role: 'user', content: [{ type: 'text', text: 'clean turn 1' }] },
+            {
+              id: 'a1',
+              role: 'assistant',
+              source: { kind: 'model', provider: 'antigravity-acp' },
+              content: [{ type: 'text', text: 'ok 1' }],
+            },
+            {
+              id: 'u2',
+              role: 'user',
+              content: [
+                {
+                  type: 'text',
+                  text: [
+                    'SAY half of turn 2',
+                    'STEP 15 partial-t2',
+                    'STEP 17 unexpected EOF',
+                    'STOP end_turn',
+                  ].join('\n'),
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+    (err) => err?.code === 'TRANSPORT' && /network error/i.test(err.message),
+  )
+  assert.equal(conv.needsRebuild, false)
+  assert.equal(conv.failedTurn?.rollbackCursors?.lastStepIdx, turn1StepIdx)
+
+  const chunks2 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-RB-1',
+      system: 'Sys.',
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'clean turn 1' }] },
+        {
+          id: 'a1',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'antigravity-acp' },
+          content: [{ type: 'text', text: 'ok 1' }],
+        },
+        { id: 'u2', role: 'user', content: [{ type: 'text', text: 'clean turn 2' }] },
+      ],
+    }),
+  )
+  assert.equal(chunks2.at(-1)?.reason.kind, 'stop')
+  assert.equal(conv.session.sessionId, sid1)
+
+  const entries = readFileSync(logFile, 'utf8')
+    .trim()
+    .split('\n')
+    .map((l) => JSON.parse(l))
+  assert.equal(entries.at(-1).session, sid1)
+  assert.ok(!entries.at(-1).text.includes('<conversation_history>'))
+  assert.ok(entries.at(-1).text.includes('clean turn 2'))
+})
+
+test('parked tool delivery partial output + network error rolls back to MCP_TOOL boundary and preserves mode across consecutive retries', async (t) => {
+  const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-rb-tool-')), 'prompts.jsonl')
+  t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
+  const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+  const tools = [
+    {
+      name: 'bash',
+      description: 'Run bash',
+      parameters: { type: 'object', properties: { cmd: { type: 'string' } } },
+    },
+  ]
+
+  // Turn 1a: emit tool call; fake-agy writes STEP 132 (MCP_TOOL), then after delivery writes SAY + STEP 15 + STEP 17.
+  const u1 = {
+    id: 'u1',
+    role: 'user',
+    content: [
+      {
+        type: 'text',
+        text: [
+          'CALL bash {"cmd":"ls"}',
+          'SAY partial post-tool reply',
+          'STEP 15 partial-after-tool',
+          'STEP 17 http2: client connection lost',
+          'STOP end_turn',
+        ].join('\n'),
+      },
+    ],
+  }
+  const chunks1a = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-RB-TOOL',
+      system: 'Sys.',
+      tools,
+      messages: [u1],
+    }),
+  )
+  const toolCallBlock = chunks1a.find(
+    (c) => c.type === 'block-end' && c.block.type === 'tool-call',
+  )?.block
+  assert.ok(toolCallBlock)
+
+  const conv = runtime.conversations.get('S-RB-TOOL')
+  const sid = conv.session.sessionId
+  const preDeliverStepIdx = readSessionCursors(home, sid).lastStepIdx
+
+  const msgsAfterTool = [
+    u1,
+    {
+      id: 'a1-tc',
+      role: 'assistant',
+      source: { kind: 'model', provider: 'antigravity-acp' },
+      content: [toolCallBlock],
+    },
+    {
+      id: 'tr1',
+      role: 'tool',
+      toolCallId: toolCallBlock.id,
+      toolName: 'bash',
+      content: [{ type: 'text', text: 'file1.txt' }],
+    },
+  ]
+
+  // Turn 1b: deliver tool result -> partial output + network error!
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-RB-TOOL',
+          system: 'Sys.',
+          tools,
+          messages: msgsAfterTool,
+        }),
+      ),
+    (err) => err?.code === 'TRANSPORT' && /network error/i.test(err.message),
+  )
+
+  assert.equal(conv.needsRebuild, false)
+  assert.equal(conv.failedTurn?.mode, 'parked-delivery')
+  assert.equal(conv.failedTurn?.rollbackCursors?.lastStepIdx, preDeliverStepIdx)
+
+  // Retry #1 also fails halfway through output (simulate by intercepting prompt once with STEP 17).
+  const origPrompt = AcpProcess.prototype.prompt
+  let retryCount = 0
+  const promptMock = t.mock.method(
+    AcpProcess.prototype,
+    'prompt',
+    async function (sessionId, blocks) {
+      retryCount++
+      if (retryCount === 1) {
+        return origPrompt.call(this, sessionId, [
+          {
+            type: 'text',
+            text: [
+              'SAY partial retry 1',
+              'STEP 15 partial-retry-1',
+              'STEP 17 wsarecv: connection reset',
+              'STOP end_turn',
+            ].join('\n'),
+          },
+        ])
+      }
+      return origPrompt.call(this, sessionId, blocks)
+    },
+  )
+
+  try {
+    await assert.rejects(
+      () =>
+        collect(
+          runtime.stream({
+            model: 'gemini-4-argon',
+            sessionId: 'S-RB-TOOL',
+            system: 'Sys.',
+            tools,
+            messages: msgsAfterTool,
+          }),
+        ),
+      (err) => err?.code === 'TRANSPORT',
+    )
+    // Consecutive retry failure MUST preserve mode === 'parked-delivery' and same session!
+    assert.equal(conv.session.sessionId, sid)
+    assert.equal(conv.needsRebuild, false)
+    assert.equal(conv.failedTurn?.mode, 'parked-delivery')
+    assert.ok(conv.failedTurn?.rollbackCursors !== undefined)
+
+    // Retry #2 succeeds on the SAME sessionId with RETRY_TOOL_CONTINUATION_PROMPT and zero <conversation_history>!
+    const chunksFinal = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-RB-TOOL',
+        system: 'Sys.',
+        tools,
+        messages: msgsAfterTool,
+      }),
+    )
+    assert.equal(chunksFinal.at(-1)?.reason.kind, 'stop')
+    assert.equal(conv.session.sessionId, sid)
+    assert.equal(conv.failedTurn, undefined)
+  } finally {
+    promptMock.mock.restore()
+  }
+
+  const entries = readFileSync(logFile, 'utf8')
+    .trim()
+    .split('\n')
+    .map((l) => JSON.parse(l))
+  assert.equal(entries.at(-1).session, sid)
+  assert.equal(entries.at(-1).text, 'Continue from the latest tool results.')
+})
+
+test('user follow-up after mode=prompt rollback does not drop the failed user prompt, and checkpointed/resumable/corrupt/poisoned paths behave safely', async (t) => {
+  const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-rb-edge-')), 'prompts.jsonl')
+  t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
+  const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+
+  // 1. User follow-up after mode=prompt rollback must NOT drop u2.
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-EDGE',
+      system: 'Sys.',
+      messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] }],
+    }),
+  )
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-EDGE',
+          system: 'Sys.',
+          messages: [
+            { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
+            {
+              id: 'a1',
+              role: 'assistant',
+              source: { kind: 'model', provider: 'antigravity-acp' },
+              content: [{ type: 'text', text: 'reply 1' }],
+            },
+            {
+              id: 'u2',
+              role: 'user',
+              content: [
+                {
+                  type: 'text',
+                  text: 'SAY partial\nSTEP 15 p2\nSTEP 17 unexpected EOF\nSTOP end_turn',
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+    (err) => err?.code === 'TRANSPORT',
+  )
+  // User sends follow-up u3 instead of retrying u2 directly.
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-EDGE',
+      system: 'Sys.',
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
+        {
+          id: 'a1',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'antigravity-acp' },
+          content: [{ type: 'text', text: 'reply 1' }],
+        },
+        { id: 'u2', role: 'user', content: [{ type: 'text', text: 'IMPORTANT_U2_CONTENT' }] },
+        {
+          id: 'a2-err',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'other-provider' },
+          content: [{ type: 'text', text: 'partial' }],
+        },
+        { id: 'u3', role: 'user', content: [{ type: 'text', text: 'follow-up u3' }] },
+      ],
+    }),
+  )
+  const edgeEntries = readFileSync(logFile, 'utf8')
+    .trim()
+    .split('\n')
+    .map((l) => JSON.parse(l))
+  assert.ok(edgeEntries.at(-1).text.includes('IMPORTANT_U2_CONTENT'))
+  assert.ok(edgeEntries.at(-1).text.includes('follow-up u3'))
+
+  // 2. Checkpointed session (checkpointedAcpIds.has(sid)) uses fork fallback instead of mutating original DB.
+  const convEdge = runtime.conversations.get('S-EDGE')
+  const cp = runtime.captureCheckpoint('S-EDGE')
+  assert.ok(cp)
+  const cpSid = cp.acpSessionId
+  assert.equal(runtime.checkpointedAcpIds.has(cpSid), true)
+  const cpStepBefore = readSessionCursors(home, cpSid).lastStepIdx
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-EDGE',
+          system: 'Sys.',
+          messages: [
+            { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
+            {
+              id: 'a1',
+              role: 'assistant',
+              source: { kind: 'model', provider: 'antigravity-acp' },
+              content: [{ type: 'text', text: 'reply 1' }],
+            },
+            { id: 'u2', role: 'user', content: [{ type: 'text', text: 'IMPORTANT_U2_CONTENT' }] },
+            {
+              id: 'a2-err',
+              role: 'assistant',
+              source: { kind: 'model', provider: 'other-provider' },
+              content: [{ type: 'text', text: 'partial' }],
+            },
+            { id: 'u3', role: 'user', content: [{ type: 'text', text: 'follow-up u3' }] },
+            {
+              id: 'a3',
+              role: 'assistant',
+              source: { kind: 'model', provider: 'antigravity-acp' },
+              content: [{ type: 'text', text: 'reply 3' }],
+            },
+            {
+              id: 'u4',
+              role: 'user',
+              content: [
+                {
+                  type: 'text',
+                  text: 'SAY partial u4\nSTEP 15 p4\nSTEP 17 unexpected EOF\nSTOP end_turn',
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+    (err) => err?.code === 'TRANSPORT',
+  )
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-EDGE',
+      system: 'Sys.',
+      messages: [
+        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
+        {
+          id: 'a1',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'antigravity-acp' },
+          content: [{ type: 'text', text: 'reply 1' }],
+        },
+        { id: 'u2', role: 'user', content: [{ type: 'text', text: 'IMPORTANT_U2_CONTENT' }] },
+        {
+          id: 'a2-err',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'other-provider' },
+          content: [{ type: 'text', text: 'partial' }],
+        },
+        { id: 'u3', role: 'user', content: [{ type: 'text', text: 'follow-up u3' }] },
+        {
+          id: 'a3',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'antigravity-acp' },
+          content: [{ type: 'text', text: 'reply 3' }],
+        },
+        { id: 'u4', role: 'user', content: [{ type: 'text', text: 'retry u4' }] },
+      ],
+    }),
+  )
+  assert.notEqual(convEdge.session.sessionId, cpSid, 'checkpointed session must fork instead of mutating in-place')
+  assert.ok(readSessionCursors(home, cpSid).lastStepIdx >= cpStepBefore)
+
+  // 3. Parked resumableSessions entry with rollbackCursors truncates before a single resumeSession.
+  const resumeSpy = t.mock.method(AcpProcess.prototype, 'resumeSession')
+  try {
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-RES-RB',
+        system: 'Sys.',
+        messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'res turn 1' }] }],
+      }),
+    )
+    const convRes = runtime.conversations.get('S-RES-RB')
+    const resSid = convRes.session.sessionId
+    await assert.rejects(
+      () =>
+        collect(
+          runtime.stream({
+            model: 'gemini-4-argon',
+            sessionId: 'S-RES-RB',
+            system: 'Sys.',
+            messages: [
+              { id: 'u1', role: 'user', content: [{ type: 'text', text: 'res turn 1' }] },
+              {
+                id: 'a1',
+                role: 'assistant',
+                source: { kind: 'model', provider: 'antigravity-acp' },
+                content: [{ type: 'text', text: 'ok' }],
+              },
+              {
+                id: 'u2',
+                role: 'user',
+                content: [
+                  {
+                    type: 'text',
+                    text: 'SAY partial\nSTEP 15 p2\nSTEP 17 unexpected EOF\nSTOP end_turn',
+                  },
+                ],
+              },
+            ],
+          }),
+        ),
+      (err) => err?.code === 'TRANSPORT',
+    )
+    await runtime.parkOrCloseIdleSession(convRes)
+    assert.ok(runtime.resumableSessions.get('S-RES-RB')?.failedTurn?.rollbackCursors)
+    const callsBefore = resumeSpy.mock.callCount()
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-RES-RB',
+        system: 'Sys.',
+        messages: [
+          { id: 'u1', role: 'user', content: [{ type: 'text', text: 'res turn 1' }] },
+          {
+            id: 'a1',
+            role: 'assistant',
+            source: { kind: 'model', provider: 'antigravity-acp' },
+            content: [{ type: 'text', text: 'ok' }],
+          },
+          { id: 'u2', role: 'user', content: [{ type: 'text', text: 'res retry u2' }] },
+        ],
+      }),
+    )
+    assert.equal(resumeSpy.mock.callCount() - callsBefore, 1, 'must resume exactly once after truncating')
+    assert.equal(convRes.session.sessionId, resSid)
+  } finally {
+    resumeSpy.mock.restore()
+  }
+
+  // 4. poisonedSignature still forces needsRebuild = true (never rolls back poisoned session).
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-POISON',
+      system: 'Sys.',
+      messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'p1' }] }],
+    }),
+  )
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-POISON',
+          system: 'Sys.',
+          messages: [
+            { id: 'u1', role: 'user', content: [{ type: 'text', text: 'p1' }] },
+            {
+              id: 'a1',
+              role: 'assistant',
+              source: { kind: 'model', provider: 'antigravity-acp' },
+              content: [{ type: 'text', text: 'r1' }],
+            },
+            {
+              id: 'u2',
+              role: 'user',
+              content: [
+                {
+                  type: 'text',
+                  text: 'SAY partial\nSTEP 17 HTTP 400: messages.1.content.0.thinking.signature: Field required\nSTOP end_turn',
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+    /thinking signature/i,
+  )
+  const convPoison = runtime.conversations.get('S-POISON')
+  assert.equal(convPoison.poisonedSignature, true)
+  assert.equal(convPoison.needsRebuild, true)
+  assert.equal(convPoison.failedTurn, undefined)
+
+  // 5. Corrupt DB with empty end_turn fails closed with PROVIDER_ERROR instead of silent empty settle.
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-CORRUPT',
+      system: 'Sys.',
+      messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'c1' }] }],
+    }),
+  )
+  const convCorrupt = runtime.conversations.get('S-CORRUPT')
+  const origCorruptSid = convCorrupt.session.sessionId
+  const corruptSid = 'corrupt-db-sid'
+  const corruptDbPath = join(home, 'agy', 'conversations', `${corruptSid}.db`)
+  writeFileSync(corruptDbPath, 'not-a-sqlite-db')
+  convCorrupt.session.sessionId = corruptSid
+  const emptyPromptMock = t.mock.method(
+    AcpProcess.prototype,
+    'prompt',
+    async () => ({ stopReason: 'end_turn' }),
+  )
+  try {
+    await assert.rejects(
+      () =>
+        collect(
+          runtime.stream({
+            model: 'gemini-4-argon',
+            sessionId: 'S-CORRUPT',
+            system: 'Sys.',
+            messages: [
+              { id: 'u1', role: 'user', content: [{ type: 'text', text: 'c1' }] },
+              {
+                id: 'a1',
+                role: 'assistant',
+                source: { kind: 'model', provider: 'antigravity-acp' },
+                content: [{ type: 'text', text: 'r1' }],
+              },
+              { id: 'u2', role: 'user', content: [{ type: 'text', text: 'c2' }] },
+            ],
+          }),
+        ),
+      (err) => err?.code === 'PROVIDER_ERROR' && /session DB could not be read/i.test(err.message),
+    )
+  } finally {
+    convCorrupt.session.sessionId = origCorruptSid
+    emptyPromptMock.mock.restore()
   }
 })

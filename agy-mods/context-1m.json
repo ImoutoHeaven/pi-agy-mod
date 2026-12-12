@@ -15,6 +15,20 @@
       "offset": 0,
       "expected": "4c 8d 64 24 ?? 4d 3b 66 10",
       "patch": "b8 40 42 0f 00 c3"
+    },
+    {
+      "symbol": "google3/third_party/jetski/cortex/utils/utils.GetCheckpointConfig",
+      "match_mode": "pattern",
+      "pattern": "81 fa 00 e8 03 00 be 00 e8 03 00 0f 42 f2",
+      "patch_offset": 0,
+      "patch": "81 fa 40 42 0f 00 be 40 42 0f 00"
+    },
+    {
+      "symbol": "google3/third_party/jetski/cortex/chatconverters/chatconverters.(*TrajectoryChatConverter).TrajectoryToChatMessages",
+      "match_mode": "pattern",
+      "pattern": "48 8b 50 10 48 85 d2 74 26 4c 8b 92 b0 00 00 00",
+      "patch_offset": 7,
+      "patch": "eb"
     }
   ]
 }

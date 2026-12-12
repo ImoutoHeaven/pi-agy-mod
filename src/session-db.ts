@@ -80,6 +80,8 @@ export type HiddenTurnErrorKind =
   | 'transient_not_found'
   | 'model_not_found'
   | 'invalid_request'
+  | 'network_error'
+  | 'unknown_step_error'
 
 export interface HiddenTurnError {
   kind: HiddenTurnErrorKind
@@ -93,6 +95,7 @@ export interface HiddenTurnError {
     | 'SERVER'
     | 'UNKNOWN_MODEL'
     | 'INVALID_REQUEST'
+    | 'TRANSPORT'
   >
   message: string
   needsRebuild?: boolean
@@ -802,7 +805,7 @@ export const PERMISSION_DENIED_RE =
   /\b(?:http|status|code)\s*[:=]?\s*403\b|\(code\s+403\)|"code"\s*:\s*403|\bpermission_denied\b|\bforbidden\b/i
 /** Context-window overflow phrases shared with runtime error classification. */
 export const CONTEXT_WINDOW_RE =
-  /context.*(length|window|limit|overflow|exceeded)|too long|token limit|maximum.*tokens/i
+  /context.*(length|window|limit|overflow|exceeded)|too long|token limit|maximum.*tokens|could not convert a single message before hitting truncation|agent max token limit error/i
 const SHORT_RETRY_QUOTA_CEILING_SECONDS = 60
 const TIMEOUT_GUARD_RE = /\b(?:timeout|timed out|deadline)\b/i
 const HARD_QUOTA_RE =
@@ -906,6 +909,11 @@ const NOT_FOUND_RE =
 /** Invalid-argument phrases shared with runtime error classification. */
 export const INVALID_ARGUMENT_RE =
   /(?:\b(?:http|status|code)\s*[:=]?\s*400\b|\(code\s+400\)|"code"\s*:\s*400|\binvalid_argument\b|\binvalid\s+(?:image|request|argument)\b|unable to process input image)/i
+const NETWORK_EOF_RE = /\bEOF\b/
+const NETWORK_TRANSPORT_RE =
+  /\b(?:unexpected\s+eof|connection\s+(?:reset|refused|closed)|broken\s+pipe|wsarecv|wsasend|i\/o\s+timeout|tls\s+handshake|rst_stream|goaway|dial\s+tcp|stream\s+(?:terminated|closed)|client\s+connection\s+lost|context\s+deadline\s+exceeded|context\s+cancel(?:ed|led)|network\s+error|econnreset|etimedout|epipe|enotfound|eai_again)\b|http2:/i
+const AGY_TERMINATED_PREFIX_RE =
+  /^Agent execution terminated due to error\.?\s*/i
 
 function extractErrorDetail(payload: string): string | undefined {
   const field = extractPayloadField(payload, 'message')
@@ -1052,7 +1060,30 @@ export function classifyStepErrorPayload(
     }
   }
 
-  return undefined
+  if (NETWORK_EOF_RE.test(payload) || NETWORK_TRANSPORT_RE.test(payload)) {
+    const detail = extractErrorDetail(payload)
+    return {
+      kind: 'network_error',
+      code: 'TRANSPORT',
+      message:
+        detail !== undefined
+          ? `Antigravity upstream network error: ${detail}`
+          : 'Antigravity upstream network error',
+    }
+  }
+
+  const rawDetail = extractErrorDetail(payload)
+  const sanitizedDetail = rawDetail
+    ?.replace(AGY_TERMINATED_PREFIX_RE, '')
+    .trim()
+  return {
+    kind: 'unknown_step_error',
+    code: 'PROVIDER_ERROR',
+    message:
+      sanitizedDetail !== undefined && sanitizedDetail.length > 0
+        ? `Antigravity step failed: ${sanitizedDetail}`
+        : 'Antigravity step failed with an unclassified error',
+  }
 }
 
 function presentTables(db: DatabaseSync): Set<string> {
@@ -1148,6 +1179,69 @@ export function touchSessionDb(
     return true
   } catch {
     return false
+  }
+}
+
+/**
+ * Resolve exact inclusive truncation cursors for rolling back a failed
+ * post-tool-delivery inference step while preserving all completed `MCP_TOOL`
+ * steps up to the first failed `PLANNER_RESPONSE` (`15`) or `ERROR_MESSAGE` (`17`)
+ * after `baseline.lastStepIdx`.
+ */
+export function resolveStepRollbackCursors(
+  home: string,
+  sessionId: string,
+  baseline: SessionCursors,
+): TruncateSessionCursors | null {
+  if (
+    !Number.isSafeInteger(baseline.lastStepIdx) ||
+    baseline.lastStepIdx < -1 ||
+    !Number.isSafeInteger(baseline.nextMetaIdx) ||
+    baseline.nextMetaIdx < 0 ||
+    !Number.isSafeInteger(baseline.lastExecMetaIdx) ||
+    baseline.lastExecMetaIdx < -1
+  ) {
+    return null
+  }
+  const resolved = resolveSessionDbPath(home, sessionId)
+  if (resolved.kind !== 'ok') return null
+  let db: DatabaseSync | undefined
+  try {
+    db = new DatabaseSync(resolved.dbPath, { readOnly: true, timeout: 250 })
+    const tables = presentTables(db)
+    if (!tables.has('steps')) return null
+    const rows = db
+      .prepare(
+        'SELECT idx, step_type FROM steps WHERE idx > ? ORDER BY idx ASC',
+      )
+      .all(baseline.lastStepIdx) as Array<{
+      idx?: unknown
+      step_type?: unknown
+    }>
+    let lastStepIdx = baseline.lastStepIdx
+    for (const row of rows) {
+      if (
+        typeof row.idx !== 'number' ||
+        !Number.isSafeInteger(row.idx) ||
+        typeof row.step_type !== 'number'
+      ) {
+        continue
+      }
+      if (row.step_type === 15 || row.step_type === 17) {
+        lastStepIdx = row.idx - 1
+        break
+      }
+      lastStepIdx = row.idx
+    }
+    return {
+      lastStepIdx,
+      lastGenMetaIdx: baseline.nextMetaIdx - 1,
+      lastExecMetaIdx: baseline.lastExecMetaIdx,
+    }
+  } catch {
+    return null
+  } finally {
+    db?.close()
   }
 }
 
@@ -1331,7 +1425,11 @@ export function readSessionTurnData(
             : typeof latest.payload === 'string'
               ? latest.payload
               : ''
-        hiddenError = classifyStepErrorPayload(text, reachedModel)
+        hiddenError = classifyStepErrorPayload(text, reachedModel) ?? {
+          kind: 'unknown_step_error',
+          code: 'PROVIDER_ERROR',
+          message: 'Antigravity step failed with an unclassified error',
+        }
       }
     }
 

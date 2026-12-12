@@ -57,6 +57,8 @@ export class AcpTurn {
   metaFloorIdx: number | null = null
   /** SQLite `steps.idx` cursor captured before the active segment. */
   lastStepIdx: number | null = null
+  /** Whether the active prompt segment emitted assistant text or invoked a tool. */
+  segmentHasOutput = false
   /** Number of model calls inside the active segment (>= 1). */
   segmentCalls = 1
   /** Number of `max_tokens` continuations sent in this turn. */
@@ -96,7 +98,10 @@ export class AcpTurn {
       const text = update.content?.type === 'text' ? (update.content.text ?? '') : ''
       if (text.length > 0) {
         const clean = this.textFilter.push(text)
-        if (clean.length > 0) this.events.push({ type: 'text', text: clean })
+        if (clean.length > 0) {
+          this.segmentHasOutput = true
+          this.events.push({ type: 'text', text: clean })
+        }
       }
       return
     }
@@ -128,6 +133,7 @@ export class AcpTurn {
       )
     }
     this.lastActivityAtMs = performance.now()
+    this.segmentHasOutput = true
     this.flushText()
     this.textFilter.reset()
     const id = `call_${randomBytes(12).toString('hex')}`
@@ -178,6 +184,7 @@ export class AcpTurn {
 
   /** Claim ownership of the active `session/prompt` RPC and return its token. */
   claimSegment(): number {
+    this.segmentHasOutput = false
     return ++this.activeSegment
   }
 
@@ -194,6 +201,7 @@ export class AcpTurn {
   private resetSegment(): void {
     this.flushText()
     this.textFilter.reset()
+    this.segmentHasOutput = false
     this.segmentCalls = 1
     this.lastSegmentUsage = undefined
     this.contextTokens = undefined
@@ -215,6 +223,7 @@ export class AcpTurn {
   private flushText(): void {
     const remaining = this.textFilter.flush()
     if (remaining.length > 0) {
+      this.segmentHasOutput = true
       this.events.push({ type: 'text', text: remaining })
     }
   }

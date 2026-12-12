@@ -15,6 +15,7 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { isRetryableAssistantError } from '@earendil-works/pi-ai'
 import { prepareHome } from '../src/preflight.ts'
 import {
   claimLiveSession,
@@ -32,6 +33,7 @@ import {
   releaseLiveSession,
   removeSessionArtifacts,
   resolveSessionDbPath,
+  resolveStepRollbackCursors,
   touchSessionDb,
   truncateSessionDb,
   writeSessionToolsSidecar,
@@ -257,17 +259,17 @@ test('classifyStepErrorPayload classifies structured 429/RESOURCE_EXHAUSTED and 
     'transient_not_found',
   )
 
-  // Bare 404 / 429 in UUIDs, trace IDs, or transient EOF messages must NOT match.
+  // Bare 404 / 429 in UUIDs, trace IDs, or transient EOF messages must NOT misclassify as 404/429.
   assert.equal(
     classifyStepErrorPayload(
       'API error (attempt 1): request failed: EOF trace_id=550e8400-e29b-404d-a429-446655440000',
       false,
-    ),
-    undefined,
+    )?.kind,
+    'network_error',
   )
   assert.equal(
-    classifyStepErrorPayload('request_id=req_429_404_ok internal error', true),
-    undefined,
+    classifyStepErrorPayload('request_id=req_429_404_ok internal error', true)?.kind,
+    'unknown_step_error',
   )
   assert.equal(classifyStepErrorPayload('', false), undefined)
 })
@@ -300,10 +302,10 @@ test('classifyStepErrorPayload classifies INVALID_ARGUMENT (code 400) image and 
     'invalid_thinking_signature',
   )
 
-  // Bare 400 in identifiers must not false-positive.
+  // Bare 400 in identifiers must not false-positive as invalid_request.
   assert.equal(
-    classifyStepErrorPayload('trace_id=req_400_ok transient EOF', false),
-    undefined,
+    classifyStepErrorPayload('trace_id=req_400_ok transient EOF', false)?.kind,
+    'network_error',
   )
 })
 
@@ -332,8 +334,8 @@ test('classifyStepErrorPayload classifies hidden 400 context overflow, 401/UNAUT
 
   // Deadline timeout mentioning "context" must not misclassify as context overflow.
   assert.equal(
-    classifyStepErrorPayload('context deadline exceeded', false),
-    undefined,
+    classifyStepErrorPayload('context deadline exceeded', false)?.kind,
+    'network_error',
   )
 
   const auth401 = classifyStepErrorPayload(
@@ -367,10 +369,10 @@ test('classifyStepErrorPayload classifies hidden 400 context overflow, 401/UNAUT
   assert.doesNotMatch(overloaded?.message ?? '', /429 RESOURCE_EXHAUSTED/)
   assert.match(overloaded?.message ?? '', /overloaded|capacity/i)
 
-  // Bare 401/403 in identifiers must not false-positive.
+  // Bare 401/403 in identifiers must not false-positive as auth/permission_denied.
   assert.equal(
-    classifyStepErrorPayload('trace_id=req_401_403_ok transient EOF', false),
-    undefined,
+    classifyStepErrorPayload('trace_id=req_401_403_ok transient EOF', false)?.kind,
+    'network_error',
   )
 })
 
@@ -664,18 +666,18 @@ test('classifyStepErrorPayload classifies 5xx/UNAVAILABLE server errors and shor
   assert.equal(deadlineExceeded?.kind, 'server_unavailable')
   assert.match(deadlineExceeded?.message ?? '', /504 DEADLINE_EXCEEDED/)
 
-  // Bare 500/503 in identifiers and lowercase text must not false-positive.
+  // Bare 500/503 in identifiers and lowercase text must not false-positive as server_unavailable.
   assert.equal(
-    classifyStepErrorPayload('trace_id=550e8400-e29b-503d-a500-446655440000', false),
-    undefined,
+    classifyStepErrorPayload('trace_id=550e8400-e29b-503d-a500-446655440000', false)?.kind,
+    'unknown_step_error',
   )
   assert.equal(
-    classifyStepErrorPayload('service unavailable in background worker', false),
-    undefined,
+    classifyStepErrorPayload('service unavailable in background worker', false)?.kind,
+    'unknown_step_error',
   )
   assert.equal(
-    classifyStepErrorPayload('deadline_exceeded while reading cache', false),
-    undefined,
+    classifyStepErrorPayload('deadline_exceeded while reading cache', false)?.kind,
+    'unknown_step_error',
   )
 
   // Short-window 429 mentioning "quota" without hard quota/reset metadata classifies as retryable rate_limit.
@@ -1042,4 +1044,146 @@ test('live ownership markers handle dotted IDs, sibling owners, dead-PID reaping
     assert.equal(hasAnyLiveSessionOwner(malHome, 'CASESESS'), true)
     releaseLiveSession(malHome, 'CaseSess', instB)
   }
+})
+
+test('classifyStepErrorPayload classifies network/transport errors, native truncation, and fail-closed unknown step errors', (t) => {
+  const networkSamples = [
+    'unexpected EOF while reading stream',
+    'read tcp 10.0.0.2:54321->142.250.1.1:443: wsarecv: An existing connection was forcibly closed',
+    'read tcp: connection reset by peer',
+    'write tcp: broken pipe',
+    'Post "https://example.invalid": i/o timeout',
+    'net/http: TLS handshake timeout',
+    'http2: client connection lost',
+    'stream error: stream ID 1; RST_STREAM',
+    'dial tcp 142.250.1.1:443: connect: connection refused',
+    'context deadline exceeded',
+    'rpc error: code = Canceled desc = context canceled',
+    'stream terminated unexpectedly',
+  ]
+  for (const sample of networkSamples) {
+    const classified = classifyStepErrorPayload(sample, true)
+    assert.equal(classified?.kind, 'network_error', sample)
+    assert.equal(classified?.code, 'TRANSPORT', sample)
+    assert.equal(
+      isRetryableAssistantError({
+        stopReason: 'error',
+        errorMessage: classified?.message,
+      }),
+      true,
+      `Pi must auto-retry network_error for: ${sample}`,
+    )
+  }
+
+  // Lowercase "eof" in normal text must not false-match case-sensitive EOF.
+  const lowercaseEof = classifyStepErrorPayload('unexpected marker eof in user script', false)
+  assert.equal(lowercaseEof?.kind, 'unknown_step_error')
+  assert.equal(lowercaseEof?.code, 'PROVIDER_ERROR')
+
+  // Native agy truncation errors classify as context_window.
+  for (const truncation of [
+    'agent executor error: could not convert a single message before hitting truncation; exceeding max_token_limit (256000)',
+    'agent max token limit error: prompt exceeds budget',
+  ]) {
+    const classified = classifyStepErrorPayload(truncation, false)
+    assert.equal(classified?.kind, 'context_window', truncation)
+    assert.equal(classified?.code, 'CONTEXT_WINDOW_EXCEEDED', truncation)
+  }
+
+  // Unclassified step_type=17 payloads strip agy's "terminated" boilerplate and do NOT trigger Pi auto-retry.
+  const unknown = classifyStepErrorPayload(
+    'Agent execution terminated due to error. Invalid custom plugin manifest',
+    false,
+  )
+  assert.equal(unknown?.kind, 'unknown_step_error')
+  assert.equal(unknown?.code, 'PROVIDER_ERROR')
+  assert.equal(
+    unknown?.message,
+    'Antigravity step failed: Invalid custom plugin manifest',
+  )
+  assert.equal(
+    isRetryableAssistantError({
+      stopReason: 'error',
+      errorMessage: unknown?.message,
+    }),
+    false,
+  )
+
+  // Empty step_type=17 payload in SQLite still synthesizes fail-closed unknown_step_error without retryable wording.
+  const home = makeTempHome(t)
+  const convDir = join(home, 'agy', 'conversations')
+  mkdirSync(convDir, { recursive: true })
+  const db = new DatabaseSync(join(convDir, 'empty-err.db'))
+  db.exec('CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL, step_payload blob);')
+  db.prepare('INSERT INTO steps (idx, step_type, step_payload) VALUES (0, 14, ?), (1, 17, ?)').run(
+    Buffer.from('hi'),
+    Buffer.alloc(0),
+  )
+  db.close()
+  const turnData = readSessionTurnData(home, 'empty-err', {
+    metaFloorIdx: null,
+    lastStepIdx: 0,
+    checkStepsError: true,
+  })
+  assert.equal(turnData?.hiddenError?.kind, 'unknown_step_error')
+  assert.equal(turnData?.hiddenError?.code, 'PROVIDER_ERROR')
+  assert.equal(
+    isRetryableAssistantError({
+      stopReason: 'error',
+      errorMessage: turnData?.hiddenError?.message,
+    }),
+    false,
+  )
+})
+
+test('resolveStepRollbackCursors preserves completed MCP_TOOL steps and fails closed on missing/invalid DB', (t) => {
+  const home = makeTempHome(t)
+  const convDir = join(home, 'agy', 'conversations')
+  mkdirSync(convDir, { recursive: true })
+
+  // Case 1: in-place MCP_TOOL at idx=2, failed PLANNER_RESPONSE at idx=3, ERROR_MESSAGE at idx=4.
+  const db1 = new DatabaseSync(join(convDir, 'rb-1.db'))
+  db1.exec('CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL, step_payload blob);')
+  db1.prepare('INSERT INTO steps (idx, step_type, step_payload) VALUES (0, 14, ?), (1, 15, ?), (2, 132, ?), (3, 15, ?), (4, 17, ?)').run(
+    Buffer.from('u'), Buffer.from('p1'), Buffer.from('mcp'), Buffer.from('p2-partial'), Buffer.from('err'),
+  )
+  db1.close()
+  assert.deepEqual(
+    resolveStepRollbackCursors(home, 'rb-1', { nextMetaIdx: 1, lastStepIdx: 2, lastExecMetaIdx: -1 }),
+    { lastStepIdx: 2, lastGenMetaIdx: 0, lastExecMetaIdx: -1 },
+  )
+
+  // Case 2: parallel/appended MCP_TOOL at idx=3 after baseline=2, then failed PLANNER_RESPONSE at idx=4.
+  const db2 = new DatabaseSync(join(convDir, 'rb-2.db'))
+  db2.exec('CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL, step_payload blob);')
+  db2.prepare('INSERT INTO steps (idx, step_type, step_payload) VALUES (0, 14, ?), (1, 15, ?), (2, 132, ?), (3, 132, ?), (4, 15, ?)').run(
+    Buffer.from('u'), Buffer.from('p1'), Buffer.from('m1'), Buffer.from('m2'), Buffer.from('p2'),
+  )
+  db2.close()
+  assert.deepEqual(
+    resolveStepRollbackCursors(home, 'rb-2', { nextMetaIdx: 2, lastStepIdx: 2, lastExecMetaIdx: 0 }),
+    { lastStepIdx: 3, lastGenMetaIdx: 1, lastExecMetaIdx: 0 },
+  )
+
+  // Case 3: no 15/17 after baseline, preserves appended MCP_TOOL idx=3.
+  const db3 = new DatabaseSync(join(convDir, 'rb-3.db'))
+  db3.exec('CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer NOT NULL, step_payload blob);')
+  db3.prepare('INSERT INTO steps (idx, step_type, step_payload) VALUES (0, 14, ?), (1, 15, ?), (2, 132, ?), (3, 132, ?)').run(
+    Buffer.from('u'), Buffer.from('p1'), Buffer.from('m1'), Buffer.from('m2'),
+  )
+  db3.close()
+  assert.deepEqual(
+    resolveStepRollbackCursors(home, 'rb-3', { nextMetaIdx: 1, lastStepIdx: 2, lastExecMetaIdx: -1 }),
+    { lastStepIdx: 3, lastGenMetaIdx: 0, lastExecMetaIdx: -1 },
+  )
+
+  // Case 4: missing/invalid DB fails closed with null.
+  assert.equal(
+    resolveStepRollbackCursors(home, 'missing-db', { nextMetaIdx: 0, lastStepIdx: -1, lastExecMetaIdx: -1 }),
+    null,
+  )
+  assert.equal(
+    resolveStepRollbackCursors(home, '../outside', { nextMetaIdx: 0, lastStepIdx: -1, lastExecMetaIdx: -1 }),
+    null,
+  )
 })

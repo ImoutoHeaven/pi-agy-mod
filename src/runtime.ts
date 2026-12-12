@@ -103,10 +103,14 @@ import {
   releaseLiveSession,
   removeSessionArtifacts,
   resolveSessionDbPath,
+  resolveStepRollbackCursors,
   touchSessionDb,
   truncateSessionDb,
   writeSessionToolsSidecar,
   type HiddenTurnError,
+  type SessionCursors,
+  type SessionTurnData,
+  type TruncateSessionCursors,
 } from './session-db.ts'
 import {
   QuotaReader,
@@ -210,6 +214,12 @@ interface TenantBinding {
 interface FailedTurnState {
   readonly committedIds: readonly string[]
   readonly mode: 'prompt' | 'parked-delivery'
+  /**
+   * Present when the session SQLite DB has dirty trailing steps from a
+   * partial/failed inference and must be truncated back to these cursors and
+   * resumed before sending the next retry prompt.
+   */
+  readonly rollbackCursors?: TruncateSessionCursors
 }
 
 type DeltaResolution =
@@ -771,6 +781,10 @@ export class AntigravityRuntime {
     const attempt = {
       priorKnownIds: undefined as string[] | undefined,
       priorKnownTools: undefined as Map<string, string> | undefined,
+      prePromptCursors: null as SessionCursors | null,
+      preDeliverCursors: null as SessionCursors | null,
+      hadSteerBlocks: false,
+      emittedToolCallIds: [] as string[],
       updatedKnownIds: false,
       segmentLaunched: false,
       emittedToolCall: false,
@@ -856,6 +870,7 @@ export class AntigravityRuntime {
               text: steerBlocks.length > 0 ? `${toolDelta}\n\n` : toolDelta,
             })
           }
+          attempt.hadSteerBlocks = steerBlocks.length > 0
           if (steerBlocks.length > 0) {
             const priorSettled = conv.turn.promptSettled
             conv.turn.beginSteer()
@@ -905,6 +920,10 @@ export class AntigravityRuntime {
             }
           }
           if (conv.turn.isActive && !options.signal?.aborted) {
+            attempt.preDeliverCursors = readSessionCursors(
+              this.home,
+              conv.session.sessionId,
+            )
             for (const msg of delivery.tools) {
               conv.turn.deliverToolResult(
                 msg.toolCallId,
@@ -969,19 +988,87 @@ export class AntigravityRuntime {
               } else {
                 await this.ensureCapacity(key)
                 try {
-                  const resumed = await this.resumeSession(
-                    conv,
-                    resumable,
-                    tools,
-                    proc,
-                    split.system,
-                  )
-                  this.resumableSessions.delete(key)
-                  if (resumed) delta = resumeDelta
+                  const resumableRollback =
+                    resumable.failedTurn?.rollbackCursors
+                  if (
+                    resumable.failedTurn !== undefined &&
+                    resumableRollback !== undefined
+                  ) {
+                    const failed = resumable.failedTurn
+                    const rolledBack = await this.rollbackAndResumeSession(
+                      conv,
+                      proc,
+                      {
+                        sourceSid: resumable.sessionId,
+                        cursors: resumableRollback,
+                        system: split.system,
+                        hasHistory: resumable.hasHistory,
+                        advertisedTools: resumable.advertisedTools,
+                        advertisedToolDigests: new Map(
+                          resumable.advertisedToolDigests,
+                        ),
+                        knownTools: new Map(resumable.knownTools),
+                      },
+                    )
+                    this.resumableSessions.delete(key)
+                    if (rolledBack) {
+                      conv.systemHash = resumable.systemHash
+                      conv.knownIds = [...resumable.knownIds]
+                      conv.issuedIds = new Set(resumable.issuedIds)
+                      conv.failedTurn = {
+                        committedIds: [...failed.committedIds],
+                        mode: failed.mode,
+                      }
+                      conv.needsRebuild = false
+                      conv.poisonedSignature = false
+                      delta = resumeDelta
+                    } else {
+                      this.removeUncheckpointedArtifacts(resumable.sessionId)
+                    }
+                  } else {
+                    const resumed = await this.resumeSession(
+                      conv,
+                      resumable,
+                      tools,
+                      proc,
+                      split.system,
+                    )
+                    this.resumableSessions.delete(key)
+                    if (resumed) delta = resumeDelta
+                  }
                 } finally {
                   this.pendingSessionSlots.delete(key)
                 }
               }
+            }
+          }
+
+          const liveRollback = conv.failedTurn?.rollbackCursors
+          if (
+            delta !== undefined &&
+            conv.session !== undefined &&
+            conv.failedTurn !== undefined &&
+            liveRollback !== undefined
+          ) {
+            const prevSession = conv.session
+            const failed = conv.failedTurn
+            const rolledBack = await this.rollbackAndResumeSession(conv, proc, {
+              sourceSid: prevSession.sessionId,
+              cursors: liveRollback,
+              system: split.system,
+              hasHistory: prevSession.hasHistory,
+              advertisedTools: prevSession.advertisedTools,
+              advertisedToolDigests: new Map(prevSession.advertisedToolDigests),
+              knownTools: new Map(prevSession.knownTools),
+            })
+            if (rolledBack) {
+              conv.failedTurn = {
+                committedIds: [...failed.committedIds],
+                mode: failed.mode,
+              }
+            } else {
+              conv.failedTurn = undefined
+              delta = undefined
             }
           }
 
@@ -1064,6 +1151,8 @@ export class AntigravityRuntime {
             }
             throw error
           }
+          const preCursors = readSessionCursors(this.home, session.sessionId)
+          attempt.prePromptCursors = preCursors
           const turn = new AcpTurn()
           conv.turn = turn
           turnRef = turn
@@ -1077,6 +1166,7 @@ export class AntigravityRuntime {
             activeProc,
             session,
             segmentBlocks,
+            preCursors,
           )
           return turn
         }
@@ -1125,6 +1215,7 @@ export class AntigravityRuntime {
             }
             if (chunk.type === 'block-end' && chunk.block.type === 'tool-call') {
               conv.issuedIds.add(chunk.block.id)
+              attempt.emittedToolCallIds.push(chunk.block.id)
             }
             if (chunk.type === 'finish') {
               stepOutcome =
@@ -1182,17 +1273,45 @@ export class AntigravityRuntime {
           attempt.segmentLaunched = false
           attempt.retryingParkedDelivery = false
           const rebuildProc = await this.ensureProcess()
-          const rebuildBlocks = await this.openFreshSessionBlocks(
-            conv,
-            key,
-            tools,
-            rebuildProc,
-            split,
-            systemHash,
-          )
+          let activeRebuildProc = rebuildProc
+          let rebuildBlocks: AcpPromptBlock[]
+          const cp =
+            !ephemeral && !conv.poisonedSignature
+              ? conv.lastCleanCheckpoint
+              : undefined
+          const restored =
+            cp !== undefined
+              ? await this.restoreFromCheckpoint(
+                  conv,
+                  cp,
+                  tools,
+                  rebuildProc,
+                  split,
+                  systemHash,
+                  historyIds,
+                )
+              : undefined
+          if (restored !== undefined) {
+            attempt.usedDeltaSession = true
+            attempt.priorKnownTools = restored.priorKnownTools
+            rebuildBlocks = restored.blocks
+          } else {
+            const freshProc = rebuildProc.alive
+              ? rebuildProc
+              : await this.ensureProcess()
+            activeRebuildProc = freshProc
+            rebuildBlocks = await this.openFreshSessionBlocks(
+              conv,
+              key,
+              tools,
+              freshProc,
+              split,
+              systemHash,
+            )
+          }
           const rebuiltSession = conv.session!
           const retryTurn = await startSegment(
-            rebuildProc,
+            activeRebuildProc,
             rebuiltSession,
             rebuildBlocks,
           )
@@ -1277,9 +1396,12 @@ export class AntigravityRuntime {
                 conv.failedTurn = undefined
               } else {
                 const canPreserveSession =
-                  (!attempt.resumedParkedTurn || attempt.deliveredParkedTools) &&
+                  (!attempt.resumedParkedTurn ||
+                    (attempt.deliveredParkedTools &&
+                      !attempt.hadSteerBlocks)) &&
                   !hasSubstantiveOutput &&
                   !conv.needsRebuild &&
+                  !conv.poisonedSignature &&
                   ((outcome === 'error' &&
                     (conv.turn === undefined ||
                       (conv.turn.failure !== undefined && promptSettled))) ||
@@ -1320,8 +1442,88 @@ export class AntigravityRuntime {
                     }
                   }
                 } else {
-                  conv.needsRebuild = true
-                  conv.failedTurn = undefined
+                  const canAttemptRollback =
+                    !conv.poisonedSignature &&
+                    !conv.needsRebuild &&
+                    promptSettled &&
+                    conv.session !== undefined &&
+                    currentHistoryIds !== undefined &&
+                    (!attempt.resumedParkedTurn ||
+                      (attempt.deliveredParkedTools &&
+                        !attempt.hadSteerBlocks)) &&
+                    resolveSessionDbPath(this.home, conv.session.sessionId)
+                      .kind === 'ok'
+                  let rollbackState: FailedTurnState | undefined
+                  if (canAttemptRollback) {
+                    if (
+                      attempt.resumedParkedTurn &&
+                      attempt.deliveredParkedTools &&
+                      attempt.preDeliverCursors !== null
+                    ) {
+                      const rollbackCursors = resolveStepRollbackCursors(
+                        this.home,
+                        conv.session!.sessionId,
+                        attempt.preDeliverCursors,
+                      )
+                      if (rollbackCursors !== null) {
+                        rollbackState = {
+                          committedIds: currentHistoryIds!,
+                          mode: 'parked-delivery',
+                          rollbackCursors,
+                        }
+                      }
+                    } else if (
+                      attempt.retryingParkedDelivery &&
+                      attempt.prePromptCursors !== null
+                    ) {
+                      rollbackState = {
+                        committedIds: currentHistoryIds!,
+                        mode: 'parked-delivery',
+                        rollbackCursors: {
+                          lastStepIdx: attempt.prePromptCursors.lastStepIdx,
+                          lastGenMetaIdx:
+                            attempt.prePromptCursors.nextMetaIdx - 1,
+                          lastExecMetaIdx:
+                            attempt.prePromptCursors.lastExecMetaIdx,
+                        },
+                      }
+                    } else if (
+                      !attempt.resumedParkedTurn &&
+                      !attempt.retryingParkedDelivery &&
+                      attempt.prePromptCursors !== null
+                    ) {
+                      conv.knownIds = attempt.priorKnownIds ?? []
+                      rollbackState = {
+                        committedIds: currentHistoryIds!,
+                        mode: 'prompt',
+                        rollbackCursors: {
+                          lastStepIdx: attempt.prePromptCursors.lastStepIdx,
+                          lastGenMetaIdx:
+                            attempt.prePromptCursors.nextMetaIdx - 1,
+                          lastExecMetaIdx:
+                            attempt.prePromptCursors.lastExecMetaIdx,
+                        },
+                      }
+                    }
+                  }
+                  if (rollbackState !== undefined) {
+                    conv.failedTurn = rollbackState
+                    for (const id of attempt.emittedToolCallIds) {
+                      conv.issuedIds.delete(id)
+                    }
+                    if (
+                      attempt.priorKnownTools !== undefined &&
+                      conv.session !== undefined
+                    ) {
+                      conv.session.knownTools.clear()
+                      for (const [k, v] of attempt.priorKnownTools) {
+                        conv.session.knownTools.set(k, v)
+                      }
+                    }
+                  } else {
+                    conv.needsRebuild = true
+                    conv.failedTurn = undefined
+                  }
                 }
               }
               if (conv.turn && !conv.turn.isActive) conv.turn = undefined
@@ -1369,11 +1571,20 @@ export class AntigravityRuntime {
     proc: AcpProcess,
     session: LiveSession,
     blocks: AcpPromptBlock[],
+    preCursors?: SessionCursors | null,
   ): void {
     const segmentToken = turn.claimSegment()
     const settled = turn.promptSettled
     let settledOk = false
-    void this.runPromptSegment(conv, turn, proc, session, blocks, segmentToken)
+    void this.runPromptSegment(
+      conv,
+      turn,
+      proc,
+      session,
+      blocks,
+      segmentToken,
+      preCursors,
+    )
       .then((result) => {
         settledOk = true
         if (!turn.isCurrentSegment(segmentToken)) {
@@ -1408,8 +1619,12 @@ export class AntigravityRuntime {
     session: LiveSession,
     blocks: AcpPromptBlock[],
     segmentToken: number,
+    preCursors?: SessionCursors | null,
   ): Promise<AcpPromptResult> {
-    const cursors = readSessionCursors(this.home, session.sessionId)
+    const cursors =
+      preCursors !== undefined
+        ? preCursors
+        : readSessionCursors(this.home, session.sessionId)
     turn.metaFloorIdx =
       cursors === null
         ? null
@@ -1423,11 +1638,12 @@ export class AntigravityRuntime {
     if (!turn.isCurrentSegment(segmentToken) || !turn.isActive) return result
     const checkStepsError =
       result.stopReason === 'end_turn' || result.stopReason === 'refusal'
-    const hidden = this.harvestSessionTurnData(session, {
+    const turnData = this.harvestSessionTurnData(session, {
       turn,
       lastStepIdx: turn.lastStepIdx,
       checkStepsError,
     })
+    const hidden = turnData?.hiddenError
     if (hidden !== undefined) {
       if (hidden.needsRebuild) conv.needsRebuild = true
       if (hidden.kind === 'invalid_thinking_signature') {
@@ -1435,6 +1651,17 @@ export class AntigravityRuntime {
       }
       this.recordRetryCooldown(session.model, hidden)
       throw toHiddenLlmError(hidden)
+    }
+    if (
+      checkStepsError &&
+      !turn.segmentHasOutput &&
+      (turn.lastStepIdx === null || turnData === undefined) &&
+      resolveSessionDbPath(this.home, session.sessionId).kind !== 'missing'
+    ) {
+      throw new LlmError(
+        'Antigravity produced no output and session DB could not be read',
+        'PROVIDER_ERROR',
+      )
     }
     return result
   }
@@ -1446,7 +1673,7 @@ export class AntigravityRuntime {
       lastStepIdx?: number | null
       checkStepsError?: boolean
     },
-  ): HiddenTurnError | undefined {
+  ): SessionTurnData | undefined {
     if (this.lifecycle !== 'active') return undefined
     const data = readSessionTurnData(this.home, session.sessionId, {
       metaFloorIdx: null,
@@ -1458,7 +1685,7 @@ export class AntigravityRuntime {
     if (options.turn !== undefined && data.estimatedTokensUsed !== undefined) {
       options.turn.estimatedContextTokens = data.estimatedTokensUsed
     }
-    return data.hiddenError
+    return data
   }
 
   private async selectModelAndEffort(
@@ -1693,9 +1920,11 @@ export class AntigravityRuntime {
     }
 
     await this.ensureCapacity(conv.key)
-    let forkedSid: string | undefined
-    let forkedClosed = false
-    let openCompleted = false
+    const forkState = {
+      forkedSid: undefined as string | undefined,
+      forkedClosed: false,
+      openCompleted: false,
+    }
     try {
       this.dropResumableSession(conv.key)
       const advertisedToolDigests = new Map(
@@ -1716,55 +1945,14 @@ export class AntigravityRuntime {
         fallbackModel: checkpoint.model,
         fallbackEffort: checkpoint.effort,
         metaFloorIdx: checkpoint.lastGenMetaIdx + 1,
-        open: async ({ cwd, mcpServers, _meta, listener }) => {
-          const sessionId = checkpoint.acpSessionId
-          const forked = await this.openClaimed(proc, sessionId, 'fork', () =>
-            proc.forkSession(
-              { sessionId, cwd, mcpServers, ...(_meta ? { _meta } : {}) },
-              listener,
-              SESSION_TIMEOUT_MS,
-            ),
-          )
-          await this.claimCreatedSession(proc, forked.sessionId)
-          forkedSid = forked.sessionId
-          forkedClosed = false
-          const forkedCursors = readSessionCursors(this.home, forkedSid)
-          if (
-            forkedCursors === null ||
-            forkedCursors.lastStepIdx < checkpoint.lastStepIdx
-          ) {
-            throw new Error('Forked session DB is missing or incomplete')
-          }
-          const needsTruncate =
-            forkedCursors.lastStepIdx > checkpoint.lastStepIdx ||
-            forkedCursors.nextMetaIdx - 1 > checkpoint.lastGenMetaIdx ||
-            forkedCursors.lastExecMetaIdx > checkpoint.lastExecMetaIdx
-          if (!needsTruncate) {
-            openCompleted = true
-            return forked
-          }
-          const closed = await proc.closeSession(forkedSid)
-          if (!closed) {
-            throw new Error('Failed to close forked session before truncation')
-          }
-          forkedClosed = true
-          if (!truncateSessionDb(this.home, forkedSid, checkpoint)) {
-            throw new Error(`Failed to truncate forked session DB ${forkedSid}`)
-          }
-          forkedClosed = false
-          const resumed = await proc.resumeSession(
-            {
-              sessionId: forkedSid,
-              cwd,
-              mcpServers,
-              ...(_meta !== undefined ? { _meta } : {}),
-            },
-            listener,
-            SESSION_TIMEOUT_MS,
-          )
-          openCompleted = true
-          return resumed
-        },
+        open: (ctx) =>
+          this.forkTruncateAndResume(
+            proc,
+            checkpoint.acpSessionId,
+            checkpoint,
+            ctx,
+            forkState,
+          ),
       })
 
       conv.systemHash = checkpoint.systemHash
@@ -1783,33 +1971,230 @@ export class AntigravityRuntime {
       }
       return { blocks, priorKnownTools }
     } catch (error) {
-      if (
-        forkedSid !== undefined &&
-        forkedSid !== checkpoint.acpSessionId &&
-        !openCompleted &&
-        conv.session?.sessionId !== forkedSid
-      ) {
-        if (proc.hasExited) {
-          this.releaseClaimedSession(proc, forkedSid)
-          removeSessionArtifacts(this.home, forkedSid)
-        } else if (!this.deferredCleanupByProc.get(proc)?.has(forkedSid)) {
-          const closed = forkedClosed
-            ? true
-            : await proc.closeSession(forkedSid).catch(() => false)
-          if (closed || proc.hasExited) {
-            this.releaseClaimedSession(proc, forkedSid)
-            removeSessionArtifacts(this.home, forkedSid)
-          } else {
-            this.deferSessionCleanup(proc, forkedSid)
-          }
-        }
-      }
+      await this.cleanupAbandonedFork(
+        conv,
+        proc,
+        checkpoint.acpSessionId,
+        forkState,
+      )
       this.host.log.warn(
         `runtime: checkpoint restore failed for ${checkpoint.acpSessionId} (${error instanceof Error ? error.message : String(error)}); falling back to session/new`,
       )
       return undefined
     } finally {
       this.pendingSessionSlots.delete(conv.key)
+    }
+  }
+
+  private canTruncateInPlace(conv: Conversation, targetSid: string): boolean {
+    if (this.isSessionBlockedForReuse(conv, targetSid)) return false
+    if (this.checkpointedAcpIds.has(targetSid)) return false
+    for (const other of this.conversations.values()) {
+      if (other === conv) continue
+      if (
+        other.session?.sessionId === targetSid ||
+        other.lastCleanCheckpoint?.acpSessionId === targetSid
+      ) {
+        return false
+      }
+    }
+    for (const staged of this.stagedCheckpoints.values()) {
+      if (staged.acpSessionId === targetSid) return false
+    }
+    return true
+  }
+
+  private async forkTruncateAndResume(
+    proc: AcpProcess,
+    sourceSid: string,
+    cursors: TruncateSessionCursors,
+    ctx: {
+      cwd: string
+      mcpServers: {
+        type: 'http'
+        name: string
+        url: string
+        headers: { name: string; value: string }[]
+      }[]
+      _meta?: {
+        antigravity: {
+          systemPrompt: { append: string }
+        }
+      }
+      listener: AcpSessionListener
+    },
+    forkState: {
+      forkedSid: string | undefined
+      forkedClosed: boolean
+      openCompleted: boolean
+    },
+  ): Promise<AcpSessionResult> {
+    const { cwd, mcpServers, _meta, listener } = ctx
+    const forked = await this.openClaimed(proc, sourceSid, 'fork', () =>
+      proc.forkSession(
+        { sessionId: sourceSid, cwd, mcpServers, ...(_meta ? { _meta } : {}) },
+        listener,
+        SESSION_TIMEOUT_MS,
+      ),
+    )
+    await this.claimCreatedSession(proc, forked.sessionId)
+    forkState.forkedSid = forked.sessionId
+    forkState.forkedClosed = false
+    const forkedCursors = readSessionCursors(this.home, forked.sessionId)
+    if (
+      forkedCursors === null ||
+      forkedCursors.lastStepIdx < cursors.lastStepIdx
+    ) {
+      throw new Error('Forked session DB is missing or incomplete')
+    }
+    const needsTruncate =
+      forkedCursors.lastStepIdx > cursors.lastStepIdx ||
+      forkedCursors.nextMetaIdx - 1 > cursors.lastGenMetaIdx ||
+      forkedCursors.lastExecMetaIdx > cursors.lastExecMetaIdx
+    if (!needsTruncate) {
+      forkState.openCompleted = true
+      return forked
+    }
+    const closed = await proc.closeSession(forked.sessionId)
+    if (!closed) {
+      throw new Error('Failed to close forked session before truncation')
+    }
+    forkState.forkedClosed = true
+    if (!truncateSessionDb(this.home, forked.sessionId, cursors)) {
+      throw new Error(
+        `Failed to truncate forked session DB ${forked.sessionId}`,
+      )
+    }
+    forkState.forkedClosed = false
+    const resumed = await proc.resumeSession(
+      {
+        sessionId: forked.sessionId,
+        cwd,
+        mcpServers,
+        ...(_meta !== undefined ? { _meta } : {}),
+      },
+      listener,
+      SESSION_TIMEOUT_MS,
+    )
+    forkState.openCompleted = true
+    return resumed
+  }
+
+  private async cleanupAbandonedFork(
+    conv: Conversation,
+    proc: AcpProcess,
+    sourceSid: string,
+    forkState: {
+      forkedSid: string | undefined
+      forkedClosed: boolean
+      openCompleted: boolean
+    },
+  ): Promise<void> {
+    const { forkedSid, forkedClosed, openCompleted } = forkState
+    if (
+      forkedSid === undefined ||
+      forkedSid === sourceSid ||
+      openCompleted ||
+      conv.session?.sessionId === forkedSid
+    ) {
+      return
+    }
+    if (proc.hasExited) {
+      this.releaseClaimedSession(proc, forkedSid)
+      removeSessionArtifacts(this.home, forkedSid)
+    } else if (!this.deferredCleanupByProc.get(proc)?.has(forkedSid)) {
+      const closed = forkedClosed
+        ? true
+        : await proc.closeSession(forkedSid).catch(() => false)
+      if (closed || proc.hasExited) {
+        this.releaseClaimedSession(proc, forkedSid)
+        removeSessionArtifacts(this.home, forkedSid)
+      } else {
+        this.deferSessionCleanup(proc, forkedSid)
+      }
+    }
+  }
+
+  private async rollbackAndResumeSession(
+    conv: Conversation,
+    proc: AcpProcess,
+    options: {
+      sourceSid: string
+      cursors: TruncateSessionCursors
+      system?: string
+      hasHistory: boolean
+      advertisedTools: readonly BridgeTool[]
+      advertisedToolDigests: Map<string, string>
+      knownTools: Map<string, string>
+    },
+  ): Promise<boolean> {
+    if (resolveSessionDbPath(this.home, options.sourceSid).kind !== 'ok') {
+      return false
+    }
+    if (this.isSessionBlockedForReuse(conv, options.sourceSid)) {
+      return false
+    }
+    const inPlace = this.canTruncateInPlace(conv, options.sourceSid)
+    const forkState = {
+      forkedSid: undefined as string | undefined,
+      forkedClosed: false,
+      openCompleted: false,
+    }
+    try {
+      await this.openSessionWithTenant(conv, proc, {
+        system: options.system,
+        hasHistory: options.hasHistory,
+        advertisedTools: options.advertisedTools,
+        advertisedToolDigests: options.advertisedToolDigests,
+        knownTools: options.knownTools,
+        excludeSid: options.sourceSid,
+        fallbackModel: undefined,
+        fallbackEffort: undefined,
+        metaFloorIdx: options.cursors.lastGenMetaIdx + 1,
+        open: async (ctx) => {
+          if (!inPlace) {
+            return this.forkTruncateAndResume(
+              proc,
+              options.sourceSid,
+              options.cursors,
+              ctx,
+              forkState,
+            )
+          }
+          const { cwd, mcpServers, _meta, listener } = ctx
+          this.claimSession(proc, options.sourceSid)
+          if (!truncateSessionDb(this.home, options.sourceSid, options.cursors)) {
+            this.releaseClaimedSession(proc, options.sourceSid)
+            throw new Error(
+              `Failed to truncate session DB ${options.sourceSid} for rollback`,
+            )
+          }
+          try {
+            return await proc.resumeSession(
+              {
+                sessionId: options.sourceSid,
+                cwd,
+                mcpServers,
+                ...(_meta !== undefined ? { _meta } : {}),
+              },
+              listener,
+              SESSION_TIMEOUT_MS,
+            )
+          } catch (error) {
+            if (error instanceof JsonRpcRemoteError || proc.hasExited) {
+              this.releaseClaimedSession(proc, options.sourceSid)
+            }
+            throw error
+          }
+        },
+      })
+      return true
+    } catch (error) {
+      await this.cleanupAbandonedFork(conv, proc, options.sourceSid, forkState)
+      this.host.log.warn(
+        `runtime: step rollback failed for ${options.sourceSid} (${error instanceof Error ? error.message : String(error)}); falling back`,
+      )
+      return false
     }
   }
 
@@ -2519,6 +2904,9 @@ export class AntigravityRuntime {
       ) {
         return { kind: 'continuation' }
       }
+      if (failed.mode === 'prompt' && failed.rollbackCursors !== undefined) {
+        return undefined
+      }
       const trailing = extractTrailingUserInput(failed.committedIds)
       if (trailing !== undefined) {
         return { kind: 'messages', messages: trailing }
@@ -2718,6 +3106,9 @@ export class AntigravityRuntime {
             failedTurn: {
               committedIds: [...conv.failedTurn.committedIds],
               mode: conv.failedTurn.mode,
+              ...(conv.failedTurn.rollbackCursors !== undefined
+                ? { rollbackCursors: { ...conv.failedTurn.rollbackCursors } }
+                : {}),
             },
           }
         : {}),
@@ -3075,6 +3466,8 @@ const HIDDEN_ERROR_CODES: Record<HiddenTurnError['kind'], LlmErrorCode> = {
   transient_not_found: 'SERVER',
   model_not_found: 'UNKNOWN_MODEL',
   invalid_request: 'INVALID_REQUEST',
+  network_error: 'TRANSPORT',
+  unknown_step_error: 'PROVIDER_ERROR',
 }
 
 function toHiddenLlmError(hidden: HiddenTurnError): LlmError {
