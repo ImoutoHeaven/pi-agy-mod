@@ -47,6 +47,7 @@ import type {
   SessionCursors,
   TruncateSessionCursors,
 } from './session-db.ts'
+import { extractPromptTextAndImages } from './trajectory-proof.ts'
 import { digest, sameSessionName } from './util.ts'
 
 export interface SnapshotSessionInfo {
@@ -174,27 +175,6 @@ export function extractExpectedImages(
       (b): b is Extract<ContentBlock, { type: 'image' }> => b.type === 'image',
     )
     .map((b) => ({ data: b.data, mimeType: b.mimeType }))
-}
-
-export function extractPromptTextAndImages(
-  blocks: readonly AcpPromptBlock[],
-): {
-  readonly joinedText: string
-  readonly images: ExpectedImageContent[]
-} {
-  const joinedText = blocks
-    .filter(
-      (b): b is Extract<AcpPromptBlock, { type: 'text' }> => b.type === 'text',
-    )
-    .map((b) => b.text)
-    .join('')
-  const images: ExpectedImageContent[] = blocks
-    .filter(
-      (b): b is Extract<AcpPromptBlock, { type: 'image' }> =>
-        b.type === 'image',
-    )
-    .map((b) => ({ data: b.data, mimeType: b.mimeType }))
-  return { joinedText, images }
 }
 
 export function buildExpectedToolCallProofs(

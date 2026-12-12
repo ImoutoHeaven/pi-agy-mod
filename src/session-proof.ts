@@ -5,6 +5,8 @@
  */
 
 import type { DatabaseSync } from 'node:sqlite'
+import type { AcpPromptBlock } from './history.ts'
+import { isRecord } from './util.ts'
 import {
   asBytes,
   asInt,
@@ -32,6 +34,7 @@ import {
   decodeGenMetadataRefs,
   decodePlannerResponse,
   decodeUserInput,
+  extractPromptTextAndImages,
   extractVerifiedToolStep,
   matchToolCallProof,
   unwrapStepPayload,
@@ -90,12 +93,35 @@ export type DurableProofResult =
     }
   | { readonly ok: false; readonly reason: string }
 
-export interface ToolBatchProofRequest {
-  readonly fromStepIdx: number
-  readonly toStepIdx?: number
-  readonly expectedCalls: readonly ExpectedToolCallProof[]
-  readonly expectedLeadingInputTexts?: readonly string[]
-  readonly expectedLeadingInputImages?: readonly ExpectedImageContent[]
+export type ToolBatchProofRequest =
+  | {
+      readonly fromStepIdx: number
+      readonly toStepIdx: number
+      readonly expectedCalls: readonly ExpectedToolCallProof[]
+      readonly sentBlocks: readonly AcpPromptBlock[]
+      readonly expectedLeadingInputTexts?: never
+      readonly expectedLeadingInputImages?: never
+    }
+  | {
+      readonly fromStepIdx: number
+      readonly toStepIdx?: number
+      readonly expectedCalls: readonly ExpectedToolCallProof[]
+      readonly sentBlocks?: never
+      readonly expectedLeadingInputTexts?: readonly string[]
+      readonly expectedLeadingInputImages?: readonly ExpectedImageContent[]
+    }
+
+function isValidSentPromptBlocks(blocks: unknown): blocks is readonly AcpPromptBlock[] {
+  if (!Array.isArray(blocks)) return false
+  for (const block of blocks) {
+    if (!isRecord(block)) return false
+    if (block.type === 'text') {
+      if (typeof block.text !== 'string') return false
+    } else if (block.type !== 'image' || typeof block.data !== 'string' || typeof block.mimeType !== 'string') {
+      return false
+    }
+  }
+  return true
 }
 
 export type ToolBatchProofResult =
@@ -748,6 +774,17 @@ function decodeValidatedPlannerStep(row: StreamedStepRow) {
   return { ok: true as const, executionId: execRes.executionId, pr }
 }
 
+function matchesProjectedUserInput(
+  ui: { readonly texts: readonly string[]; readonly images: readonly VerifiedImageEntry[] },
+  expectedText: string,
+  expectedImages: readonly ExpectedImageContent[],
+): boolean {
+  return (
+    ui.texts.join('') === expectedText &&
+    verifyImageSequence(ui.images, expectedImages)
+  )
+}
+
 function matchesExpectedUserInput(
   ui: { readonly texts: readonly string[]; readonly images: readonly VerifiedImageEntry[] },
   expectedTexts: readonly string[] | undefined,
@@ -930,11 +967,12 @@ export function verifyControlledTurnEvidence(
               unrecoveredError.sawInputAfter = true
             }
             if (request.expectInput && state.inputStepIdx === undefined) {
-              const expectedText = request.expectedInputText ?? ''
-              const expectedImages = request.expectedInputImages ?? []
               if (
-                uiRes.texts.join('') !== expectedText ||
-                !verifyImageSequence(uiRes.images, expectedImages)
+                !matchesProjectedUserInput(
+                  uiRes,
+                  request.expectedInputText ?? '',
+                  request.expectedInputImages ?? [],
+                )
               ) {
                 earlyFailure = { ok: false, reason: 'missing_or_mismatched_input' }
                 return false
@@ -942,8 +980,11 @@ export function verifyControlledTurnEvidence(
               state.inputStepIdx = uiRes.idx
             } else {
               if (
-                uiRes.texts.join('') !== request.continuePromptText ||
-                uiRes.images.length > 0
+                !matchesProjectedUserInput(
+                  uiRes,
+                  request.continuePromptText ?? '',
+                  [],
+                )
               ) {
                 earlyFailure = { ok: false, reason: 'missing_or_mismatched_input' }
                 return false
@@ -1562,13 +1603,22 @@ export function verifyToolBatchInTrajectory(
   sessionId: string,
   request: ToolBatchProofRequest,
 ): ToolBatchProofResult {
+  const { sentBlocks } = request
+  const hasSentBlocks = sentBlocks !== undefined
+  const hasRawLeadingInput =
+    request.expectedLeadingInputTexts !== undefined ||
+    request.expectedLeadingInputImages !== undefined
   if (
     !Number.isSafeInteger(request.fromStepIdx) ||
     request.fromStepIdx < 0 ||
     (request.toStepIdx !== undefined &&
       (!Number.isSafeInteger(request.toStepIdx) ||
         request.toStepIdx < request.fromStepIdx)) ||
-    request.expectedCalls.length === 0
+    request.expectedCalls.length === 0 ||
+    (hasSentBlocks &&
+      (hasRawLeadingInput ||
+        request.toStepIdx === undefined ||
+        !isValidSentPromptBlocks(sentBlocks)))
   ) {
     return { ok: false, reason: 'invalid_args' }
   }
@@ -1587,10 +1637,14 @@ export function verifyToolBatchInTrajectory(
       ) {
         return { ok: false, reason: 'cursor_not_found' }
       }
-      const expectsLeadingInput =
-        request.expectedLeadingInputTexts !== undefined ||
-        request.expectedLeadingInputImages !== undefined
+      const projectedSentInput = hasSentBlocks
+        ? extractPromptTextAndImages(sentBlocks)
+        : undefined
+      const expectsLeadingInput = hasSentBlocks
+        ? sentBlocks.length > 0
+        : hasRawLeadingInput
       if (
+        !hasSentBlocks &&
         (request.expectedLeadingInputTexts?.length ?? 0) > 0 &&
         (request.expectedLeadingInputImages?.length ?? 0) > 0
       ) {
@@ -1630,18 +1684,24 @@ export function verifyToolBatchInTrajectory(
               earlyFailure = { ok: false, reason: 'unexpected_prompt_in_batch' }
               return false
             }
-            const uiRes = decodeValidatedUserInput(row)
+            const uiRes = decodeValidatedUserInput(row, hasSentBlocks)
             if (!uiRes.ok) {
               earlyFailure = { ok: false, reason: uiRes.reason }
               return false
             }
-            if (
-              !matchesExpectedUserInput(
-                uiRes,
-                request.expectedLeadingInputTexts,
-                request.expectedLeadingInputImages,
-              )
-            ) {
+            const inputMatches =
+              projectedSentInput !== undefined
+                ? matchesProjectedUserInput(
+                    uiRes,
+                    projectedSentInput.joinedText,
+                    projectedSentInput.images,
+                  )
+                : matchesExpectedUserInput(
+                    uiRes,
+                    request.expectedLeadingInputTexts,
+                    request.expectedLeadingInputImages,
+                  )
+            if (!inputMatches) {
               earlyFailure = { ok: false, reason: 'missing_or_mismatched_input' }
               return false
             }

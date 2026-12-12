@@ -2828,6 +2828,40 @@ test('regression (#125): verifyToolBatchInTrajectory verified leading DONE 14 an
     'missing_or_mismatched_input',
   )
 
+  // agy 1.5.29 step 14 stores text (2, 3.1) and ordered Media (9) separately.
+  const media = (bytes, extra = Buffer.alloc(0)) => pbBytesField(9, Buffer.concat([
+    pbStringField(1, 'image/png'), pbBytesField(2, bytes), extra,
+  ]))
+  const first = { type: 'image', data: imgB64, mimeType: 'image/png' }
+  const second = { ...first, data: 'Yg==' }
+  const sentBlocks = [{ type: 'text', text: 'a' }, first, { type: 'text', text: 'b' }, second]
+  const verifySent = (overrides = {}) => verifyToolBatchInTrajectory(home, 'lead-14', {
+    fromStepIdx: 2, toStepIdx: 3, sentBlocks,
+    expectedCalls: [{ name: 'bash', expectedResultText: 'done' }], ...overrides,
+  })
+  const setInput = (extra = Buffer.alloc(0), payload = Buffer.alloc(0)) => {
+    db1.prepare('UPDATE steps SET step_payload = ? WHERE idx = 2').run(Buffer.concat([
+      pbStringField(2, 'ab'), pbBytesField(3, pbStringField(1, 'a')),
+      pbBytesField(3, pbStringField(1, 'b')), extra, media(imgBytes, payload), media(Buffer.from('b')),
+    ]))
+  }
+  setInput()
+  assert.equal(verifySent().ok, true)
+  assert.equal(verifySent({ toStepIdx: undefined }).reason, 'invalid_args')
+  assert.equal(verifySent({ expectedLeadingInputTexts: ['ab'] }).reason, 'invalid_args')
+  for (const blocks of [
+    [sentBlocks[0], second, sentBlocks[2], first],
+    [{ type: 'text', text: 'changed' }, first, second],
+    [...sentBlocks.slice(0, 3), { ...second, mimeType: 'image/jpeg' }],
+    [...sentBlocks.slice(0, 3), { ...second, data: 'Yw==' }],
+  ]) assert.equal(verifySent({ sentBlocks: blocks }).reason, 'missing_or_mismatched_input')
+  setInput(pbBytesField(3, pbBytesField(2, Buffer.alloc(0))))
+  assert.equal(verifySent().ok, false, 'unresolved context scope is not literal input')
+  for (const field of [3, 18]) {
+    setInput(undefined, pbBytesField(field, Buffer.from('other')))
+    assert.equal(verifySent().ok, false, 'another Media payload overrides inline_data')
+  }
+
   // Rejects 14 following a tool, second 14, non-DONE 14, and 101 SYSTEM_MESSAGE.
   db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (4, 132, 3, ?), (5, 14, 3, ?)').run(
     makeGenericToolDonePayload({ callId: 'tc3', name: 'read', resultText: 'ok' }),

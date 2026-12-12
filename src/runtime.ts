@@ -138,9 +138,11 @@ import {
   STEP_TYPE,
   STOP_REASON,
   TrajectoryDigestHasher,
+  extractPromptTextAndImages,
 } from './trajectory-proof.ts'
 import {
   abortable,
+  deferred,
   digest,
   isRecord,
   isValidSessionId,
@@ -176,7 +178,6 @@ import {
   collectAndSortRecoveryCandidates,
   cursorsMatchBoundary,
   evaluateParkedBranchValidity,
-  extractPromptTextAndImages,
   findMatchingRecoveryToolAnchor,
   hasImageBlock,
   hasSendablePromptContent,
@@ -205,6 +206,7 @@ const EMAIL_CACHE_TTL_MS = 10_000
 const STARTUP_TIMEOUT_MS = 120_000
 const SESSION_TIMEOUT_MS = 120_000
 const STALL_CANCEL_GRACE_MS = 1_000
+const DISPOSE_SETTLE_TIMEOUT_MS = 5_000
 const MAX_RETRY_COOLDOWN_MS = 90_000
 const STALE_ARTIFACT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
 const TOUCH_DEBOUNCE_MS = 60_000
@@ -524,6 +526,11 @@ export class AntigravityRuntime {
     return account ? { ...snapshot, account } : snapshot
   }
 
+  private notifyModelsChanged(): void {
+    if (this.lifecycle !== 'active') return
+    this.host.onModelsChanged()
+  }
+
   async warmup(
     options: { force?: boolean; signal?: AbortSignal } = {},
   ): Promise<void> {
@@ -544,10 +551,8 @@ export class AntigravityRuntime {
       let claimed = false
       await this.ensureCapacity(warmupSlotKey)
       try {
-        if (this.lifecycle !== 'active') {
-          throw new LlmError('Antigravity ACP runtime is disposed.', 'PROVIDER_ERROR')
-        }
         proc = await this.ensureProcess()
+        this.shutdown.signal.throwIfAborted()
         const created = await proc.newSession(
           { cwd: this.preflight?.workspace ?? this.home, mcpServers: [] },
           {
@@ -557,9 +562,10 @@ export class AntigravityRuntime {
           SESSION_TIMEOUT_MS,
         )
         createdSid = created.sessionId
-        await this.claimCreatedSession(proc, createdSid)
+        await this.claimCreatedSession(proc, createdSid, true)
         claimed = true
         this.pendingSessionSlots.delete(warmupSlotKey)
+        this.shutdown.signal.throwIfAborted()
         if (
           this.catalog.observe(
             created.configOptions,
@@ -567,34 +573,35 @@ export class AntigravityRuntime {
             created._meta?.antigravity?.tier,
           )
         ) {
-          this.host.onModelsChanged()
+          this.notifyModelsChanged()
         }
+        this.shutdown.signal.throwIfAborted()
       } finally {
         this.pendingSessionSlots.delete(warmupSlotKey)
-        if (
-          proc !== undefined &&
-          createdSid !== undefined &&
-          claimed &&
-          this.claimedByProc.get(proc)?.has(createdSid) === true
-        ) {
-          this.closingSessionSlots.set(warmupSlotKey, createdSid)
-          try {
-            const closed = proc.hasExited
-              ? true
-              : await proc.closeSession(createdSid).catch(() => false)
-            if (closed || proc.hasExited) {
-              this.releaseClaimedSession(proc, createdSid)
-              if (!this.isAcpIdProtected(createdSid)) {
-                removeSessionArtifacts(this.home, createdSid)
+        if (proc !== undefined && createdSid !== undefined) {
+          if (claimed && this.claimedByProc.get(proc)?.has(createdSid) === true) {
+            this.closingSessionSlots.set(warmupSlotKey, createdSid)
+            try {
+              const closed = proc.hasExited
+                ? true
+                : await proc.closeSession(createdSid).catch(() => false)
+              if (closed || proc.hasExited) {
+                this.releaseClaimedSession(proc, createdSid)
+                if (!this.isAcpIdProtected(createdSid)) {
+                  removeSessionArtifacts(this.home, createdSid)
+                }
+              } else {
+                this.deferSessionCleanup(proc, createdSid)
               }
-            } else {
-              this.deferSessionCleanup(proc, createdSid)
+            } finally {
+              this.closingSessionSlots.delete(warmupSlotKey)
             }
-          } finally {
-            this.closingSessionSlots.delete(warmupSlotKey)
+          } else if (claimed && proc.hasExited) {
+            this.deferSessionCleanup(proc, createdSid)
           }
         }
         if (
+          this.lifecycle === 'active' &&
           wasIdle &&
           this.activeStreams === 0 &&
           this.conversations.size === 0 &&
@@ -1285,86 +1292,127 @@ export class AntigravityRuntime {
   async dispose(options?: { preserveArtifacts?: boolean }): Promise<void> {
     if (this.disposal !== undefined) return this.disposal
     const preserve = options?.preserveArtifacts === true
+    const gate = deferred<void>()
+    this.disposal = gate.promise
+    this.runDispose(preserve).then(
+      () => gate.resolve(),
+      (err) => gate.reject(err instanceof Error ? err : new Error(String(err))),
+    )
+    return gate.promise
+  }
+
+  private async runDispose(preserve: boolean): Promise<void> {
+    const procs = this.quiesceForDispose(preserve)
+    await this.joinForDispose(procs)
+    await this.finalizeDispose(preserve, procs)
+  }
+
+  private quiesceForDispose(preserve: boolean): Set<AcpProcess> {
     this.preserveOnDispose = preserve
     this.lifecycle = 'disposing'
-    this.shutdown.abort()
+    this.shutdown.abort(
+      new LlmError('Antigravity ACP runtime is disposed.', 'PROVIDER_ERROR', {
+        kind: 'disposed',
+        disposition: 'permanent',
+      }),
+    )
     this.stopSweeper()
     this.modelCooldownUntilMs.clear()
     this.branchStates.clear()
-    const work = (async () => {
-      const ownedSessions: {
-        sid: string
-        proc: AcpProcess | undefined
-        ephemeral: boolean
-      }[] = []
-      for (const conv of this.conversations.values()) {
-        conv.epoch++
-        if (preserve && conv.verifiedToolSnapshot !== undefined) {
-          this.checkpointedAcpIds.add(conv.verifiedToolSnapshot.acpSessionId)
-        }
-        conv.parkedHandoff?.turn.abandon('Runtime disposed.')
-        conv.parkedHandoff = undefined
-        conv.turn?.abandon('Runtime disposed.')
-        conv.turn = undefined
-        const sid = conv.session?.sessionId
-        const convProc = conv.session?.process
-        const toolSid = conv.verifiedToolSnapshot?.acpSessionId
-        if (!preserve && toolSid && toolSid !== sid) {
-          ownedSessions.push({
-            sid: toolSid,
-            proc: this.findClaimingProc(toolSid),
-            ephemeral: false,
-          })
-        }
-        this.clearSession(conv)
-        if (sid) {
-          ownedSessions.push({ sid, proc: convProc, ephemeral: conv.ephemeral })
-        }
+    const ownedSessions: {
+      sid: string
+      proc: AcpProcess | undefined
+      ephemeral: boolean
+    }[] = []
+    for (const conv of this.conversations.values()) {
+      conv.epoch++
+      if (preserve && conv.verifiedToolSnapshot !== undefined) {
+        this.checkpointedAcpIds.add(conv.verifiedToolSnapshot.acpSessionId)
       }
-      this.conversations.clear()
-      this.tenants.clear()
-      this.pendingSessionSlots.clear()
-      this.closingSessionSlots.clear()
-      this.closingIsolatedCloses.clear()
-      this.resetSeqByKey.clear()
-      const proc = this.process
-      const startingProc = this.startingProc
-      this.process = undefined
-      this.startingProc = undefined
-      if (preserve) {
-        this.resumableSessions.clear()
-      } else {
-        this.clearResumableSessions(true)
-        this.checkpointedAcpIds.clear()
+      conv.parkedHandoff?.turn.abandon('Runtime disposed.')
+      conv.parkedHandoff = undefined
+      const sid = conv.session?.sessionId
+      const convProc = conv.session?.process
+      if (conv.turn?.isActive && sid && convProc?.alive) {
+        convProc.cancel(sid)
       }
-      for (const { sid, proc: convProc, ephemeral } of ownedSessions) {
-        const shouldDelete =
-          ephemeral ||
-          (!preserve && !hasSessionName(this.publishedCheckpointAcpIds, sid))
-        if (shouldDelete) {
-          if (convProc) this.deferSessionCleanup(convProc, sid)
-          else removeSessionArtifacts(this.home, sid)
-        }
+      conv.turn?.abandon('Runtime disposed.')
+      conv.turn = undefined
+      const toolSid = conv.verifiedToolSnapshot?.acpSessionId
+      if (!preserve && toolSid && toolSid !== sid) {
+        ownedSessions.push({
+          sid: toolSid,
+          proc: this.findClaimingProc(toolSid),
+          ephemeral: false,
+        })
       }
-      const procs = new Set<AcpProcess>()
-      if (proc) procs.add(proc)
-      if (startingProc) procs.add(startingProc)
-      for (const p of this.claimedByProc.keys()) procs.add(p)
-      for (const p of this.deferredCleanupByProc.keys()) procs.add(p)
-      await Promise.all([...procs].map((p) => p.stopAndWait()))
-      for (const p of procs) {
-        if (p.hasExited) this.releaseClaimedForProc(p)
+      this.clearSession(conv)
+      if (sid) {
+        ownedSessions.push({ sid, proc: convProc, ephemeral: conv.ephemeral })
       }
-      await this.bridge.close()
-      if (!preserve || this.deferredCleanupByProc.size === 0) {
-        this.checkpointedAcpIds.clear()
+    }
+    this.conversations.clear()
+    this.tenants.clear()
+    this.pendingSessionSlots.clear()
+    this.closingSessionSlots.clear()
+    this.closingIsolatedCloses.clear()
+    this.resetSeqByKey.clear()
+    const proc = this.process
+    const startingProc = this.startingProc
+    this.process = undefined
+    this.startingProc = undefined
+    if (preserve) {
+      this.resumableSessions.clear()
+    } else {
+      this.clearResumableSessions(true)
+      this.checkpointedAcpIds.clear()
+    }
+    for (const { sid, proc: convProc, ephemeral } of ownedSessions) {
+      const shouldDelete =
+        ephemeral ||
+        (!preserve && !hasSessionName(this.publishedCheckpointAcpIds, sid))
+      if (shouldDelete) {
+        if (convProc) this.deferSessionCleanup(convProc, sid)
+        else removeSessionArtifacts(this.home, sid)
       }
-      unregisterHomePid(this.home, this.instanceId)
-      this.state = 'idle'
-      this.lifecycle = 'disposed'
-    })()
-    this.disposal = work
-    return work
+    }
+    const procs = new Set<AcpProcess>()
+    if (proc) procs.add(proc)
+    if (startingProc) procs.add(startingProc)
+    for (const p of this.claimedByProc.keys()) procs.add(p)
+    for (const p of this.deferredCleanupByProc.keys()) procs.add(p)
+    return procs
+  }
+
+  private async joinForDispose(procs: ReadonlySet<AcpProcess>): Promise<void> {
+    await settleWithTimeout(
+      Promise.allSettled([
+        this.preflightPromise,
+        this.starting,
+        this.warmupPromise,
+        this.tierDiscovery,
+        ...[...procs].map((p) => p.stopAndWait(DISPOSE_SETTLE_TIMEOUT_MS)),
+      ]),
+      DISPOSE_SETTLE_TIMEOUT_MS,
+    )
+  }
+
+  private async finalizeDispose(
+    preserve: boolean,
+    procs: Set<AcpProcess>,
+  ): Promise<void> {
+    for (const p of this.claimedByProc.keys()) procs.add(p)
+    for (const p of this.deferredCleanupByProc.keys()) procs.add(p)
+    for (const p of procs) {
+      if (p.hasExited) this.releaseClaimedForProc(p)
+    }
+    await this.bridge.close()
+    if (!preserve || this.deferredCleanupByProc.size === 0) {
+      this.checkpointedAcpIds.clear()
+    }
+    unregisterHomePid(this.home, this.instanceId)
+    this.state = 'idle'
+    this.lifecycle = 'disposed'
   }
 
   private isSessionDispatchable(
@@ -2146,10 +2194,7 @@ export class AntigravityRuntime {
       readonly entryResetSeq: number
       readonly entryGlobalResetSeq: number
       readonly attempt: StreamAttemptState
-      readonly onFinish: (
-        handedOff: boolean,
-        outcome: 'completed' | 'aborted' | 'error',
-      ) => void
+      readonly onFinish: (chunk: Extract<StreamChunk, { type: 'finish' }>) => void
     },
   ): AsyncGenerator<StreamChunk, void> {
     const {
@@ -2266,10 +2311,7 @@ export class AntigravityRuntime {
               conv.needsRebuild = true
             }
           }
-          const stepOutcome: 'completed' | 'aborted' | 'error' =
-            chunk.reason.kind === 'aborted' ? 'aborted' : 'completed'
           const handedOff = chunk.reason.kind === 'tool-calls'
-          onFinish(handedOff, stepOutcome)
           if (handedOff) {
             const publishedIds = chunk.reason.toolCallIds ?? [...seenToolCallIds]
             if (publishedIds.length > 0) {
@@ -2281,6 +2323,9 @@ export class AntigravityRuntime {
           } else if (attempt.emittedToolCallIds.length === 0) {
             attempt.emittedToolCall = false
           }
+          onFinish(chunk)
+          // Persistent tool calls publish after commit. Ephemeral calls cannot wait for closeSession.
+          if (!conv.ephemeral && handedOff) return
         }
         yield chunk
       }
@@ -3035,6 +3080,7 @@ export class AntigravityRuntime {
     let turnRef: AcpTurn | undefined
     let chosenEffort: Effort = this.host.config.defaultEffort
     let handedOffToolCalls = false
+    let deferredToolFinish: Extract<StreamChunk, { type: 'finish' }> | undefined
     const provider = this.host.config.provider
     let split!: ReturnType<typeof splitSystem>
     let systemHash = ''
@@ -3279,12 +3325,10 @@ export class AntigravityRuntime {
           entryResetSeq,
           entryGlobalResetSeq,
           attempt,
-          onFinish: (
-            handedOff: boolean,
-            stepOutcome: 'completed' | 'aborted' | 'error',
-          ) => {
-            handedOffToolCalls = handedOff
-            outcome = stepOutcome
+          onFinish: (chunk: Extract<StreamChunk, { type: 'finish' }>) => {
+            handedOffToolCalls = chunk.reason.kind === 'tool-calls'
+            outcome = chunk.reason.kind === 'aborted' ? 'aborted' : 'completed'
+            if (handedOffToolCalls && !ephemeral) deferredToolFinish = chunk
           },
         }
 
@@ -3507,7 +3551,9 @@ export class AntigravityRuntime {
         }
       }
     }
+    if (deferredToolFinish !== undefined) yield deferredToolFinish
   }
+
   private launchPromptSegment(
     conv: Conversation,
     turn: AcpTurn,
@@ -3921,8 +3967,13 @@ export class AntigravityRuntime {
       session.effort = undefined
     }
 
-    if (source !== 'open' && this.catalog.observe(options)) {
-      this.host.onModelsChanged()
+    if (
+      source !== 'open' &&
+      this.lifecycle === 'active' &&
+      !this.shutdown.signal.aborted &&
+      this.catalog.observe(options)
+    ) {
+      this.notifyModelsChanged()
     }
   }
 
@@ -4269,23 +4320,17 @@ export class AntigravityRuntime {
     sessionId: string,
     handoff: ParkedHandoffState,
     toolResults: readonly Extract<RequestMessage, { role: 'tool' }>[],
-    toStepIdx?: number,
+    toStepIdx: number,
   ) {
     const expectedCalls = buildExpectedToolCallProofs(
       handoff.calls,
       toolResults,
     )
     const fromStepIdx = Math.max(0, handoff.preBatchStepIdx + 1)
-    const { joinedText, images: leadingImages } = extractPromptTextAndImages(
-      handoff.sentBlocks,
-    )
     return verifyToolBatchInTrajectory(this.home, sessionId, {
       fromStepIdx,
-      ...(toStepIdx !== undefined ? { toStepIdx } : {}),
-      ...(joinedText.length > 0 ? { expectedLeadingInputTexts: [joinedText] } : {}),
-      ...(leadingImages.length > 0
-        ? { expectedLeadingInputImages: leadingImages }
-        : {}),
+      toStepIdx,
+      sentBlocks: handoff.sentBlocks,
       expectedCalls,
     })
   }
@@ -5920,12 +5965,7 @@ export class AntigravityRuntime {
         SESSION_TIMEOUT_MS,
       ),
     )
-    try {
-      await this.claimCreatedSession(proc, forked.sessionId)
-    } catch (error) {
-      proc.detachListener(forked.sessionId)
-      throw error
-    }
+    await this.claimCreatedSession(proc, forked.sessionId, false)
     forkState.forkedSid = forked.sessionId
     forkState.forkedClosed = false
     assertValid?.()
@@ -6240,6 +6280,7 @@ export class AntigravityRuntime {
       let openingClosed = false
       const listener: AcpSessionListener = {
         onUpdate: (update: AcpSessionUpdate) => {
+          if (this.lifecycle !== 'active') return
           const session = conv.session
           if (!session || session.tenantKey !== tenantKey) {
             if (
@@ -6320,7 +6361,7 @@ export class AntigravityRuntime {
               active._meta?.antigravity?.tier,
             )
           ) {
-            this.host.onModelsChanged()
+            this.notifyModelsChanged()
           }
           options.assertValid?.()
         }
@@ -6462,12 +6503,7 @@ export class AntigravityRuntime {
           listener,
           SESSION_TIMEOUT_MS,
         )
-        try {
-          await this.claimCreatedSession(proc, created.sessionId)
-        } catch (error) {
-          proc.detachListener(created.sessionId)
-          throw error
-        }
+        await this.claimCreatedSession(proc, created.sessionId, conv.ephemeral)
         return created
       },
     })
@@ -6662,6 +6698,7 @@ export class AntigravityRuntime {
   }
 
   private async runPreflight(): Promise<PreflightResult> {
+    this.shutdown.signal.throwIfAborted()
     if (this.preflight !== undefined && this.preflightFingerprint === undefined) {
       return this.preflight
     }
@@ -6672,16 +6709,11 @@ export class AntigravityRuntime {
     }
     if (this.preflightPromise !== undefined) return this.preflightPromise
     const work = (async (): Promise<PreflightResult> => {
-      if (this.lifecycle !== 'active') {
-        throw new LlmError('Antigravity ACP runtime is disposed.', 'PROVIDER_ERROR')
-      }
       if (this.host.config.requireDoorstop) {
         assertDoorstopAligned(binary)
       }
       const version = await readVersion(binary, this.host.runCommand)
-      if (this.lifecycle !== 'active') {
-        throw new LlmError('Antigravity ACP runtime is disposed.', 'PROVIDER_ERROR')
-      }
+      this.shutdown.signal.throwIfAborted()
       assertSupportedAgyVersion(version, binary)
       const workspace = prepareHome(
         this.home,
@@ -6702,6 +6734,10 @@ export class AntigravityRuntime {
               : false,
         },
       )
+      if (this.lifecycle !== 'active') {
+        unregisterHomePid(this.home, this.instanceId)
+        this.shutdown.signal.throwIfAborted()
+      }
       const result: PreflightResult = {
         binary,
         version,
@@ -6722,15 +6758,14 @@ export class AntigravityRuntime {
   }
 
   private async ensureProcess(): Promise<AcpProcess> {
+    this.shutdown.signal.throwIfAborted()
     if (this.process?.alive) return this.process
     if (this.starting !== undefined) return this.starting
     this.state = 'starting'
     this.lastError = undefined
     const work = (async () => {
       const pre = await this.runPreflight()
-      if (this.lifecycle !== 'active') {
-        throw new LlmError('Antigravity ACP runtime is disposed.', 'PROVIDER_ERROR')
-      }
+      this.shutdown.signal.throwIfAborted()
       const argv = [
         pre.binary,
         'acp',
@@ -6861,9 +6896,7 @@ export class AntigravityRuntime {
       })
       try {
         const init = await proc.start(STARTUP_TIMEOUT_MS)
-        if (this.lifecycle !== 'active') {
-          throw new LlmError('Antigravity ACP runtime is disposed.', 'PROVIDER_ERROR')
-        }
+        this.shutdown.signal.throwIfAborted()
         if (init?.agentInfo?.version) {
           assertSupportedAgyVersion(init.agentInfo.version, pre.binary)
         }
@@ -6872,8 +6905,9 @@ export class AntigravityRuntime {
             init?.agentCapabilities?.promptCapabilities?.image,
           )
         ) {
-          this.host.onModelsChanged()
+          this.notifyModelsChanged()
         }
+        this.shutdown.signal.throwIfAborted()
       } catch (err) {
         proc.stop()
         throw err
@@ -6945,8 +6979,9 @@ export class AntigravityRuntime {
   }
 
   private async ensureCapacity(incomingKey: string): Promise<void> {
-    const release = await this.capacityMutex.acquire('capacity')
+    const release = await this.capacityMutex.acquire('capacity', this.shutdown.signal)
     try {
+      this.shutdown.signal.throwIfAborted()
       if (
         this.countOccupiedLiveSlots(incomingKey) <
         this.host.config.maxLiveSessions
@@ -6979,6 +7014,7 @@ export class AntigravityRuntime {
             continue
           }
           const closed = await this.parkOrCloseIdleSession(victim)
+          this.shutdown.signal.throwIfAborted()
           if (!closed) continue
           if (
             this.countOccupiedLiveSlots(incomingKey) <
@@ -7015,11 +7051,13 @@ export class AntigravityRuntime {
   }
 
   private async sweep(): Promise<void> {
+    if (this.lifecycle !== 'active') return
     const now = this.monotonicNow()
     const dt = Math.min(120_000, Math.max(0, now - this.lastSweepAtMs))
     this.lastSweepAtMs = now
     const ttl = this.host.config.idleSessionTtlMs
     for (const conv of [...this.conversations.values()]) {
+      if (this.lifecycle !== 'active') return
       if (conv.inUse || conv.turn?.isActive || conv.parkedHandoff !== undefined) {
         conv.idleMs = 0
         continue
@@ -7029,6 +7067,7 @@ export class AntigravityRuntime {
       const release = await this.mutex.acquire(conv.key)
       try {
         if (
+          this.lifecycle !== 'active' ||
           conv.inUse ||
           conv.turn?.isActive ||
           conv.parkedHandoff !== undefined ||
@@ -7041,6 +7080,7 @@ export class AntigravityRuntime {
         release()
       }
     }
+    if (this.lifecycle !== 'active') return
     const anyLive = [...this.conversations.values()].some(
       (c) => c.session !== undefined,
     )
@@ -7082,14 +7122,26 @@ export class AntigravityRuntime {
   private async claimCreatedSession(
     proc: AcpProcess,
     sessionId: string,
+    ephemeral: boolean,
   ): Promise<void> {
     try {
+      if (proc.hasExited) this.shutdown.signal.throwIfAborted()
       this.claimSession(proc, sessionId)
     } catch (error) {
       // A pending resume or fork source has a claim but no listener yet.
       const claimed = this.claimedByProc.get(proc)
       const ambiguous = claimed && [...claimed].some((id) => sameSessionName(id, sessionId))
+      if (!ambiguous) proc.detachListener(sessionId)
       if (!proc.hasExited && (ambiguous || !(await proc.closeSession(sessionId)))) proc.stop()
+      // A creation reply can arrive after the shutdown budget, before a claim ever existed.
+      if (
+        this.shutdown.signal.aborted &&
+        (ephemeral || !this.preserveOnDispose) &&
+        !ambiguous &&
+        !(error instanceof SessionBlockedError)
+      ) {
+        this.deferSessionCleanup(proc, sessionId)
+      }
       throw error
     }
   }

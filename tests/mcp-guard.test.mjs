@@ -8,12 +8,15 @@ import { DatabaseSync } from 'node:sqlite'
 import { PassThrough, Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { agentLoop } from '@earendil-works/pi-agent-core'
+import { SessionManager } from '@earendil-works/pi-coding-agent'
 import { AcpProcess } from '../src/acp-process.ts'
+import { inspectCommittedBranch } from '../src/branch.ts'
 import { DEFAULT_CONFIG } from '../src/config.ts'
 import { isValidBridgeTools, toBridgeTools } from '../src/mcp-bridge.ts'
 import { streamPi } from '../src/pi-stream.ts'
 import { AntigravityRuntime } from '../src/runtime.ts'
 import { deferred } from '../src/util.ts'
+import { makeRuntime } from './helpers/runtime.mjs'
 import { addCleanup, makeTempDir } from './helpers/temp.mjs'
 
 const fakeAgy = join(dirname(fileURLToPath(import.meta.url)), 'fake-agy.mjs')
@@ -981,4 +984,46 @@ test('reserved tool name call_tool is rejected before session open and nested ca
   const res = await runPiLoop({ runtime, sessionId: 's-nested-call-tool', userText: 'go', executed })
   assert.deepEqual(executed, [])
   assert.equal(res.newMessages.at(-1).stopReason, 'stop')
+})
+
+test('a persistent toolUse observer can capture the preceding tool group before execution resumes', { timeout: 15_000 }, async (t) => {
+  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_REALISTIC_STEPS: '1' } })
+  const sm = SessionManager.inMemory()
+  const sessionId = sm.getSessionId()
+  const user = {
+    role: 'user',
+    content: 'REALISTIC_TRAJECTORY\nCALL echo {"value":"one"}\nCALL echo {"value":"two"}\nSAY done',
+    timestamp: 1,
+  }
+  sm.appendMessage(user)
+  const executed = []
+  const refs = []
+  const loop = agentLoop(
+    [user],
+    { systemPrompt: 'Test system', messages: [], tools: makePiTools(executed) },
+    {
+      model: testModel,
+      sessionId,
+      convertToLlm: (msgs) => msgs.filter((m) => ['system', 'user', 'assistant', 'toolResult'].includes(m.role)),
+    },
+    undefined,
+    (model, context, options) => streamPi(runtime, model, context, {
+      ...options,
+      onProviderStreamEvent(chunk) {
+        if (chunk.type === 'finish' && chunk.reason.kind === 'tool-calls') {
+          refs.push(runtime.captureRecoveryRef(sessionId, inspectCommittedBranch(sm, model.provider)))
+        }
+      },
+    }),
+  )
+  for await (const event of loop) {
+    if (event.type === 'message_end' && ['assistant', 'toolResult'].includes(event.message.role)) {
+      sm.appendMessage(event.message)
+    }
+  }
+  assert.equal((await loop.result()).at(-1).stopReason, 'stop')
+  assert.deepEqual(executed.map(({ params }) => params.value), ['one', 'two'])
+  assert.equal(refs.length, 2)
+  assert.equal(refs[0], undefined)
+  assert.equal(refs[1]?.coveredCount, 3, 'first user, tool call and result are recoverable at the second finish')
 })

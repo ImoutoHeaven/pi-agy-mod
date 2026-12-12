@@ -28,6 +28,7 @@ import {
   computeBranchPayloadDigest,
   computeCheckpointProjectionDigest,
   EMPTY_INPUT_CONTINUATION,
+  inputPrompt,
   messagePrefixKey,
   prefixContentKey,
 } from '../src/history.ts'
@@ -10883,6 +10884,62 @@ test('CP3b r2: completed steer+park advances clean with preSteer + steerBlocks +
     assert.equal(convN.session.knownTools.has('beta'), false, `${mode} must not retain unverified toolB delta`)
     assert.equal(rNeg.captureCheckpoint(`S-NEG-${mode}`), undefined, `${mode} must never publish clean checkpoint`)
   }
+})
+
+test('CP3b r2: initial mixed text+image tool turn advances clean checkpoint with no next-turn replay and rejects edited interleaving', async (t) => {
+  const logFile = join(makeTempDir(t, 'pi-agy-init-mixed-'), 'prompts.jsonl')
+  const toolA = { name: 'alpha', description: 'A', parameters: { type: 'object' } }
+  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile, FAKE_AGY_REALISTIC_STEPS: '1' } })
+  const run = (messages) => collect(runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-MIX-INIT', system: 'Sys.', tools: [toolA], messages }))
+  const img1 = Buffer.from('init-img-1', 'utf8').toString('base64')
+  const img2 = Buffer.from('init-img-2', 'utf8').toString('base64')
+  const u1 = {
+    id: 'um-init',
+    role: 'user',
+    content: [
+      { type: 'text', text: 'first ' },
+      { type: 'image', data: img1, mimeType: 'image/png' },
+      { type: 'text', text: 'second\nINPLACE_CALL alpha {"x":2}' },
+      { type: 'image', data: img2, mimeType: 'image/png' },
+    ],
+  }
+  const r1a = await run([u1])
+  const tc1 = r1a.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  assert.ok(tc1)
+  const msgs1b = [
+    u1,
+    { id: 'am-init', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tc1] },
+    { id: 'trm-init', role: 'tool', toolCallId: tc1.id, content: [{ type: 'text', text: 'INIT_MIX_OK' }] },
+  ]
+  const r1b = await run(msgs1b)
+  assert.equal(r1b.at(-1)?.reason.kind, 'stop')
+  assert.ok(runtime.captureCheckpoint('S-MIX-INIT'), 'initial mixed text+image tool turn must produce clean checkpoint')
+  const a1Done = makeOwnAssistant('am-done', r1b)
+  const u2 = { id: 'um2', role: 'user', content: [{ type: 'text', text: 'follow up after mixed init' }] }
+  const r2 = await run([...msgs1b, a1Done, u2])
+  assert.equal(r2.at(-1)?.reason.kind, 'stop')
+  const u1Edited = {
+    id: 'um-init',
+    role: 'user',
+    content: [
+      { type: 'image', data: img1, mimeType: 'image/png' },
+      { type: 'text', text: 'first second\nINPLACE_CALL alpha {"x":2}' },
+      { type: 'image', data: img2, mimeType: 'image/png' },
+    ],
+  }
+  const nativeProj = (m) => ({ text: inputPrompt([m]).filter((b) => b.type === 'text').map((b) => b.text).join(''), images: inputPrompt([m]).filter((b) => b.type === 'image') })
+  assert.deepEqual(nativeProj(u1Edited), nativeProj(u1))
+  const r3 = await run([u1Edited, ...msgs1b.slice(1), a1Done, u2, makeOwnAssistant('am2', r2), { id: 'um3', role: 'user', content: [{ type: 'text', text: 'after edited' }] }])
+  assert.equal(r3.at(-1)?.reason.kind, 'stop')
+  const logs = readJsonlLog(logFile)
+  assert.equal(logs.length, 3)
+  assert.equal(logs[0].text, 'first second\nINPLACE_CALL alpha {"x":2}')
+  assert.equal(logs[0].images, 2)
+  assert.equal(logs[1].session, logs[0].session)
+  assert.equal(logs[1].text.includes('<conversation_history>'), false)
+  assert.notEqual(logs[2].session, logs[0].session, 'edited interleaving with same native projection must not reuse session')
+  assert.equal(logs[2].text.includes('<conversation_history>'), true)
+  assert.equal(logs[2].images, 2)
 })
 
 test('CP3b r2: failed deliverToolResult cancels before close and awaits isolateSession before rejecting', async (t) => {

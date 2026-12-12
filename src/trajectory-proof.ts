@@ -5,6 +5,7 @@
  */
 
 import { createHash } from 'node:crypto'
+import type { AcpPromptBlock } from './history.ts'
 import { digest } from './util.ts'
 
 export const STEP_TYPE = {
@@ -144,6 +145,18 @@ function asInt32(v: bigint): number {
 export interface ExpectedImageContent {
   readonly data: string
   readonly mimeType: string
+}
+
+// agy 1.5.29 splits sent blocks into text items and ordered media at ingress.
+// This projection cannot establish Pi block order; only the branch keys can.
+export function extractPromptTextAndImages(blocks: readonly AcpPromptBlock[]) {
+  const texts: string[] = []
+  const images: ExpectedImageContent[] = []
+  for (const block of blocks) {
+    if (block.type === 'text') texts.push(block.text)
+    else images.push({ data: block.data, mimeType: block.mimeType })
+  }
+  return { joinedText: texts.join(''), images }
 }
 
 export type VerifiedImageEntry =
@@ -378,11 +391,15 @@ function decodeMedia(bytes: Uint8Array): VerifiedImageEntry {
   let mime = ''
   let inlineData: Uint8Array | undefined
   const ok = walkProto(bytes, (field, wt, _v, b) => {
-    if (field === 1 && wt === 2 && b) {
+    // Media.payload is a oneof: a blob reference or preprocessed input cannot prove inline bytes.
+    if (field === 3 || field === 18) return false
+    if (field === 1) {
+      if (wt !== 2 || !b || mime !== '') return false
       const s = decodeUtf8(b)
-      if (s === null) return false
+      if (!s) return false
       mime = s
-    } else if (field === 2 && wt === 2) {
+    } else if (field === 2) {
+      if (wt !== 2 || !b || inlineData !== undefined) return false
       inlineData = b
     }
   })
@@ -410,17 +427,19 @@ export function decodeUserInput(
       }
     } else if (field === 3) {
       if (wt !== 2 || !b) return false
-      return walkProto(b, (sf, swt, _sv, sb) => {
-        if (sf === 1) {
-          if (swt !== 2 || !sb) return false
-          const s = decodeUtf8(sb)
-          if (s === null) return false
-          f3Fragments.push(s)
-        }
+      // Each TextOrScopeItem must prove one literal text, not an unresolved context scope.
+      let fragment: string | undefined
+      const valid = walkProto(b, (sf, swt, _sv, sb) => {
+        if (sf !== 1 || swt !== 2 || !sb || fragment !== undefined) return false
+        const text = decodeUtf8(sb)
+        if (text === null) return false
+        fragment = text
       })
-    } else if (wt === 2 && b) {
-      if (field === 5) images.push(decodeImageData(b))
-      else if (field === 9) images.push(decodeMedia(b))
+      if (!valid || fragment === undefined) return false
+      f3Fragments.push(fragment)
+    } else if (field === 5 || field === 9) {
+      if (wt !== 2 || !b) return false
+      images.push(field === 5 ? decodeImageData(b) : decodeMedia(b))
     }
   })
   if (!ok) return null
