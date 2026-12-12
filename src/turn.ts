@@ -16,7 +16,15 @@ import {
 } from './protocol.ts'
 import type { AcpPromptResult, AcpSessionUpdate } from './acp-process.ts'
 import type { BridgeToolResult } from './mcp-bridge.ts'
-import { StreamTextFilter } from './stream-text.ts'
+import {
+  classifyFailure,
+  type ClassifiedFailure,
+  type SegmentState,
+  type SessionCursors,
+  type SessionTurnData,
+} from './session-db.ts'
+import { SegmentTextObserver, StreamTextFilter } from './stream-text.ts'
+import { STEP_STATUS, STEP_TYPE, STOP_REASON } from './trajectory-proof.ts'
 import { AsyncQueue, deferred, type Deferred } from './util.ts'
 
 /** One MCP `tools/call` waiting on Pi to execute the tool. */
@@ -27,13 +35,423 @@ export interface ParkedCall {
   readonly result: Deferred<BridgeToolResult>
 }
 
+export type SegmentSettlementKind =
+  | 'aborted'
+  | 'error'
+  | 'tool_use'
+  | 'continue'
+  | 'length'
+  | 'stop'
+
+/** Pure §3 settlement outcome for one prompt segment or terminal turn boundary. */
+export interface SegmentSettlement {
+  readonly kind: SegmentSettlementKind
+  readonly error?: LlmError
+  readonly canBecomeCleanCheckpoint: boolean
+  readonly needsIsolation: boolean
+  readonly reachedModel: boolean
+  readonly hasSubstantiveOutput: boolean
+  readonly hasThinking: boolean
+  readonly dbUnreadable: boolean
+  readonly segmentState?: SegmentState
+  readonly evidenceCursors?: SessionCursors
+}
+
+/** Pure observation facts collected before running {@link settleSegment}. */
+export interface SegmentObservation {
+  readonly aborted: boolean
+  readonly rpcStopReason?: string
+  readonly rpcError?: LlmError
+  readonly stallError?: LlmError
+  readonly turnData?: SessionTurnData
+  readonly dbPathKind: 'ok' | 'missing' | 'invalid'
+  readonly preCursorsUnavailable?: boolean
+  readonly hasPendingToolBatch: boolean
+  readonly toolBatchPublished?: boolean
+  readonly segmentHasSubstantiveText: boolean
+  readonly segmentHasBannerText: boolean
+  readonly segmentHasThinking: boolean
+  readonly segmentHasToolCall: boolean
+  readonly stepHasSubstantiveText: boolean
+  readonly stepHasToolCall: boolean
+  readonly continuations: number
+  readonly maxContinuations: number
+  readonly outOfOrderObserved: boolean
+}
+
+function errorSpecificityRank(err: LlmError): number {
+  switch (err.kind) {
+    case 'disposed':
+      return 10
+    case 'auth':
+      return 9
+    case 'permission_denied':
+      return 8
+    case 'quota':
+      return 7
+    case 'invalid_thinking_signature':
+    case 'stale_session':
+      return 6
+    case 'context_window':
+      return 5
+    case 'invalid_image':
+    case 'invalid_payload':
+    case 'invalid_request':
+    case 'model_not_found':
+    case 'config_error':
+      return 4
+    case 'rate_limit':
+    case 'server_unavailable':
+    case 'transient_not_found':
+      return 3
+    case 'timeout':
+      return 2
+    case 'network_error':
+    case 'stream_incomplete':
+      return 1
+    default:
+      return 0
+  }
+}
+
+function isSameCauseError(a: LlmError, b: LlmError): boolean {
+  return (
+    a.code === b.code &&
+    a.kind === b.kind &&
+    a.disposition === b.disposition
+  )
+}
+
+function pickMoreSpecificError(
+  candidates: readonly (LlmError | undefined)[],
+): LlmError | undefined {
+  let best: LlmError | undefined
+  let bestRank = -1
+  for (const candidate of candidates) {
+    if (candidate === undefined) continue
+    const rank = errorSpecificityRank(candidate)
+    if (best === undefined || rank > bestRank) {
+      best = candidate
+      bestRank = rank
+    }
+  }
+  if (best === undefined) return undefined
+  let retryAfterSeconds = best.retryAfterSeconds
+  let resetTimestamp = best.resetTimestamp
+  for (const candidate of candidates) {
+    if (candidate === undefined || candidate === best) continue
+    if (!isSameCauseError(best, candidate)) continue
+    if (
+      retryAfterSeconds === undefined &&
+      candidate.retryAfterSeconds !== undefined
+    ) {
+      retryAfterSeconds = candidate.retryAfterSeconds
+    }
+    if (
+      resetTimestamp === undefined &&
+      candidate.resetTimestamp !== undefined
+    ) {
+      resetTimestamp = candidate.resetTimestamp
+    }
+  }
+  if (
+    retryAfterSeconds === best.retryAfterSeconds &&
+    resetTimestamp === best.resetTimestamp
+  ) {
+    return best
+  }
+  return new LlmError(best.message, best.code, {
+    ...(best.kind !== undefined ? { kind: best.kind } : {}),
+    ...(best.disposition !== undefined
+      ? { disposition: best.disposition }
+      : {}),
+    ...(retryAfterSeconds !== undefined ? { retryAfterSeconds } : {}),
+    ...(resetTimestamp !== undefined ? { resetTimestamp } : {}),
+    ...(best.needsRebuild !== undefined
+      ? { needsRebuild: best.needsRebuild }
+      : {}),
+    ...(best.poisonedSignature !== undefined
+      ? { poisonedSignature: best.poisonedSignature }
+      : {}),
+    ...(best.cause !== undefined ? { cause: best.cause } : {}),
+  })
+}
+
+function isConfirmedStopReason(stopReason: string | undefined): boolean {
+  return (
+    stopReason === 'cancelled' ||
+    stopReason === 'end_turn' ||
+    stopReason === 'max_tokens' ||
+    stopReason === 'refusal'
+  )
+}
+
+function isErrorIsolationRequired(
+  errors: readonly (LlmError | undefined)[],
+  obs: Pick<
+    SegmentObservation,
+    'rpcStopReason' | 'outOfOrderObserved' | 'stallError' | 'toolBatchPublished'
+  >,
+): boolean {
+  if (
+    obs.outOfOrderObserved ||
+    obs.stallError !== undefined ||
+    obs.toolBatchPublished === true
+  ) {
+    return true
+  }
+  if (
+    errors.some(
+      (e) =>
+        e !== undefined &&
+        (e.needsRebuild === true || e.disposition === 'stale_session'),
+    )
+  ) {
+    return true
+  }
+  if (
+    obs.rpcStopReason === 'cancelled' ||
+    (obs.rpcStopReason !== undefined &&
+      !isConfirmedStopReason(obs.rpcStopReason))
+  ) {
+    return true
+  }
+  if (obs.rpcStopReason === undefined) {
+    return errors.some(
+      (e) =>
+        e !== undefined &&
+        (e.kind === 'network_error' ||
+          e.kind === 'stream_incomplete' ||
+          e.kind === 'timeout' ||
+          e.kind === 'disposed'),
+    )
+  }
+  return false
+}
+
+export function toLlmError(classified: ClassifiedFailure): LlmError {
+  return new LlmError(classified.message, classified.code, {
+    kind: classified.kind,
+    disposition: classified.disposition,
+    ...(classified.retryAfterSeconds !== undefined
+      ? { retryAfterSeconds: classified.retryAfterSeconds }
+      : {}),
+    ...(classified.resetTimestamp !== undefined
+      ? { resetTimestamp: classified.resetTimestamp }
+      : {}),
+    ...(classified.needsRebuild !== undefined
+      ? { needsRebuild: classified.needsRebuild }
+      : {}),
+    ...(classified.poisonedSignature !== undefined
+      ? { poisonedSignature: classified.poisonedSignature }
+      : {}),
+  })
+}
+
+/**
+ * Pure §3 single settlement decision function for one prompt segment.
+ * Enforces strict priority order:
+ * 1. Explicit local abort/cancel
+ * 2. Unrecovered SQLite 17 / RPC failure / stream disconnect / timeout / stall (more specific wins)
+ * 3. Live pending pre-publication MCP batch -> toolUse
+ * 4. Legal max_tokens -> continue / length (or empty when lacking content and MAX_TOKENS proof)
+ * 5. end_turn with substantive output, or explicit refusal with displayable text -> stop
+ * 6. Remote unexpected cancelled / protocol limits / unknown or missing stop / empty -> error
+ */
+export function settleSegment(obs: SegmentObservation): SegmentSettlement {
+  const reachedModel =
+    obs.segmentHasSubstantiveText ||
+    obs.segmentHasBannerText ||
+    obs.segmentHasThinking ||
+    obs.segmentHasToolCall ||
+    obs.turnData?.reachedModel === true
+  const hasSubstantiveOutput = obs.stepHasSubstantiveText || obs.stepHasToolCall
+  const hasThinking = obs.segmentHasThinking
+  const segmentState = obs.turnData?.segmentState
+  const dbUnreadable =
+    obs.dbPathKind !== 'missing' &&
+    (obs.preCursorsUnavailable === true ||
+      obs.turnData === undefined ||
+      segmentState === 'missing_tables' ||
+      segmentState === 'truncated_or_undecodable')
+  const evidenceCursors = dbUnreadable ? undefined : obs.turnData?.cursors
+  const base = {
+    canBecomeCleanCheckpoint: false,
+    needsIsolation: obs.outOfOrderObserved,
+    reachedModel,
+    hasSubstantiveOutput,
+    hasThinking,
+    dbUnreadable,
+    ...(segmentState !== undefined ? { segmentState } : {}),
+    ...(evidenceCursors !== undefined ? { evidenceCursors } : {}),
+  } as const
+
+  // 1. Explicit user signal or local cancellation only.
+  if (obs.aborted) {
+    return {
+      ...base,
+      kind: 'aborted',
+      needsIsolation:
+        obs.outOfOrderObserved || !isConfirmedStopReason(obs.rpcStopReason),
+    }
+  }
+
+  // 2. Unrecovered step_type=17, RPC failure, stream disconnect, stall/timeout, or ended post-publication handoff.
+  const hiddenLlm =
+    obs.turnData?.hiddenError !== undefined
+      ? toLlmError(obs.turnData.hiddenError)
+      : undefined
+  const normalizedRpcError =
+    obs.rpcError !== undefined &&
+    (obs.rpcError.kind === 'aborted' ||
+      obs.rpcError.code === 'ABORTED' ||
+      obs.rpcError.disposition === 'aborted')
+      ? new LlmError(
+          'Antigravity network error: stream ended without a finish event',
+          'TRANSPORT',
+          { kind: 'stream_incomplete', disposition: 'transient' },
+        )
+      : obs.rpcError
+  const specificError = pickMoreSpecificError([
+    hiddenLlm,
+    normalizedRpcError,
+    obs.stallError,
+  ])
+  if (specificError !== undefined) {
+    return {
+      ...base,
+      kind: 'error',
+      error: specificError,
+      needsIsolation: isErrorIsolationRequired(
+        [specificError, normalizedRpcError],
+        obs,
+      ),
+    }
+  }
+  if (obs.hasPendingToolBatch && obs.toolBatchPublished === true) {
+    return {
+      ...base,
+      kind: 'error',
+      needsIsolation: true,
+      error: new LlmError(
+        'Antigravity ACP prompt ended before parked tool results were delivered',
+        'TRANSPORT',
+        { kind: 'stream_incomplete', disposition: 'transient' },
+      ),
+    }
+  }
+
+  // 3. Valid pending pre-publication MCP batch (never clean checkpoint).
+  if (obs.hasPendingToolBatch) {
+    return { ...base, kind: 'tool_use' }
+  }
+
+  // 4. Legal max_tokens continuation or length cap (latest segment text or DONE 15 MAX_TOKENS).
+  if (obs.rpcStopReason === 'max_tokens') {
+    const lastStep = obs.turnData?.lastSignificantStep
+    const hasLengthEvidence =
+      lastStep?.stepType === STEP_TYPE.PLANNER_RESPONSE &&
+      lastStep.status === STEP_STATUS.DONE &&
+      lastStep.stopReason === STOP_REASON.MAX_TOKENS
+    if (!obs.segmentHasSubstantiveText && !hasLengthEvidence) {
+      return {
+        ...base,
+        kind: 'error',
+        error: new LlmError(
+          'Antigravity returned an empty response',
+          'EMPTY_RESPONSE',
+          { kind: 'empty_response', disposition: 'transient' },
+        ),
+      }
+    }
+    return {
+      ...base,
+      kind: obs.continuations < obs.maxContinuations ? 'continue' : 'length',
+    }
+  }
+
+  // 5. end_turn with substantive text, or explicit refusal with displayable text in this segment.
+  if (obs.rpcStopReason === 'end_turn') {
+    if (obs.stepHasSubstantiveText) {
+      const lastStep = obs.turnData?.lastSignificantStep
+      const cleanPlannerStep =
+        obs.dbPathKind === 'ok' &&
+        !dbUnreadable &&
+        segmentState === 'complete' &&
+        obs.segmentHasSubstantiveText &&
+        lastStep?.stepType === STEP_TYPE.PLANNER_RESPONSE &&
+        lastStep.status === STEP_STATUS.DONE &&
+        (lastStep.stopReason === STOP_REASON.STOP_PATTERN ||
+          lastStep.stopReason === STOP_REASON.CONTENT_FILTER)
+      return {
+        ...base,
+        kind: 'stop',
+        canBecomeCleanCheckpoint: !obs.outOfOrderObserved && cleanPlannerStep,
+      }
+    }
+    return {
+      ...base,
+      kind: 'error',
+      error: new LlmError(
+        'Antigravity returned an empty response',
+        'EMPTY_RESPONSE',
+        { kind: 'empty_response', disposition: 'transient' },
+      ),
+    }
+  }
+
+  if (obs.rpcStopReason === 'refusal') {
+    if (obs.segmentHasSubstantiveText) {
+      return { ...base, kind: 'stop' }
+    }
+    return {
+      ...base,
+      kind: 'error',
+      error: new LlmError('Antigravity refused the request', 'REFUSAL', {
+        kind: 'refusal',
+        disposition: 'permanent',
+      }),
+    }
+  }
+
+  // 6. Remote cancelled without local abort, or unknown / missing / limit stopReason.
+  if (obs.rpcStopReason === 'cancelled') {
+    return {
+      ...base,
+      kind: 'error',
+      needsIsolation: true,
+      error: new LlmError(
+        'Antigravity network error: stream ended without a finish event',
+        'TRANSPORT',
+        { kind: 'stream_incomplete', disposition: 'transient' },
+      ),
+    }
+  }
+
+  return {
+    ...base,
+    kind: 'error',
+    needsIsolation: true,
+    error: new LlmError(
+      'Antigravity ACP configuration or protocol error',
+      'PROVIDER_ERROR',
+      { kind: 'config_error', disposition: 'permanent' },
+    ),
+  }
+}
+
 /** Events pushed into a turn while `session/prompt` runs. */
 export type TurnEvent =
   | { type: 'text'; text: string }
   | { type: 'thought'; text: string }
   | { type: 'park'; call: ParkedCall }
   | { type: 'revoke'; id: string }
-  | { type: 'done'; result: AcpPromptResult }
+  | {
+      type: 'done'
+      result: AcpPromptResult
+      settlement: SegmentSettlement
+      observation: SegmentObservation
+    }
   | { type: 'error'; error: Error }
   | { type: 'aborted' }
 
@@ -56,16 +474,34 @@ export class AcpTurn {
   estimatedContextTokens: number | undefined
   /** SQLite `gen_metadata.idx` floor for the active segment. */
   metaFloorIdx: number | null = null
-  /** SQLite `steps.idx` cursor captured before the active segment. */
+  /** SQLite `steps.idx` cursor captured at the start of the active segment. */
   lastStepIdx: number | null = null
-  /** Whether the active prompt segment emitted assistant text or invoked a tool. */
-  segmentHasOutput = false
+  /** SQLite cursors captured at the start of this Pi turn/step (preserved across `max_tokens` continuations). */
+  turnStartCursors: SessionCursors | null | undefined = undefined
+  /** Whether the active prompt segment received substantive text. */
+  segmentHasSubstantiveText = false
+  /** Whether the active prompt segment saw any recognized `agy` system warning banner. */
+  segmentHasBannerText = false
   /** Whether the active prompt segment received any non-empty thinking chunk. */
   segmentHasThinking = false
   /** Whether the active prompt segment invoked any MCP tool. */
   segmentHasToolCall = false
-  /** Prefix of filtered text received in the active segment (for harness banner vs. substantive output detection even when `guard()` preempts buffered chunks on failure). */
-  segmentTextSample = ''
+  /** Whether any segment in the current Pi step received substantive text. */
+  stepHasSubstantiveText = false
+  /** Whether any segment in the current Pi step saw a recognized `agy` system warning banner. */
+  stepHasBannerText = false
+  /** Whether any segment in the current Pi step received thinking chunks. */
+  stepHasThinking = false
+  /** Whether any segment in the current Pi step invoked an MCP tool. */
+  stepHasToolCall = false
+  /** Whether late/out-of-order updates or tool calls arrived outside an active prompt RPC. */
+  outOfOrderObserved = false
+  /** Latest §3 settlement outcome produced for this turn. */
+  latestSettlement: SegmentSettlement | undefined = undefined
+  /** Inactivity stall error recorded before waiting for evidence-aware RPC settlement. */
+  stallError: LlmError | undefined = undefined
+  /** Pending post-publication delivery failure if the prompt RPC ended while tools were parked. */
+  postPublicationFailure: LlmError | undefined = undefined
   /** Number of model calls inside the active segment (>= 1). */
   segmentCalls = 1
   /** Number of `max_tokens` continuations sent in this turn. */
@@ -77,15 +513,20 @@ export class AcpTurn {
   /** Resolves when the underlying `session/prompt` RPC settles (`true` on resolve, `false` on error). */
   promptSettled = deferred<boolean>()
 
-  private static readonly SEGMENT_TEXT_SAMPLE_LIMIT = 1_024
   private readonly textFilter = new StreamTextFilter()
+  private readonly textObserver = new SegmentTextObserver()
   private activeSegment = 0
+  private segmentInFlight = false
   private segmentPublishedToolCall = false
   private terminal:
     | { kind: 'completed' }
     | { kind: 'cancelled'; reason: string }
     | { kind: 'failed'; error: Error }
     | undefined
+
+  get segmentHasOutput(): boolean {
+    return this.segmentHasSubstantiveText || this.segmentHasToolCall
+  }
 
   get isActive(): boolean {
     return this.terminal === undefined
@@ -95,33 +536,86 @@ export class AcpTurn {
     return this.terminal?.kind === 'cancelled'
   }
 
+  get isSettledTerminal(): boolean {
+    return this.terminal !== undefined && this.terminal.kind !== 'cancelled'
+  }
+
   get failure(): Error | undefined {
     return this.terminal?.kind === 'failed' ? this.terminal.error : undefined
   }
 
+  get isPromptInFlight(): boolean {
+    return this.segmentInFlight
+  }
+
+  get hasPublishedToolBatch(): boolean {
+    return this.segmentPublishedToolCall
+  }
+
+  get canDeliverParkedTools(): boolean {
+    return (
+      this.terminal === undefined && this.segmentInFlight && this.parked.size > 0
+    )
+  }
+
+  markStalled(error: LlmError): void {
+    if (this.stallError === undefined) {
+      this.stallError = error
+    }
+  }
+
+  /** Advance the observation window to `preDeliverCursors` before releasing parked tool results. */
+  beginPostToolWindow(
+    cursors: SessionCursors | null,
+    sessionMetaFloorIdx: number | null = null,
+  ): void {
+    this.turnStartCursors = cursors
+    this.lastStepIdx = cursors === null ? null : cursors.lastStepIdx
+    if (cursors === null) {
+      this.metaFloorIdx = null
+    } else {
+      const floor = Math.max(
+        this.metaFloorIdx ?? -1,
+        sessionMetaFloorIdx ?? -1,
+        cursors.nextMetaIdx,
+      )
+      this.metaFloorIdx = floor >= 0 ? floor : cursors.nextMetaIdx
+    }
+    this.estimatedContextTokens = undefined
+  }
+
   /** Record one ACP `session/update` notification. */
   onUpdate(update: AcpSessionUpdate): void {
-    if (this.terminal !== undefined) return
-    this.lastActivityAtMs = performance.now()
     if (update.sessionUpdate === 'agent_message_chunk') {
       const text = update.content?.type === 'text' ? (update.content.text ?? '') : ''
-      if (text.length > 0) {
-        const clean = this.textFilter.push(text)
-        if (clean.length > 0) {
-          this.recordSegmentText(clean)
-          this.events.push({ type: 'text', text: clean })
-        }
+      if (text.length === 0) return
+      if (this.terminal !== undefined || !this.segmentInFlight) {
+        if (this.terminal?.kind !== 'cancelled') this.outOfOrderObserved = true
+        return
+      }
+      this.lastActivityAtMs = performance.now()
+      const clean = this.textFilter.push(text)
+      if (clean.length > 0) {
+        this.recordSegmentText(clean)
+        this.events.push({ type: 'text', text: clean })
       }
       return
     }
     if (update.sessionUpdate === 'agent_thought_chunk') {
       const text = update.content?.type === 'text' ? (update.content.text ?? '') : ''
-      if (text.length > 0) {
-        this.segmentHasThinking = true
-        this.events.push({ type: 'thought', text })
+      if (text.length === 0) return
+      if (this.terminal !== undefined || !this.segmentInFlight) {
+        if (this.terminal?.kind !== 'cancelled') this.outOfOrderObserved = true
+        return
       }
+      this.lastActivityAtMs = performance.now()
+      this.segmentHasThinking = true
+      this.stepHasThinking = true
+      this.events.push({ type: 'thought', text })
       return
     }
+    if (this.terminal !== undefined) return
+    this.lastActivityAtMs = performance.now()
     if (update.sessionUpdate === 'usage_update') {
       if (
         typeof update.used === 'number' &&
@@ -141,8 +635,8 @@ export class AcpTurn {
   /** Record that the active segment published at least one tool batch to Pi. */
   markToolBatchPublished(): void {
     this.segmentPublishedToolCall = true
-    this.segmentHasOutput = true
     this.segmentHasToolCall = true
+    this.stepHasToolCall = true
   }
 
   /** Park one MCP tool call until Pi executes it and returns a result. */
@@ -152,8 +646,15 @@ export class AcpTurn {
     signal?: AbortSignal,
   ): Promise<BridgeToolResult> {
     if (this.terminal !== undefined) {
+      if (this.terminal.kind !== 'cancelled') this.outOfOrderObserved = true
       return Promise.resolve(
         cancelledToolResult('The harness turn is no longer active.'),
+      )
+    }
+    if (!this.segmentInFlight) {
+      this.outOfOrderObserved = true
+      return Promise.resolve(
+        cancelledToolResult('The harness turn is not accepting tool calls.'),
       )
     }
     if (signal?.aborted) {
@@ -162,9 +663,9 @@ export class AcpTurn {
       )
     }
     this.lastActivityAtMs = performance.now()
-    this.segmentHasOutput = true
     this.segmentHasToolCall = true
-    this.flushText()
+    this.stepHasToolCall = true
+    this.flushSegmentText()
     this.textFilter.reset()
     const id = `call_${randomBytes(12).toString('hex')}`
     const call: ParkedCall = {
@@ -178,7 +679,7 @@ export class AcpTurn {
       if (this.parked.delete(id)) {
         if (!this.segmentPublishedToolCall && this.parked.size === 0) {
           this.segmentHasToolCall = false
-          this.segmentHasOutput = this.segmentTextSample.length > 0
+          this.stepHasToolCall = false
         }
         call.result.resolve(
           cancelledToolResult('The agent cancelled this tool call.'),
@@ -197,12 +698,20 @@ export class AcpTurn {
     })
   }
 
-  /** Deliver Pi's tool result for a parked call id. */
+  /** Deliver Pi's tool result for a parked call id while the prompt RPC is still live. */
   deliverToolResult(callId: string, result: BridgeToolResult): boolean {
+    if (this.terminal !== undefined || !this.segmentInFlight) return false
     const call = this.parked.get(callId)
     if (call === undefined) return false
     this.parked.delete(callId)
+    if (this.segmentPublishedToolCall) {
+      this.resetStepState()
+      this.segmentPublishedToolCall = false
+    } else if (this.parked.size === 0) {
+      this.stepHasToolCall = false
+    }
     this.resetSegmentOutput()
+    this.textFilter.reset()
     call.result.resolve(result)
     return true
   }
@@ -213,15 +722,26 @@ export class AcpTurn {
     this.resetSegment()
   }
 
-  /** Reset per-segment counters before superseding the active prompt with a mid-turn steer. */
+  /** Reset per-step and per-segment counters before superseding the active prompt with a mid-turn steer. */
   beginSteer(): void {
+    this.turnStartCursors = undefined
+    this.resetStepState()
+    this.segmentPublishedToolCall = false
     this.resetSegment()
   }
 
   /** Claim ownership of the active `session/prompt` RPC and return its token. */
   claimSegment(): number {
     this.resetSegmentOutput()
+    this.segmentInFlight = true
     return ++this.activeSegment
+  }
+
+  /** Record that the active `session/prompt` RPC settled so late updates are detected. */
+  markSegmentRpcSettled(token: number): void {
+    if (token === this.activeSegment) {
+      this.segmentInFlight = false
+    }
   }
 
   /** Whether `token` still owns the active `session/prompt` RPC. */
@@ -234,25 +754,65 @@ export class AcpTurn {
     this.usage = accumulateRawUsage(this.usage, usage)
   }
 
-  private resetSegmentOutput(): void {
-    this.segmentHasOutput = false
-    this.segmentHasThinking = false
-    this.segmentHasToolCall = false
-    this.segmentPublishedToolCall = false
-    this.segmentTextSample = ''
+  /** Flush buffered filter/observer text before evaluating settlement or terminals. */
+  flushSegmentText(): void {
+    const remaining = this.textFilter.flush()
+    if (remaining.length > 0) {
+      this.textObserver.push(remaining)
+      if (this.terminal === undefined) {
+        this.events.push({ type: 'text', text: remaining })
+      }
+    }
+    this.textObserver.flush()
+    this.syncObservedTextState()
   }
 
-  private recordSegmentText(text: string): void {
-    this.segmentHasOutput = true
-    if (this.segmentTextSample.length <= AcpTurn.SEGMENT_TEXT_SAMPLE_LIMIT) {
-      this.segmentTextSample += text
+  private flushTextObserverOnly(): void {
+    const remaining = this.textFilter.flush()
+    if (remaining.length > 0) {
+      this.textObserver.push(remaining)
+    }
+    this.textObserver.flush()
+    this.syncObservedTextState()
+  }
+
+  private syncObservedTextState(): void {
+    if (this.textObserver.hasSubstantiveText) {
+      this.segmentHasSubstantiveText = true
+      this.stepHasSubstantiveText = true
+    }
+    if (this.textObserver.hasBannerText) {
+      this.segmentHasBannerText = true
+      this.stepHasBannerText = true
     }
   }
 
+  private resetStepState(): void {
+    this.stepHasSubstantiveText = false
+    this.stepHasBannerText = false
+    this.stepHasThinking = false
+    this.stepHasToolCall = false
+    this.latestSettlement = undefined
+  }
+
+  private resetSegmentOutput(): void {
+    this.segmentHasSubstantiveText = false
+    this.segmentHasBannerText = false
+    this.segmentHasThinking = false
+    this.segmentHasToolCall = false
+    this.textObserver.reset()
+  }
+
+  private recordSegmentText(text: string): void {
+    this.textObserver.push(text)
+    this.syncObservedTextState()
+  }
+
   private resetSegment(): void {
-    this.flushText()
+    this.flushSegmentText()
     this.textFilter.reset()
     this.resetSegmentOutput()
+    this.stallError = undefined
     this.segmentCalls = 1
     this.lastSegmentUsage = undefined
     this.contextTokens = undefined
@@ -262,26 +822,55 @@ export class AcpTurn {
   }
 
   /** Record one `session/prompt` segment result without terminating the turn (may continue on `max_tokens`). */
-  segmentDone(result: AcpPromptResult): void {
+  segmentDone(
+    result: AcpPromptResult,
+    settlement?: SegmentSettlement,
+    observation?: SegmentObservation,
+  ): void {
     if (this.terminal !== undefined) return
+    this.segmentInFlight = false
     this.lastActivityAtMs = performance.now()
-    this.flushText()
+    this.flushSegmentText()
+    const resolvedObs: SegmentObservation = observation ?? {
+      aborted: false,
+      rpcStopReason: result.stopReason,
+      ...(this.stallError !== undefined ? { stallError: this.stallError } : {}),
+      dbPathKind: 'missing',
+      hasPendingToolBatch: this.parked.size > 0,
+      toolBatchPublished: this.segmentPublishedToolCall,
+      segmentHasSubstantiveText: this.segmentHasSubstantiveText,
+      segmentHasBannerText: this.segmentHasBannerText,
+      segmentHasThinking: this.segmentHasThinking,
+      segmentHasToolCall: this.segmentHasToolCall,
+      stepHasSubstantiveText: this.stepHasSubstantiveText,
+      stepHasToolCall: this.stepHasToolCall,
+      continuations: this.continuations,
+      maxContinuations: 0,
+      outOfOrderObserved: this.outOfOrderObserved,
+    }
+    const resolved = settlement ?? settleSegment(resolvedObs)
+    this.latestSettlement = resolved
     if (result.usage !== undefined) this.lastSegmentUsage = result.usage
     this.usage = accumulateRawUsage(this.usage, result.usage)
-    this.events.push({ type: 'done', result })
-  }
-
-  private flushText(): void {
-    const remaining = this.textFilter.flush()
-    if (remaining.length > 0) {
-      this.recordSegmentText(remaining)
-      this.events.push({ type: 'text', text: remaining })
-    }
+    this.events.push({
+      type: 'done',
+      result,
+      settlement: resolved,
+      observation: resolvedObs,
+    })
   }
 
   /** Mark the turn completed after the final segment and release any remaining parked waiters. */
   finalizeCompleted(): void {
     if (this.terminal !== undefined) return
+    this.segmentInFlight = false
+    if (this.outOfOrderObserved && this.latestSettlement !== undefined) {
+      this.latestSettlement = {
+        ...this.latestSettlement,
+        canBecomeCleanCheckpoint: false,
+        needsIsolation: true,
+      }
+    }
     this.terminal = { kind: 'completed' }
     this.releaseParked('The turn completed before this tool call finished.')
   }
@@ -289,7 +878,25 @@ export class AcpTurn {
   /** Cancel the turn (user abort or disconnect). First terminal state wins. */
   abandon(reason: string): void {
     if (this.terminal !== undefined) return
+    this.segmentInFlight = false
+    this.flushTextObserverOnly()
     this.terminal = { kind: 'cancelled', reason }
+    if (this.latestSettlement === undefined) {
+      this.latestSettlement = {
+        kind: 'aborted',
+        canBecomeCleanCheckpoint: false,
+        needsIsolation: this.outOfOrderObserved,
+        reachedModel:
+          this.segmentHasSubstantiveText ||
+          this.segmentHasBannerText ||
+          this.segmentHasThinking ||
+          this.segmentHasToolCall,
+        hasSubstantiveOutput:
+          this.stepHasSubstantiveText || this.stepHasToolCall,
+        hasThinking: this.stepHasThinking,
+        dbUnreadable: false,
+      }
+    }
     this.releaseParked(reason)
     this.events.push({ type: 'aborted' })
   }
@@ -297,7 +904,50 @@ export class AcpTurn {
   /** Fail the turn immediately. First terminal state wins. */
   fail(error: Error): void {
     if (this.terminal !== undefined) return
+    this.segmentInFlight = false
+    this.flushTextObserverOnly()
     this.terminal = { kind: 'failed', error }
+    const reachedModel =
+      this.segmentHasSubstantiveText ||
+      this.segmentHasBannerText ||
+      this.segmentHasThinking ||
+      this.segmentHasToolCall
+    const llm =
+      error instanceof LlmError
+        ? error
+        : toLlmError(
+            classifyFailure({
+              source: 'error',
+              errorName: error.name,
+              message: error.message,
+              reachedModel,
+              runtimeDisposing: false,
+            }),
+          )
+    if (this.segmentPublishedToolCall && this.postPublicationFailure === undefined) {
+      this.postPublicationFailure = llm
+    }
+    if (this.latestSettlement === undefined) {
+      this.latestSettlement = {
+        kind: 'error',
+        error: llm,
+        canBecomeCleanCheckpoint: false,
+        needsIsolation:
+          this.outOfOrderObserved ||
+          this.segmentPublishedToolCall ||
+          llm.needsRebuild === true ||
+          llm.disposition === 'stale_session' ||
+          llm.kind === 'timeout' ||
+          llm.kind === 'network_error' ||
+          llm.kind === 'stream_incomplete' ||
+          llm.kind === 'disposed',
+        reachedModel,
+        hasSubstantiveOutput:
+          this.stepHasSubstantiveText || this.stepHasToolCall,
+        hasThinking: this.stepHasThinking,
+        dbUnreadable: false,
+      }
+    }
     this.releaseParked(error.message)
     this.events.push({ type: 'error', error })
   }
@@ -308,6 +958,9 @@ export class AcpTurn {
     signal: AbortSignal | undefined,
   ): StreamChunk | undefined {
     if (signal?.aborted || this.terminal?.kind === 'cancelled') {
+      if (this.terminal === undefined) {
+        this.abandon('Request aborted.')
+      }
       return {
         type: 'finish',
         reason: {
@@ -342,6 +995,11 @@ export interface PumpHost {
   cancel(): void
   /** Optional inactivity stall timeout (ms) while waiting for agent output (`0` or omitted disables). */
   inactivityTimeoutMs?: number
+  /** Wait for evidence-aware RPC settlement after an inactivity stall triggers `cancel()`. */
+  awaitStallSettlement?(
+    stallError: LlmError,
+    signal: AbortSignal | undefined,
+  ): Promise<void>
 }
 
 /** Optional single-call context occupancy inputs for {@link toTokenUsage}. */
@@ -493,11 +1151,13 @@ export async function* pumpStep(
   signal?.addEventListener('abort', cancel, { once: true })
   if (signal?.aborted) cancel()
   const chunks = stepChunks(turn, host, signal)
+  let finished = false
   try {
     for (;;) {
       const interrupted = turn.guard(undefined, signal)
       if (interrupted !== undefined) {
         host.cancel()
+        finished = true
         yield interrupted
         return
       }
@@ -505,19 +1165,34 @@ export async function* pumpStep(
       const chunk = turn.guard(next.value, signal)
       const aborted = chunk?.type === 'finish' && chunk.reason.kind === 'aborted'
       if (aborted) host.cancel()
+      if (chunk?.type === 'finish') {
+        if (chunk.reason.kind === 'tool-calls') {
+          turn.segmentCalls += 1
+          turn.markToolBatchPublished()
+        }
+        finished = true
+        yield chunk
+        return
+      }
       if (chunk !== undefined) yield chunk
-      if (aborted) return
       if (next.done) return
     }
   } catch (error) {
-    turn.fail(error instanceof Error ? error : new Error(String(error)))
-    const interrupted = turn.guard(undefined, signal)
-    if (interrupted !== undefined) {
-      host.cancel()
-      yield interrupted
+    if (!finished) {
+      turn.fail(error instanceof Error ? error : new Error(String(error)))
+      const interrupted = turn.guard(undefined, signal)
+      if (interrupted !== undefined) {
+        host.cancel()
+        finished = true
+        yield interrupted
+      }
     }
   } finally {
     signal?.removeEventListener('abort', cancel)
+    if (!finished && turn.isActive) {
+      host.cancel()
+      turn.abandon('Stream consumer exited early.')
+    }
     await chunks.return(undefined)
   }
 }
@@ -575,22 +1250,44 @@ async function* stepChunks(
         if (performance.now() - turn.lastActivityAtMs < inactivityTimeoutMs) {
           continue
         }
-        host.cancel()
-        throw new LlmError(
+        const stallError = new LlmError(
           `Antigravity ACP turn stalled for ${Math.round(inactivityTimeoutMs / 1000)}s with no output.`,
           'TIMEOUT',
+          { kind: 'timeout', disposition: 'transient' },
         )
+        turn.markStalled(stallError)
+        host.cancel()
+        if (host.awaitStallSettlement !== undefined) {
+          await host.awaitStallSettlement(stallError, signal)
+          if (signal?.aborted || turn.isCancelled) {
+            if (turn.isActive) turn.abandon('Request aborted.')
+            yield* close()
+            yield {
+              type: 'finish',
+              reason: {
+                kind: 'aborted',
+                failure: { code: 'ABORTED', message: 'Request aborted' },
+              },
+            }
+            return
+          }
+          if (turn.failure !== undefined) throw turn.failure
+          throw stallError
+        }
+        throw stallError
       }
     } else {
       ready = await turn.events.wait(signal)
     }
     if (!ready) {
+      if (turn.isActive) turn.abandon('Request aborted.')
       yield* close()
       yield { type: 'finish', reason: { kind: 'aborted' } }
       return
     }
     const event = turn.events.shift()
     if (event === undefined || event.type === 'aborted') {
+      if (turn.isActive) turn.abandon('Request aborted.')
       yield* close()
       yield { type: 'finish', reason: { kind: 'aborted' } }
       return
@@ -685,8 +1382,6 @@ async function* stepChunks(
       if (finalCalls.length === 0) {
         continue
       }
-      turn.segmentCalls += 1
-      turn.markToolBatchPublished()
       yield {
         type: 'finish',
         reason: {
@@ -697,15 +1392,45 @@ async function* stepChunks(
       return
     }
     if (event.type === 'done') {
-      const stopReason = event.result.stopReason
-      if (
-        stopReason === 'max_tokens' &&
-        turn.continuations < host.maxContinuations &&
-        !signal?.aborted
-      ) {
+      let settlement = event.settlement
+      if (settlement.kind === 'tool_use') {
+        const hasParked = turn.parked.size > 0
+        settlement = settleSegment({
+          ...event.observation,
+          hasPendingToolBatch: hasParked,
+          toolBatchPublished: turn.hasPublishedToolBatch || hasParked,
+          segmentHasSubstantiveText: turn.segmentHasSubstantiveText,
+          segmentHasBannerText: turn.segmentHasBannerText,
+          segmentHasThinking: turn.segmentHasThinking,
+          segmentHasToolCall: turn.segmentHasToolCall,
+          stepHasSubstantiveText: turn.stepHasSubstantiveText,
+          stepHasToolCall: turn.stepHasToolCall,
+          outOfOrderObserved: turn.outOfOrderObserved,
+        })
+        turn.latestSettlement = settlement
+      }
+      if (settlement.kind === 'continue' && !signal?.aborted) {
         turn.beginContinuation()
         host.continuePrompt()
         continue
+      }
+      if (settlement.kind === 'error') {
+        throw (
+          settlement.error ??
+          new LlmError('Antigravity provider failure', 'PROVIDER_ERROR')
+        )
+      }
+      if (settlement.kind === 'aborted') {
+        if (turn.isActive) turn.abandon('Request aborted.')
+        yield* close()
+        yield {
+          type: 'finish',
+          reason: {
+            kind: 'aborted',
+            failure: { code: 'ABORTED', message: 'Request aborted' },
+          },
+        }
+        return
       }
       turn.finalizeCompleted()
       yield* close()
@@ -715,11 +1440,9 @@ async function* stepChunks(
         lastSegmentUsage: turn.lastSegmentUsage,
       })
       const reason =
-        stopReason === 'cancelled'
-          ? ({ kind: 'aborted' } as const)
-          : stopReason === 'max_tokens'
-            ? ({ kind: 'max-tokens' } as const)
-            : ({ kind: 'stop' } as const)
+        settlement.kind === 'length'
+          ? ({ kind: 'max-tokens' } as const)
+          : ({ kind: 'stop' } as const)
       if (usage !== undefined) yield { type: 'usage', usage }
       yield { type: 'finish', reason }
       return

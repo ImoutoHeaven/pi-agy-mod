@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { StreamTextFilter } from '../src/stream-text.ts'
+import { SegmentTextObserver, StreamTextFilter } from '../src/stream-text.ts'
 
 test('StreamTextFilter passes normal deltas through without buffering latency', () => {
   const f = new StreamTextFilter()
@@ -94,4 +94,93 @@ test('StreamTextFilter handles cross-chunk trailing newlines, exact-length resen
   const out = f3.push(big)
   assert.equal(out, big)
   assert.equal(f3.push('tail'), 'tail')
+
+  // >32KiB closed <SYSTEM_MESSAGE> is chunk-invariant across single-chunk vs arbitrary splits.
+  const hugeClosed = `Before.\nThe following is a <SYSTEM_MESSAGE>${'y'.repeat(33_000)}</SYSTEM_MESSAGE>\n\nAfter.`
+  const runFilterSplit = (input, size) => {
+    const f = new StreamTextFilter()
+    let acc = ''
+    for (let i = 0; i < input.length; i += size) {
+      acc += f.push(input.slice(i, i + size))
+    }
+    return acc + f.flush()
+  }
+  const oneChunkHuge = runFilterSplit(hugeClosed, hugeClosed.length)
+  for (const size of [17, 1024, 32_768, 33_010]) {
+    assert.equal(runFilterSplit(hugeClosed, size), oneChunkHuge, `mismatch for size=${size}`)
+  }
+
+  // <=32KiB closed <SYSTEM_MESSAGE> split right inside </SYSTEM_MESSAGE> still suppresses identically.
+  const maxClosed = `The following is a <SYSTEM_MESSAGE>${'z'.repeat(32_733)}</SYSTEM_MESSAGE>\n\nDone.`
+  assert.equal(runFilterSplit(maxClosed, maxClosed.length), 'Done.')
+  assert.equal(runFilterSplit(maxClosed, 32_738), 'Done.')
+  assert.equal(runFilterSplit(maxClosed, 1024), 'Done.')
+})
+
+test('SegmentTextObserver distinguishes whitespace and >2KB agy banners from legitimate ⚠ text across all chunk splits', () => {
+  const runSplit = (text, chunkSize) => {
+    const f = new StreamTextFilter()
+    const obs = new SegmentTextObserver()
+    for (let i = 0; i < text.length; i += chunkSize) {
+      const clean = f.push(text.slice(i, i + chunkSize))
+      if (clean.length > 0) obs.push(clean)
+    }
+    const tail = f.flush()
+    if (tail.length > 0) obs.push(tail)
+    obs.flush()
+    return {
+      hasSubstantiveText: obs.hasSubstantiveText,
+      hasBannerText: obs.hasBannerText,
+    }
+  }
+
+  for (const empty of ['', ' ', '   \n\t\r\n  ', '\u3000\u00A0\n\u3000']) {
+    assert.deepEqual(runSplit(empty, 1), {
+      hasSubstantiveText: false,
+      hasBannerText: false,
+    })
+  }
+
+  const banners = [
+    `\n⚠ API error (attempt 1): ${'E'.repeat(2_500)}\n`,
+    '\n⚠ A response attempt was discarded because its combined reasoning and output exceeded the output token limit.\nPlease keep your reasoning and response shorter.\nRetries remaining: 3\n',
+    '\n⚠ Our servers are experiencing high traffic right now\nPlease try again in a minute. (UNAVAILABLE (code 503))',
+    `\u3000\u00A0⚠ Our servers are experiencing high traffic right now (${'D'.repeat(1_200)} (nested))\nPlease try again in a minute. (${'R'.repeat(1_200)})\u3000`,
+    '⚠ Our servers are experiencing high traffic right now',
+    `⚠ Our servers are experiencing high traffic right now${' '.repeat(600)}`,
+    `⚠ Our servers are experiencing high traffic right now${' '.repeat(600)}\nPlease try again in a minute.${' '.repeat(600)}`,
+    `⚠ Our servers are experiencing high traffic right now${' '.repeat(600)}(detail)`,
+  ]
+  for (const banner of banners) {
+    for (const size of [1, 2, 7, 31, banner.length]) {
+      assert.deepEqual(
+        runSplit(banner, size),
+        { hasSubstantiveText: false, hasBannerText: true },
+        `expected banner-only for size=${size}: ${banner.slice(0, 60)}`,
+      )
+    }
+  }
+
+  const legitimate = [
+    '⚠ Careful: verify before deleting.',
+    '⚠',
+    '⚠ API error is documented in section 4.',
+    '⚠ Our servers are experiencing high traffic right now in staging.',
+    '⚠ Our servers are experiencing high traffic right now (503) actual text',
+    '⚠ Our servers are experiencing high traffic right now (unclosed',
+    'Please try again in a minute.',
+    'Retries remaining: 3',
+    '\n⚠ API error (attempt 1): eof\nActual answer.',
+    `⚠ Our servers${' '.repeat(600)}are experiencing high traffic right now`,
+    `⚠ Our servers are experiencing high traffic right now${' '.repeat(600)}extra`,
+  ]
+  for (const text of legitimate) {
+    for (const size of [1, 3, 13, text.length]) {
+      assert.equal(
+        runSplit(text, size).hasSubstantiveText,
+        true,
+        `expected substantive text for size=${size}: ${text}`,
+      )
+    }
+  }
 })

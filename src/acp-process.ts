@@ -444,6 +444,14 @@ export class AcpProcess {
     }
   }
 
+  /**
+   * Detach the listener for `sessionId` immediately so late `session/update`
+   * notifications and `session/request_permission` requests are ignored.
+   */
+  detachListener(sessionId: string): void {
+    this.listeners.delete(sessionId)
+  }
+
   private link(): JsonRpcPeer {
     if (
       this.peer === undefined ||

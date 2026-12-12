@@ -25,9 +25,15 @@ import {
 import { AcpProcess } from '../src/acp-process.ts'
 import { CONTEXT_WINDOW_1M, DEFAULT_CONFIG } from '../src/config.ts'
 import { EMPTY_INPUT_CONTINUATION } from '../src/history.ts'
+import { JsonRpcRemoteError } from '../src/jsonrpc.ts'
 import { CALL_TOOL_NAME, consumeToolDelta, toBridgeTools } from '../src/mcp-bridge.ts'
 import { streamPi } from '../src/pi-stream.ts'
-import { AntigravityRuntime, parseSessionCheckpoint } from '../src/runtime.ts'
+import { LlmError } from '../src/protocol.ts'
+import {
+  AntigravityRuntime,
+  mapError,
+  parseSessionCheckpoint,
+} from '../src/runtime.ts'
 import {
   claimLiveSession,
   hasAnyLiveSessionOwner,
@@ -37,6 +43,7 @@ import {
   readSessionToolsSidecar,
   removeSessionArtifacts,
 } from '../src/session-db.ts'
+import { AcpTurn, pumpStep, settleSegment } from '../src/turn.ts'
 import { digest } from '../src/util.ts'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -3321,6 +3328,20 @@ test('restoreFromCheckpoint mid-restore crash cleans forkedSid.db, dead-proc buf
             } else if (req.method === 'session/set_config_option') {
               stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { configOptions: [] } })}\n`)
             } else if (req.method === 'session/prompt') {
+              const sid = req.params?.sessionId
+              stdout.write(
+                `${JSON.stringify({
+                  jsonrpc: '2.0',
+                  method: 'session/update',
+                  params: {
+                    sessionId: sid,
+                    update: {
+                      sessionUpdate: 'agent_message_chunk',
+                      content: { type: 'text', text: 'ok' },
+                    },
+                  },
+                })}\n`,
+              )
               stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } })}\n`)
             }
           }
@@ -4006,7 +4027,7 @@ test('user follow-up after mode=prompt rollback does not drop the failed user pr
   assert.equal(convPoison.needsRebuild, true)
   assert.equal(convPoison.failedTurn, undefined)
 
-  // 5. Corrupt DB with empty end_turn fails closed with PROVIDER_ERROR instead of silent empty settle.
+  // 5. Corrupt DB with empty end_turn surfaces retryable EMPTY_RESPONSE with no advancement.
   await collect(
     runtime.stream({
       model: 'gemini-4-argon',
@@ -4017,6 +4038,8 @@ test('user follow-up after mode=prompt rollback does not drop the failed user pr
   )
   const convCorrupt = runtime.conversations.get('S-CORRUPT')
   const origCorruptSid = convCorrupt.session.sessionId
+  const priorKnownIds = [...convCorrupt.knownIds]
+  const priorCheckpoint = convCorrupt.lastCleanCheckpoint
   const corruptSid = 'corrupt-db-sid'
   const corruptDbPath = join(home, 'agy', 'conversations', `${corruptSid}.db`)
   writeFileSync(corruptDbPath, 'not-a-sqlite-db')
@@ -4046,8 +4069,10 @@ test('user follow-up after mode=prompt rollback does not drop the failed user pr
             ],
           }),
         ),
-      (err) => err?.code === 'PROVIDER_ERROR' && /session DB could not be read/i.test(err.message),
+      (err) => err?.code === 'EMPTY_RESPONSE' && err?.disposition === 'transient',
     )
+    assert.deepEqual(convCorrupt.knownIds, priorKnownIds)
+    assert.equal(convCorrupt.lastCleanCheckpoint?.acpSessionId, priorCheckpoint?.acpSessionId)
   } finally {
     convCorrupt.session.sessionId = origCorruptSid
     emptyPromptMock.mock.restore()
@@ -4465,4 +4490,1739 @@ test('image capability rejection checks covered prefix first and rejects uncover
   } finally {
     await r2.dispose()
   }
+})
+
+test('settleSegment enforces §3 priority order across abort, DB 17 / RPC, pending batch, max_tokens, refusal, and empty/unknown stops', () => {
+  const baseObs = {
+    aborted: false,
+    dbPathKind: 'ok',
+    hasPendingToolBatch: false,
+    segmentHasSubstantiveText: false,
+    segmentHasBannerText: false,
+    segmentHasThinking: false,
+    segmentHasToolCall: false,
+    stepHasSubstantiveText: false,
+    stepHasToolCall: false,
+    continuations: 0,
+    maxContinuations: 2,
+    outOfOrderObserved: false,
+  }
+
+  // Priority 1: local abort beats DB 17 and partial output.
+  const p1 = settleSegment({
+    ...baseObs,
+    aborted: true,
+    rpcStopReason: 'end_turn',
+    stepHasSubstantiveText: true,
+    segmentHasSubstantiveText: true,
+    turnData: {
+      stamp: 's1',
+      segmentState: 'error',
+      hiddenError: {
+        kind: 'server_unavailable',
+        code: 'SERVER',
+        disposition: 'transient',
+        message: '503',
+      },
+    },
+  })
+  assert.equal(p1.kind, 'aborted')
+  assert.equal(p1.canBecomeCleanCheckpoint, false)
+
+  // Priority 2: specific DB 17 beats generic -32603 RPC wrapper error, max_tokens, refusal, and cancelled.
+  for (const rpcVariant of [
+    { rpcStopReason: 'max_tokens' },
+    { rpcStopReason: 'refusal' },
+    { rpcStopReason: 'cancelled' },
+    {
+      rpcError: mapError(
+        new JsonRpcRemoteError('session/prompt', {
+          code: -32603,
+          message: 'synthetic internal error',
+        }),
+        { reachedModel: true },
+      ),
+    },
+  ]) {
+    const p2 = settleSegment({
+      ...baseObs,
+      ...rpcVariant,
+      stepHasSubstantiveText: true,
+      segmentHasSubstantiveText: true,
+      turnData: {
+        stamp: 's2',
+        segmentState: 'error',
+        hiddenError: {
+          kind: 'quota',
+          code: 'QUOTA',
+          disposition: 'permanent',
+          message: 'Antigravity quota exceeded',
+        },
+      },
+    })
+    assert.equal(p2.kind, 'error')
+    assert.equal(p2.error?.code, 'QUOTA')
+    assert.equal(p2.canBecomeCleanCheckpoint, false)
+  }
+
+  // Priority 3: pending tool batch returns tool_use without clean checkpoint.
+  const p3 = settleSegment({
+    ...baseObs,
+    rpcStopReason: 'end_turn',
+    hasPendingToolBatch: true,
+    segmentHasToolCall: true,
+    stepHasToolCall: true,
+  })
+  assert.equal(p3.kind, 'tool_use')
+  assert.equal(p3.canBecomeCleanCheckpoint, false)
+
+  // Priority 4: max_tokens without latest-segment content and without DB MAX_TOKENS (3) -> EMPTY_RESPONSE,
+  // even if prior continuation segment had step text or a historical/preview tool call existed.
+  for (const emptyMaxTok of [
+    { continuations: 0, stepHasSubstantiveText: false, stepHasToolCall: false },
+    { continuations: 1, stepHasSubstantiveText: true, stepHasToolCall: false },
+    { continuations: 0, stepHasSubstantiveText: false, stepHasToolCall: true },
+  ]) {
+    const p4Empty = settleSegment({
+      ...baseObs,
+      ...emptyMaxTok,
+      rpcStopReason: 'max_tokens',
+      turnData: { stamp: 's4', segmentState: 'no_new_steps' },
+    })
+    assert.equal(p4Empty.kind, 'error')
+    assert.equal(p4Empty.error?.code, 'EMPTY_RESPONSE')
+  }
+
+  // Priority 4: max_tokens with DB MAX_TOKENS (3) proof or latest-segment text continues then returns length when exhausted.
+  const p4Continue = settleSegment({
+    ...baseObs,
+    rpcStopReason: 'max_tokens',
+    turnData: {
+      stamp: 's4b',
+      segmentState: 'complete',
+      lastSignificantStep: { idx: 0, stepType: 15, status: 3, stopReason: 3 },
+    },
+  })
+  assert.equal(p4Continue.kind, 'continue')
+  const p4Length = settleSegment({
+    ...baseObs,
+    rpcStopReason: 'max_tokens',
+    continuations: 2,
+    maxContinuations: 2,
+    turnData: {
+      stamp: 's4c',
+      segmentState: 'complete',
+      lastSignificantStep: { idx: 0, stepType: 15, status: 3, stopReason: 3 },
+    },
+  })
+  assert.equal(p4Length.kind, 'length')
+  assert.equal(p4Length.canBecomeCleanCheckpoint, false)
+
+  // Priority 5: end_turn clean checkpoint requires dbPathKind==='ok', complete, and DONE 15 stopReason 2 or 11 (never missing DB or stopReason 3/10).
+  const p5MissingDb = settleSegment({
+    ...baseObs,
+    dbPathKind: 'missing',
+    rpcStopReason: 'end_turn',
+    segmentHasSubstantiveText: true,
+    stepHasSubstantiveText: true,
+    turnData: undefined,
+  })
+  assert.equal(p5MissingDb.kind, 'stop')
+  assert.equal(p5MissingDb.dbUnreadable, false)
+  assert.equal(p5MissingDb.canBecomeCleanCheckpoint, false)
+
+  for (const stopReason of [3, 10]) {
+    const p5UncleanStopReason = settleSegment({
+      ...baseObs,
+      rpcStopReason: 'end_turn',
+      segmentHasSubstantiveText: true,
+      stepHasSubstantiveText: true,
+      turnData: {
+        stamp: `s5-sr-${stopReason}`,
+        segmentState: 'complete',
+        lastSignificantStep: { idx: 1, stepType: 15, status: 3, stopReason },
+      },
+    })
+    assert.equal(p5UncleanStopReason.kind, 'stop')
+    assert.equal(p5UncleanStopReason.canBecomeCleanCheckpoint, false)
+  }
+
+  for (const stopReason of [2, 11]) {
+    const p5Clean = settleSegment({
+      ...baseObs,
+      rpcStopReason: 'end_turn',
+      segmentHasSubstantiveText: true,
+      stepHasSubstantiveText: true,
+      turnData: {
+        stamp: `s5-clean-${stopReason}`,
+        segmentState: 'complete',
+        lastSignificantStep: { idx: 1, stepType: 15, status: 3, stopReason },
+      },
+    })
+    assert.equal(p5Clean.kind, 'stop')
+    assert.equal(p5Clean.canBecomeCleanCheckpoint, true)
+  }
+
+  // Priority 5: historical/preview tool call without substantive text must not complete normally on end_turn.
+  const p5EmptyToolOnly = settleSegment({
+    ...baseObs,
+    rpcStopReason: 'end_turn',
+    stepHasToolCall: true,
+    stepHasSubstantiveText: false,
+    hasPendingToolBatch: false,
+    turnData: { stamp: 's5-tool-only', segmentState: 'no_new_steps' },
+  })
+  assert.equal(p5EmptyToolOnly.kind, 'error')
+  assert.equal(p5EmptyToolOnly.error?.code, 'EMPTY_RESPONSE')
+
+  // Priority 5: end_turn with unreadable DB delivers answer (stop) but never marks clean checkpoint.
+  const p5Unreadable = settleSegment({
+    ...baseObs,
+    rpcStopReason: 'end_turn',
+    segmentHasSubstantiveText: true,
+    stepHasSubstantiveText: true,
+    turnData: undefined,
+  })
+  assert.equal(p5Unreadable.kind, 'stop')
+  assert.equal(p5Unreadable.dbUnreadable, true)
+  assert.equal(p5Unreadable.canBecomeCleanCheckpoint, false)
+  assert.equal(p5Unreadable.evidenceCursors, undefined)
+
+  // Priority 5: refusal with text -> stop (not clean); refusal without text -> REFUSAL (permanent).
+  const p5RefusalText = settleSegment({
+    ...baseObs,
+    rpcStopReason: 'refusal',
+    segmentHasSubstantiveText: true,
+    stepHasSubstantiveText: true,
+    turnData: { stamp: 's5', segmentState: 'complete' },
+  })
+  assert.equal(p5RefusalText.kind, 'stop')
+  assert.equal(p5RefusalText.canBecomeCleanCheckpoint, false)
+  const p5RefusalEmpty = settleSegment({
+    ...baseObs,
+    rpcStopReason: 'refusal',
+    turnData: { stamp: 's5b', segmentState: 'no_new_steps' },
+  })
+  assert.equal(p5RefusalEmpty.kind, 'error')
+  assert.equal(p5RefusalEmpty.error?.code, 'REFUSAL')
+  assert.equal(p5RefusalEmpty.error?.disposition, 'permanent')
+
+  // Priority 6: remote cancelled without local abort -> transient TRANSPORT + isolate;
+  // unknown/missing/arbitrary stopReason (even 'timeout'/'context_length_exceeded') -> permanent PROVIDER_ERROR + isolate (never classifyFailure).
+  const p6Cancelled = settleSegment({
+    ...baseObs,
+    rpcStopReason: 'cancelled',
+    turnData: { stamp: 's6', segmentState: 'no_new_steps' },
+  })
+  assert.equal(p6Cancelled.kind, 'error')
+  assert.equal(p6Cancelled.error?.code, 'TRANSPORT')
+  assert.equal(p6Cancelled.error?.disposition, 'transient')
+  assert.equal(p6Cancelled.needsIsolation, true)
+  for (const unknownStop of ['max_turn_requests', 'timeout', 'context_length_exceeded', undefined]) {
+    const p6Unknown = settleSegment({
+      ...baseObs,
+      rpcStopReason: unknownStop,
+      turnData: { stamp: `s6-${String(unknownStop)}`, segmentState: 'no_new_steps' },
+    })
+    assert.equal(p6Unknown.kind, 'error')
+    assert.equal(p6Unknown.error?.code, 'PROVIDER_ERROR')
+    assert.equal(p6Unknown.error?.disposition, 'permanent')
+    assert.equal(p6Unknown.needsIsolation, true)
+  }
+
+  // Priority 1 vs remote ABORTED: only explicit local abort overrides hidden 17; remote ABORTED is transient TRANSPORT + isolate; unconfirmed local abort isolates.
+  const remoteAbortWith17 = settleSegment({
+    ...baseObs,
+    aborted: false,
+    rpcError: new LlmError('Request aborted', 'ABORTED', { kind: 'aborted', disposition: 'aborted' }),
+    turnData: {
+      stamp: 's-remote-abort-17',
+      segmentState: 'error',
+      hiddenError: { kind: 'quota', code: 'QUOTA', disposition: 'permanent', message: 'quota' },
+    },
+  })
+  assert.equal(remoteAbortWith17.kind, 'error')
+  assert.equal(remoteAbortWith17.error?.code, 'QUOTA')
+  const remoteAbortOnly = settleSegment({
+    ...baseObs,
+    aborted: false,
+    rpcError: new LlmError('Request aborted', 'ABORTED', { kind: 'aborted', disposition: 'aborted' }),
+  })
+  assert.equal(remoteAbortOnly.kind, 'error')
+  assert.equal(remoteAbortOnly.error?.code, 'TRANSPORT')
+  assert.equal(remoteAbortOnly.error?.disposition, 'transient')
+  assert.equal(remoteAbortOnly.needsIsolation, true)
+  const unconfirmedAbortWithRpcErr = settleSegment({
+    ...baseObs,
+    aborted: true,
+    rpcError: new LlmError('closed', 'TRANSPORT', { kind: 'network_error', disposition: 'transient' }),
+  })
+  assert.equal(unconfirmedAbortWithRpcErr.kind, 'aborted')
+  assert.equal(unconfirmedAbortWithRpcErr.needsIsolation, true)
+
+  // Specific permanent hard failure wins over transient 503 regardless of channel (RPC vs SQLite).
+  const rpcAuthOverSql503 = settleSegment({
+    ...baseObs,
+    rpcError: new LlmError('auth', 'AUTH', { kind: 'auth', disposition: 'permanent' }),
+    turnData: {
+      stamp: 's-chan-1',
+      segmentState: 'error',
+      hiddenError: { kind: 'server_unavailable', code: 'SERVER', disposition: 'transient', message: '503' },
+    },
+  })
+  assert.equal(rpcAuthOverSql503.error?.code, 'AUTH')
+  const sqlQuotaOverRpc503 = settleSegment({
+    ...baseObs,
+    rpcError: new LlmError('503', 'SERVER', { kind: 'server_unavailable', disposition: 'transient' }),
+    turnData: {
+      stamp: 's-chan-2',
+      segmentState: 'error',
+      hiddenError: { kind: 'quota', code: 'QUOTA', disposition: 'permanent', message: 'quota' },
+    },
+  })
+  assert.equal(sqlQuotaOverRpc503.error?.code, 'QUOTA')
+
+  // Continuation edge cases: Text + max_tokens -> blank end_turn DONE15 cannot become clean; blank refusal after continuation -> REFUSAL.
+  const blankEndAfterCont = settleSegment({
+    ...baseObs,
+    continuations: 1,
+    rpcStopReason: 'end_turn',
+    stepHasSubstantiveText: true,
+    segmentHasSubstantiveText: false,
+    turnData: {
+      stamp: 's-cont-end',
+      segmentState: 'complete',
+      lastSignificantStep: { idx: 2, stepType: 15, status: 3, stopReason: 2 },
+    },
+  })
+  assert.equal(blankEndAfterCont.kind, 'stop')
+  assert.equal(blankEndAfterCont.canBecomeCleanCheckpoint, false)
+  const blankRefusalAfterCont = settleSegment({
+    ...baseObs,
+    continuations: 1,
+    rpcStopReason: 'refusal',
+    stepHasSubstantiveText: true,
+    segmentHasSubstantiveText: false,
+    turnData: { stamp: 's-cont-refusal', segmentState: 'complete' },
+  })
+  assert.equal(blankRefusalAfterCont.kind, 'error')
+  assert.equal(blankRefusalAfterCont.error?.code, 'REFUSAL')
+
+  // Empty + unreadable DB returns transient EMPTY_RESPONSE with no advancement.
+  const emptyUnreadable = settleSegment({
+    ...baseObs,
+    rpcStopReason: 'end_turn',
+    turnData: undefined,
+  })
+  assert.equal(emptyUnreadable.kind, 'error')
+  assert.equal(emptyUnreadable.error?.code, 'EMPTY_RESPONSE')
+  assert.equal(emptyUnreadable.error?.disposition, 'transient')
+  assert.equal(emptyUnreadable.dbUnreadable, true)
+  assert.equal(emptyUnreadable.canBecomeCleanCheckpoint, false)
+  assert.equal(emptyUnreadable.evidenceCursors, undefined)
+})
+
+test('runtime settlement handles DB hidden 17 on prompt reject, delayed DB write recheck, >2KB banners vs ⚠ text, and late update isolation', async (t) => {
+  const { PassThrough } = await import('node:stream')
+  const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-settle-')), 'prompts.jsonl')
+  t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
+  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+
+  // 1. Prompt reject (-32603) after writing STEP 17 QUOTA_EXHAUSTED -> specific QUOTA beats generic wrapper error.
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-SETTLE-REJECT-17',
+          system: 'Sys.',
+          messages: [
+            {
+              id: 'u1',
+              role: 'user',
+              content: [
+                {
+                  type: 'text',
+                  text: 'STEP 17 QUOTA_EXHAUSTED: daily quota exhausted\nPROMPT_ERR',
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+    (err) => err?.code === 'QUOTA' && err?.disposition === 'permanent',
+  )
+
+  // 2. >2KB agy NOTICE banner + empty end_turn -> EMPTY_RESPONSE (no 1024-char truncation bug).
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-SETTLE-BANNER-LONG',
+          system: 'Sys.',
+          messages: [
+            {
+              id: 'u1',
+              role: 'user',
+              content: [
+                {
+                  type: 'text',
+                  text: `SAY \n⚠ API error (attempt 1): ${'x'.repeat(2_048)}\n\nSTOP end_turn`,
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+    (err) => err?.code === 'EMPTY_RESPONSE',
+  )
+
+  // 3. Legitimate text starting with ⚠ succeeds (even if a hidden 503 follows, it counts as substantive output).
+  const legitChunks = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-SETTLE-WARN-TEXT',
+      system: 'Sys.',
+      messages: [
+        {
+          id: 'u1',
+          role: 'user',
+          content: [{ type: 'text', text: 'SAY ⚠ Careful: do not delete prod.\nSTEP 15 ⚠ Careful: do not delete prod.' }],
+        },
+      ],
+    }),
+  )
+  assert.equal(legitChunks.at(-1)?.reason.kind, 'stop')
+  assert.match(
+    legitChunks.filter((c) => c.type === 'text-delta').map((c) => c.text).join(''),
+    /⚠ Careful: do not delete prod\./,
+  )
+
+  // 4. Delayed DB step_type=17 written on next event-loop tick after empty end_turn is caught by single recheck.
+  const homeDelayed = mkdtempSync(join(tmpdir(), 'pi-agy-delayed-db-'))
+  t.after(() => rmSync(homeDelayed, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const runtimeDelayed = new AntigravityRuntime({
+    config: { ...DEFAULT_CONFIG, command: fakeAgy, home: homeDelayed, requireDoorstop: false },
+    spawnAcp: () => {
+      const stdin = new PassThrough()
+      const stdout = new PassThrough()
+      const exited = Promise.withResolvers()
+      stdin.on('data', (chunk) => {
+        for (const line of String(chunk).split('\n').filter(Boolean)) {
+          const req = JSON.parse(line)
+          if (req.method === 'initialize') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentInfo: { name: 'fake', version: '1.5.29' } } })}\n`)
+          } else if (req.method === 'session/new') {
+            const convDir = join(homeDelayed, 'agy', 'conversations')
+            mkdirSync(convDir, { recursive: true })
+            const db = new DatabaseSync(join(convDir, 's-delay.db'))
+            db.exec('CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL DEFAULT 3, has_subtrajectory INTEGER NOT NULL DEFAULT 0, metadata BLOB, error_details BLOB, task_details BLOB, step_payload BLOB); CREATE TABLE IF NOT EXISTS executor_metadata (idx INTEGER PRIMARY KEY, data BLOB);')
+            db.close()
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: 's-delay', configOptions: [] } })}\n`)
+          } else if (req.method === 'session/set_config_option') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { configOptions: [] } })}\n`)
+          } else if (req.method === 'session/prompt') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } })}\n`)
+            setImmediate(() => {
+              const db = new DatabaseSync(join(homeDelayed, 'agy', 'conversations', 's-delay.db'))
+              db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, step_payload) VALUES (0, 17, 7, 0, ?)').run(
+                Buffer.from('UNAVAILABLE (code 503): Service unavailable', 'utf8'),
+              )
+              db.close()
+            })
+          } else if (req.method === 'session/close') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: {} })}\n`)
+          }
+        }
+      })
+      return {
+        stdin,
+        stdout,
+        exited: exited.promise,
+        terminate() {
+          exited.resolve({ code: 0, signal: null })
+        },
+        stderrTail: () => '',
+      }
+    },
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+    log: { info() {}, warn() {} },
+    onModelsChanged() {},
+  })
+  t.after(() => runtimeDelayed.dispose())
+  await assert.rejects(
+    () =>
+      collect(
+        runtimeDelayed.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-DELAYED-17',
+          messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        }),
+      ),
+    (err) => err?.code === 'SERVER',
+  )
+})
+
+test('AcpTurn guard preserves observed facts, early consumer exit releases parked waiters, and detachListener blocks late updates', async () => {
+  // 1. guard() suppresses buffered chunks on failure without erasing packet-ingress observation.
+  const turn = new AcpTurn()
+  turn.claimSegment()
+  turn.onUpdate({
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: 'Substantive reply ' },
+  })
+  assert.equal(turn.stepHasSubstantiveText, true)
+  turn.fail(new Error('late transport failure'))
+  assert.throws(() => turn.guard({ type: 'text-delta', index: 0, text: 'Substantive reply ' }, undefined))
+  assert.equal(turn.stepHasSubstantiveText, true)
+
+  // 2. Consumer early exit cancels and resolves parked tool waiters cleanly.
+  const turnEarly = new AcpTurn()
+  turnEarly.claimSegment()
+  const parkedPromise = turnEarly.invokeTool('bash', { cmd: 'pwd' })
+  let cancelCalled = false
+  const gen = pumpStep(
+    turnEarly,
+    {
+      parkSettleMs: 5,
+      maxContinuations: 0,
+      continuePrompt() {},
+      cancel() {
+        cancelCalled = true
+      },
+    },
+    undefined,
+  )
+  turnEarly.onUpdate({
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: 'hello' },
+  })
+  const first = await gen.next()
+  assert.equal(first.value?.type, 'block-start')
+  await gen.return(undefined)
+  assert.equal(cancelCalled, true)
+  assert.equal(turnEarly.isCancelled, true)
+  const toolRes = await parkedPromise
+  assert.equal(toolRes.isError, true)
+
+  // 3. Out-of-order updates after RPC settle mark outOfOrderObserved, and detachListener drops late frames.
+  const turnOod = new AcpTurn()
+  const tok = turnOod.claimSegment()
+  turnOod.markSegmentRpcSettled(tok)
+  turnOod.onUpdate({
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: 'late stray text' },
+  })
+  assert.equal(turnOod.outOfOrderObserved, true)
+  assert.equal(turnOod.segmentHasSubstantiveText, false)
+
+  // 4. Direct deliverToolResult clears stepHasToolCall when no parked calls remain.
+  const turnDeliver = new AcpTurn()
+  turnDeliver.claimSegment()
+  const pTool = turnDeliver.invokeTool('echo', { a: 1 })
+  assert.equal(turnDeliver.stepHasToolCall, true)
+  const callId = [...turnDeliver.parked.keys()][0]
+  assert.equal(turnDeliver.deliverToolResult(callId, { content: [{ type: 'text', text: 'ok' }] }), true)
+  await pTool
+  assert.equal(turnDeliver.stepHasToolCall, false)
+
+  const { PassThrough } = await import('node:stream')
+  const stdin = new PassThrough()
+  const stdout = new PassThrough()
+  const exited = Promise.withResolvers()
+  const proc = new AcpProcess({
+    argv: ['fake'],
+    cwd: process.cwd(),
+    spawn: () => ({
+      stdin,
+      stdout,
+      exited: exited.promise,
+      terminate() {
+        exited.resolve({ code: 0, signal: null })
+      },
+      stderrTail: () => '',
+    }),
+    clientName: 'test',
+    clientVersion: '1.0.0',
+  })
+  stdin.on('data', (chunk) => {
+    for (const line of String(chunk).split('\n').filter(Boolean)) {
+      const req = JSON.parse(line)
+      if (req.method === 'initialize') {
+        stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1 } })}\n`)
+      } else if (req.method === 'session/new') {
+        stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: 'sid-detach' } })}\n`)
+      }
+    }
+  })
+  await proc.start(5_000)
+  const seen = []
+  await proc.newSession(
+    {},
+    {
+      onUpdate: (u) => seen.push(u),
+    },
+    5_000,
+  )
+  proc.detachListener('sid-detach')
+  stdout.write(
+    `${JSON.stringify({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'sid-detach',
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ignored' } },
+      },
+    })}\n`,
+  )
+  await new Promise((r) => setImmediate(r))
+  assert.equal(seen.length, 0)
+  await proc.stopAndWait()
+})
+
+test('CP3a fixes: EOF/stall after DB 17 QUOTA, missing-DB recheck, steer-during-recheck safety, offer-empty re-eval, post-pub ended RPC, and preDeliverCursors window', async (t) => {
+  const { PassThrough } = await import('node:stream')
+
+  // 1. Hard quota in SQLite followed by EOF/exit routes through evidence-aware settlement (QUOTA, not transient TRANSPORT).
+  const homeQuotaEof = mkdtempSync(join(tmpdir(), 'pi-agy-quota-eof-'))
+  t.after(() => rmSync(homeQuotaEof, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const makeScriptedRuntime = (home, onPrompt, extraConfig = {}) =>
+    new AntigravityRuntime({
+      config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false, ...extraConfig },
+      spawnAcp: () => {
+        const stdin = new PassThrough()
+        const stdout = new PassThrough()
+        const exited = Promise.withResolvers()
+        const terminate = () => exited.resolve({ code: 0, signal: null })
+        stdin.on('data', (chunk) => {
+          for (const line of String(chunk).split('\n').filter(Boolean)) {
+            const req = JSON.parse(line)
+            if (req.method === 'initialize') {
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentInfo: { name: 'fake', version: '1.5.29' } } })}\n`)
+            } else if (req.method === 'session/new') {
+              const sid = 's-scripted'
+              const convDir = join(home, 'agy', 'conversations')
+              mkdirSync(convDir, { recursive: true })
+              const db = new DatabaseSync(join(convDir, `${sid}.db`))
+              db.exec('CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL DEFAULT 3, has_subtrajectory INTEGER NOT NULL DEFAULT 0, metadata BLOB, error_details BLOB, task_details BLOB, step_payload BLOB); CREATE TABLE IF NOT EXISTS executor_metadata (idx INTEGER PRIMARY KEY, data BLOB);')
+              db.close()
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: sid, configOptions: [] } })}\n`)
+            } else if (req.method === 'session/set_config_option') {
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { configOptions: [] } })}\n`)
+            } else if (req.method === 'session/prompt') {
+              onPrompt({ req, stdout, terminate })
+            } else if (req.method === 'session/close') {
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: {} })}\n`)
+            }
+          }
+        })
+        return { stdin, stdout, exited: exited.promise, terminate, stderrTail: () => '' }
+      },
+      runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+      log: { info() {}, warn() {} },
+      onModelsChanged() {},
+    })
+
+  const rQuotaEof = makeScriptedRuntime(homeQuotaEof, ({ stdout, terminate }) => {
+    const db = new DatabaseSync(join(homeQuotaEof, 'agy', 'conversations', 's-scripted.db'))
+    db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, step_payload) VALUES (0, 17, 7, 0, ?)').run(
+      Buffer.from('QUOTA_EXHAUSTED: daily quota exhausted', 'utf8'),
+    )
+    db.close()
+    stdout.end()
+    terminate()
+  })
+  t.after(() => rQuotaEof.dispose())
+  await assert.rejects(
+    () =>
+      collect(
+        rQuotaEof.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-QUOTA-EOF',
+          messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        }),
+      ),
+    (err) => err?.code === 'QUOTA' && err?.disposition === 'permanent',
+  )
+
+  // 2. Idle stall with SQLite 17 QUOTA_EXHAUSTED routes via evidence-aware settlement (QUOTA, not TIMEOUT).
+  const homeStallQuota = mkdtempSync(join(tmpdir(), 'pi-agy-stall-quota-'))
+  t.after(() => rmSync(homeStallQuota, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const rStallQuota = makeScriptedRuntime(
+    homeStallQuota,
+    () => {
+      const db = new DatabaseSync(join(homeStallQuota, 'agy', 'conversations', 's-scripted.db'))
+      db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, step_payload) VALUES (0, 17, 7, 0, ?)').run(
+        Buffer.from('QUOTA_EXHAUSTED: daily quota exhausted', 'utf8'),
+      )
+      db.close()
+      // Never respond to prompt/cancel -> idle stall triggers and must still harvest DB 17!
+    },
+    { turnInactivityTimeoutMs: 60 },
+  )
+  t.after(() => rStallQuota.dispose())
+  await assert.rejects(
+    () =>
+      collect(
+        rStallQuota.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-STALL-QUOTA',
+          messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        }),
+      ),
+    (err) => err?.code === 'QUOTA' && err?.disposition === 'permanent',
+  )
+
+  // 3. Delayed DB creation + delayed 17 after cancelled stop is caught by recheck with refreshed dbPathKind.
+  const homeDelayedCreate = mkdtempSync(join(tmpdir(), 'pi-agy-delay-create-'))
+  t.after(() => rmSync(homeDelayedCreate, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const rDelayCreate = new AntigravityRuntime({
+    config: { ...DEFAULT_CONFIG, command: fakeAgy, home: homeDelayedCreate, requireDoorstop: false },
+    spawnAcp: () => {
+      const stdin = new PassThrough()
+      const stdout = new PassThrough()
+      const exited = Promise.withResolvers()
+      stdin.on('data', (chunk) => {
+        for (const line of String(chunk).split('\n').filter(Boolean)) {
+          const req = JSON.parse(line)
+          if (req.method === 'initialize') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentInfo: { name: 'fake', version: '1.5.29' } } })}\n`)
+          } else if (req.method === 'session/new') {
+            // Intentionally do NOT create DB yet (dbPathKind === 'missing' initially).
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: 's-late-db', configOptions: [] } })}\n`)
+          } else if (req.method === 'session/set_config_option') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { configOptions: [] } })}\n`)
+          } else if (req.method === 'session/prompt') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'cancelled' } })}\n`)
+            setImmediate(() => {
+              const convDir = join(homeDelayedCreate, 'agy', 'conversations')
+              mkdirSync(convDir, { recursive: true })
+              const db = new DatabaseSync(join(convDir, 's-late-db.db'))
+              db.exec('CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER NOT NULL DEFAULT 0); CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL DEFAULT 3, has_subtrajectory INTEGER NOT NULL DEFAULT 0, metadata BLOB, error_details BLOB, task_details BLOB, step_payload BLOB); CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB);')
+              db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, step_payload) VALUES (0, 17, 7, 0, ?)').run(
+                Buffer.from('QUOTA_EXHAUSTED: delayed create quota', 'utf8'),
+              )
+              db.close()
+            })
+          } else if (req.method === 'session/close') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: {} })}\n`)
+          }
+        }
+      })
+      return { stdin, stdout, exited: exited.promise, terminate: () => exited.resolve({ code: 0, signal: null }), stderrTail: () => '' }
+    },
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+    log: { info() {}, warn() {} },
+    onModelsChanged() {},
+  })
+  t.after(() => rDelayCreate.dispose())
+  await assert.rejects(
+    () =>
+      collect(
+        rDelayCreate.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-LATE-DB',
+          messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        }),
+      ),
+    (err) => err?.code === 'QUOTA' && err?.disposition === 'permanent',
+  )
+
+  // 4. tool_use stored when RPC ended with parked batch, then SSE empties during tool-calls-offer -> re-evaluates actual stop (EMPTY_RESPONSE, never stop).
+  const turnOfferEmpty = new AcpTurn()
+  turnOfferEmpty.claimSegment()
+  const ac = new AbortController()
+  const pOffer = turnOfferEmpty.invokeTool('bash', { cmd: 'ls' }, ac.signal)
+  pOffer.catch(() => {})
+  turnOfferEmpty.segmentDone({ stopReason: 'end_turn' })
+  const offerEvents = []
+  await assert.rejects(
+    async () => {
+      for await (const chunk of pumpStep(
+        turnOfferEmpty,
+        { parkSettleMs: 5, maxContinuations: 0, continuePrompt() {}, cancel() {} },
+        undefined,
+      )) {
+        offerEvents.push(chunk)
+        if (chunk.type === 'tool-calls-offer') {
+          ac.abort()
+        }
+      }
+    },
+    (err) => err?.code === 'EMPTY_RESPONSE',
+  )
+  assert.equal(offerEvents.some((c) => c.type === 'finish'), false)
+
+  // 5. Post-publication ended RPC cannot deliver parked results; post-tool observation window updates cursors and survives deliverToolResult.
+  const turnPostPub = new AcpTurn()
+  const tok1 = turnPostPub.claimSegment()
+  const pPost = turnPostPub.invokeTool('echo', { a: 1 })
+  pPost.catch(() => {})
+  turnPostPub.markToolBatchPublished()
+  assert.equal(turnPostPub.canDeliverParkedTools, true)
+  turnPostPub.markSegmentRpcSettled(tok1)
+  assert.equal(turnPostPub.canDeliverParkedTools, false)
+  assert.equal(turnPostPub.deliverToolResult([...turnPostPub.parked.keys()][0], { content: [{ type: 'text', text: 'late' }] }), false)
+  const settledPost = settleSegment({
+    aborted: false,
+    rpcStopReason: 'end_turn',
+    dbPathKind: 'missing',
+    hasPendingToolBatch: true,
+    toolBatchPublished: true,
+    segmentHasSubstantiveText: false,
+    segmentHasBannerText: false,
+    segmentHasThinking: false,
+    segmentHasToolCall: true,
+    stepHasSubstantiveText: false,
+    stepHasToolCall: true,
+    continuations: 0,
+    maxContinuations: 0,
+    outOfOrderObserved: false,
+  })
+  assert.equal(settledPost.kind, 'error')
+  assert.equal(settledPost.needsIsolation, true)
+
+  const turnWindow = new AcpTurn()
+  turnWindow.claimSegment()
+  const pWin = turnWindow.invokeTool('echo', { a: 2 })
+  turnWindow.markToolBatchPublished()
+  const preDeliver = { nextMetaIdx: 12, lastStepIdx: 7, lastExecMetaIdx: 3 }
+  turnWindow.metaFloorIdx = 5
+  turnWindow.beginPostToolWindow(preDeliver, 8)
+  const winId = [...turnWindow.parked.keys()][0]
+  assert.equal(turnWindow.deliverToolResult(winId, { content: [{ type: 'text', text: 'ok' }] }), true)
+  await pWin
+  assert.deepEqual(turnWindow.turnStartCursors, preDeliver)
+  assert.equal(turnWindow.lastStepIdx, 7)
+  assert.equal(turnWindow.metaFloorIdx, 12)
+
+  // 6. guard() race with pending tool-calls + late fail after finish does not yield second finish or mutate published.
+  const turnRace = new AcpTurn()
+  turnRace.claimSegment()
+  const pRace = turnRace.invokeTool('echo', { a: 3 })
+  pRace.catch(() => {})
+  const raceAc = new AbortController()
+  const raceChunks = []
+  const genRace = pumpStep(
+    turnRace,
+    { parkSettleMs: 5, maxContinuations: 0, continuePrompt() {}, cancel() {} },
+    raceAc.signal,
+  )
+  for await (const chunk of genRace) {
+    raceChunks.push(chunk)
+    if (chunk.type === 'tool-calls-offer') {
+      raceAc.abort()
+    }
+  }
+  assert.equal(raceChunks.at(-1)?.type, 'finish')
+  assert.equal(raceChunks.at(-1)?.reason.kind, 'aborted')
+  assert.equal(turnRace.hasPublishedToolBatch, false)
+
+  // 7. Once pumpStep yields finish (stop or tool-calls), late turn.fail() cannot overwrite published stop or emit a second finish;
+  //    and post-publication fail records turn.postPublicationFailure without touching the already-returned toolUse step.
+  const turnLateStop = new AcpTurn()
+  turnLateStop.claimSegment()
+  turnLateStop.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'final answer' } })
+  turnLateStop.segmentDone({ stopReason: 'end_turn' })
+  const stopChunks = []
+  for await (const chunk of pumpStep(
+    turnLateStop,
+    { parkSettleMs: 5, maxContinuations: 0, continuePrompt() {}, cancel() {} },
+    undefined,
+  )) {
+    stopChunks.push(chunk)
+    if (chunk.type === 'finish') {
+      turnLateStop.fail(new LlmError('late boom', 'TRANSPORT', { kind: 'network_error', disposition: 'transient' }))
+    }
+  }
+  assert.equal(stopChunks.filter((c) => c.type === 'finish').length, 1)
+  assert.equal(stopChunks.at(-1)?.reason.kind, 'stop')
+  assert.equal(turnLateStop.failure, undefined)
+
+  const turnLateTool = new AcpTurn()
+  turnLateTool.claimSegment()
+  const pLateTool = turnLateTool.invokeTool('echo', { a: 4 })
+  pLateTool.catch(() => {})
+  const toolChunks = []
+  for await (const chunk of pumpStep(
+    turnLateTool,
+    { parkSettleMs: 5, maxContinuations: 0, continuePrompt() {}, cancel() {} },
+    undefined,
+  )) {
+    toolChunks.push(chunk)
+  }
+  assert.equal(toolChunks.filter((c) => c.type === 'finish').length, 1)
+  assert.equal(toolChunks.at(-1)?.reason.kind, 'tool-calls')
+  assert.equal(turnLateTool.hasPublishedToolBatch, true)
+  turnLateTool.fail(new LlmError('post-pub EOF', 'TRANSPORT', { kind: 'network_error', disposition: 'transient' }))
+  assert.equal(turnLateTool.postPublicationFailure?.code, 'TRANSPORT')
+  assert.equal(turnLateTool.canDeliverParkedTools, false)
+
+  // 8. Superseding a segment during missingOrContradictory setImmediate recheck does not detach listener or fail the new segment.
+  const homeSteerRecheck = mkdtempSync(join(tmpdir(), 'pi-agy-steer-recheck-'))
+  t.after(() => rmSync(homeSteerRecheck, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  let detachCount = 0
+  const rSteerRecheck = makeScriptedRuntime(homeSteerRecheck, () => {})
+  t.after(() => rSteerRecheck.dispose())
+  const fakeProc = {
+    alive: true,
+    hasExited: false,
+    detachListener() {
+      detachCount++
+    },
+    cancel() {},
+    async prompt() {
+      return { stopReason: 'cancelled' }
+    },
+  }
+  const steerConv = {
+    key: 'K-STEER-RECHECK',
+    inUse: true,
+    ephemeral: false,
+    needsRebuild: false,
+    poisonedSignature: false,
+    lastUsedMs: 0,
+    issuedIds: new Set(),
+    session: { sessionId: 's-scripted', process: fakeProc, metaFloorIdx: null },
+  }
+  const steerTurn = new AcpTurn()
+  const seg1Token = steerTurn.claimSegment()
+  const p1Promise = rSteerRecheck['runPromptSegment'](
+    steerConv,
+    steerTurn,
+    fakeProc,
+    steerConv.session,
+    [{ type: 'text', text: 'first' }],
+    seg1Token,
+  )
+  // Let proc.prompt() settle into missingOrContradictory's setImmediate, then immediately steer before setImmediate fires.
+  await Promise.resolve()
+  steerTurn.beginSteer()
+  const seg2Token = steerTurn.claimSegment()
+  assert.equal(await p1Promise, true)
+  assert.equal(detachCount, 0)
+  assert.equal(steerTurn.isActive, true)
+  assert.equal(steerConv.needsRebuild, false)
+  assert.equal(steerTurn.isCurrentSegment(seg2Token), true)
+})
+
+test('done(tool_use) with still-parked calls fails and isolates instead of stopping (direct and steer-race)', async (t) => {
+  // 1. Direct AcpTurn + pumpStep: step 1 publishes tool-calls while RPC settles tool_use during tool-calls-offer;
+  //    step 2 sees done(tool_use) with non-empty parked and must fail + isolate, never stop.
+  const turnDirect = new AcpTurn()
+  turnDirect.claimSegment()
+  const pDirect = turnDirect.invokeTool('bash', { cmd: 'ls' })
+  pDirect.catch(() => {})
+  const step1Chunks = []
+  for await (const chunk of pumpStep(
+    turnDirect,
+    { parkSettleMs: 5, maxContinuations: 0, continuePrompt() {}, cancel() {} },
+    undefined,
+  )) {
+    step1Chunks.push(chunk)
+    if (chunk.type === 'tool-calls-offer') {
+      turnDirect.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'premature answer' } })
+      turnDirect.segmentDone({ stopReason: 'end_turn' })
+    }
+  }
+  assert.equal(step1Chunks.at(-1)?.reason.kind, 'tool-calls')
+  assert.equal(turnDirect.parked.size, 1)
+  await assert.rejects(
+    async () => {
+      for await (const _chunk of pumpStep(
+        turnDirect,
+        { parkSettleMs: 5, maxContinuations: 0, continuePrompt() {}, cancel() {} },
+        undefined,
+      )) {
+        // Should throw on done(tool_use) while parked call remains unresolved.
+      }
+    },
+    (err) => err?.code === 'TRANSPORT' && err?.kind === 'stream_incomplete',
+  )
+  assert.equal(turnDirect.latestSettlement?.kind, 'error')
+  assert.equal(turnDirect.latestSettlement?.needsIsolation, true)
+  assert.equal(turnDirect.latestSettlement?.canBecomeCleanCheckpoint, false)
+
+  // 2. Full AntigravityRuntime steer-race: steer prompt resolves end_turn before tool delivery,
+  //    leaving parked call unresolved at done(tool_use) -> rejects TRANSPORT, isolates session, rebuilds next turn.
+  const { PassThrough } = await import('node:stream')
+  const homeSteerEnd = mkdtempSync(join(tmpdir(), 'pi-agy-steer-ended-'))
+  t.after(() => rmSync(homeSteerEnd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  let sessionCount = 0
+  let promptCount = 0
+  let mcpServer = null
+  let firstSid = null
+  const rSteerEnd = new AntigravityRuntime({
+    config: { ...DEFAULT_CONFIG, command: fakeAgy, home: homeSteerEnd, requireDoorstop: false },
+    spawnAcp: () => {
+      const stdin = new PassThrough()
+      const stdout = new PassThrough()
+      const exited = Promise.withResolvers()
+      const terminate = () => exited.resolve({ code: 0, signal: null })
+      stdin.on('data', (chunk) => {
+        for (const line of String(chunk).split('\n').filter(Boolean)) {
+          const req = JSON.parse(line)
+          if (req.method === 'initialize') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentInfo: { name: 'fake', version: '1.5.29' } } })}\n`)
+          } else if (req.method === 'session/new') {
+            const sid = `s-steer-${++sessionCount}`
+            if (firstSid === null) firstSid = sid
+            mcpServer = req.params.mcpServers?.[0] ?? null
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: sid, configOptions: [] } })}\n`)
+          } else if (req.method === 'session/set_config_option') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { configOptions: [] } })}\n`)
+          } else if (req.method === 'session/prompt') {
+            const n = ++promptCount
+            const sid = req.params.sessionId
+            if (n === 1) {
+              // Invoke MCP tool and intentionally leave prompt #1 pending until steer resolves prompt #2.
+              const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }
+              for (const h of mcpServer?.headers ?? []) headers[h.name.toLowerCase()] = h.value
+              void fetch(mcpServer.url, {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: 1,
+                  method: 'tools/call',
+                  params: {
+                    name: 'bash',
+                    arguments: { cmd: 'pwd' },
+                    _meta: { 'antigravity.google/conversation_id': sid },
+                  },
+                }),
+              }).catch(() => {})
+            } else if (n === 2) {
+              // Steer prompt resolves immediately with text + end_turn before prior prompt/delivery settles.
+              stdout.write(
+                `${JSON.stringify({
+                  jsonrpc: '2.0',
+                  method: 'session/update',
+                  params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'premature steer stop' } } },
+                })}\n`,
+              )
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } })}\n`)
+            } else {
+              stdout.write(
+                `${JSON.stringify({
+                  jsonrpc: '2.0',
+                  method: 'session/update',
+                  params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'rebuilt ok' } } },
+                })}\n`,
+              )
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } })}\n`)
+            }
+          } else if (req.method === 'session/close') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: {} })}\n`)
+          }
+        }
+      })
+      return { stdin, stdout, exited: exited.promise, terminate, stderrTail: () => '' }
+    },
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+    log: { info() {}, warn() {} },
+    onModelsChanged() {},
+  })
+  t.after(() => rSteerEnd.dispose())
+
+  const tool = { name: 'bash', description: 'Run shell.', parameters: { type: 'object' } }
+  const step1 = await collect(
+    rSteerEnd.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-STEER-END',
+      tools: [tool],
+      messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'run' }] }],
+    }),
+  )
+  const callBlock = step1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')
+  assert.ok(callBlock)
+  const callId = callBlock.block.id
+
+  const detachSpy = t.mock.method(AcpProcess.prototype, 'detachListener')
+  try {
+    await assert.rejects(
+      () =>
+        collect(
+          rSteerEnd.stream({
+            model: 'gemini-4-argon',
+            sessionId: 'S-STEER-END',
+            tools: [tool],
+            messages: [
+              { id: 'u1', role: 'user', content: [{ type: 'text', text: 'run' }] },
+              {
+                id: 'a1',
+                role: 'assistant',
+                source: { kind: 'model', provider: 'antigravity-acp' },
+                content: [{ type: 'tool-call', id: callId, name: 'bash', arguments: '{"cmd":"pwd"}' }],
+              },
+              {
+                id: 't1',
+                role: 'tool',
+                toolCallId: callId,
+                content: [{ type: 'text', text: 'ok' }],
+              },
+              { id: 'u2', role: 'user', content: [{ type: 'text', text: 'STEER' }] },
+            ],
+          }),
+        ),
+      (err) => err?.code === 'TRANSPORT' && err?.kind === 'stream_incomplete',
+    )
+    const convSteerEnd = rSteerEnd.conversations.get('S-STEER-END')
+    assert.equal(convSteerEnd?.needsRebuild, true)
+    assert.equal(detachSpy.mock.calls.some((c) => c.arguments[0] === firstSid), true)
+  } finally {
+    detachSpy.mock.restore()
+  }
+
+  const rebuilt = await collect(
+    rSteerEnd.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-STEER-END',
+      tools: [tool],
+      messages: [{ id: 'u3', role: 'user', content: [{ type: 'text', text: 'after isolate' }] }],
+    }),
+  )
+  assert.equal(rebuilt.at(-1)?.reason.kind, 'stop')
+  assert.equal(
+    rebuilt.filter((c) => c.type === 'text-delta').map((c) => c.text).join(''),
+    'rebuilt ok',
+  )
+  assert.notEqual(rSteerEnd.conversations.get('S-STEER-END')?.session?.sessionId, firstSid)
+})
+
+test('r2 CP3a fixes: sticky text/banner across park->revoke, same-cause 429 cooldown merge, and contradictory/mismatched DB recheck', async (t) => {
+  // 1. Sticky segment text & banner flags across invokeTool -> revoke -> refusal/max_tokens/end_turn.
+  const turnTextRevoke = new AcpTurn()
+  turnTextRevoke.claimSegment()
+  turnTextRevoke.onUpdate({
+    sessionUpdate: 'agent_message_chunk',
+    content: { type: 'text', text: 'Refusal explanation before aborted tool' },
+  })
+  const acRevoke1 = new AbortController()
+  const pRevoke1 = turnTextRevoke.invokeTool('bash', { cmd: 'ls' }, acRevoke1.signal)
+  acRevoke1.abort()
+  await pRevoke1
+  turnTextRevoke.segmentDone({ stopReason: 'refusal' })
+  assert.equal(turnTextRevoke.segmentHasSubstantiveText, true)
+  assert.equal(turnTextRevoke.latestSettlement?.kind, 'stop')
+
+  const turnBannerRevoke = new AcpTurn()
+  turnBannerRevoke.claimSegment()
+  turnBannerRevoke.onUpdate({
+    sessionUpdate: 'agent_message_chunk',
+    content: {
+      type: 'text',
+      text: `⚠ Our servers are experiencing high traffic right now${' '.repeat(600)}`,
+    },
+  })
+  const acRevoke2 = new AbortController()
+  const pRevoke2 = turnBannerRevoke.invokeTool('bash', { cmd: 'ls' }, acRevoke2.signal)
+  acRevoke2.abort()
+  await pRevoke2
+  turnBannerRevoke.segmentDone({ stopReason: 'max_tokens' })
+  assert.equal(turnBannerRevoke.segmentHasSubstantiveText, false)
+  assert.equal(turnBannerRevoke.segmentHasBannerText, true)
+  assert.equal(turnBannerRevoke.latestSettlement?.kind, 'error')
+  assert.equal(turnBannerRevoke.latestSettlement?.error?.code, 'EMPTY_RESPONSE')
+  assert.equal(turnBannerRevoke.latestSettlement?.reachedModel, true)
+
+  // 2. Same-cause SQLite 429 without retryDelay + RPC 429 with 30s preserves cooldown; incompatible error does not inherit it.
+  const baseObs = {
+    aborted: false,
+    dbPathKind: 'ok',
+    hasPendingToolBatch: false,
+    segmentHasSubstantiveText: false,
+    segmentHasBannerText: false,
+    segmentHasThinking: false,
+    segmentHasToolCall: false,
+    stepHasSubstantiveText: false,
+    stepHasToolCall: false,
+    continuations: 0,
+    maxContinuations: 2,
+    outOfOrderObserved: false,
+  }
+  const rpc429WithDelay = mapError(
+    new JsonRpcRemoteError('session/prompt', {
+      code: -32603,
+      message: 'RESOURCE_EXHAUSTED (code 429)',
+      data: { retryDelay: '30s' },
+    }),
+    { reachedModel: true },
+  )
+  assert.equal(rpc429WithDelay.code, 'RATE_LIMIT')
+  assert.equal(rpc429WithDelay.retryAfterSeconds, 30)
+
+  const merged429 = settleSegment({
+    ...baseObs,
+    rpcError: rpc429WithDelay,
+    turnData: {
+      stamp: 's-429',
+      segmentState: 'error',
+      hiddenError: {
+        kind: 'rate_limit',
+        code: 'RATE_LIMIT',
+        disposition: 'transient',
+        message: 'Antigravity rate limit exceeded',
+      },
+    },
+  })
+  assert.equal(merged429.kind, 'error')
+  assert.equal(merged429.error?.code, 'RATE_LIMIT')
+  assert.equal(merged429.error?.retryAfterSeconds, 30)
+
+  const hardQuota = settleSegment({
+    ...baseObs,
+    rpcError: rpc429WithDelay,
+    turnData: {
+      stamp: 's-quota',
+      segmentState: 'error',
+      hiddenError: {
+        kind: 'quota',
+        code: 'QUOTA',
+        disposition: 'permanent',
+        message: 'Antigravity quota exceeded',
+      },
+    },
+  })
+  assert.equal(hardQuota.kind, 'error')
+  assert.equal(hardQuota.error?.code, 'QUOTA')
+  assert.equal(hardQuota.error?.retryAfterSeconds, undefined)
+
+  // 3. Contradictory visible answer + end_turn + DB 17 rechecks once when DONE 15 lands next tick;
+  //    completed FUNCTION_CALL/MAX_TOKENS not matching end_turn/refusal also rechecks once and catches delayed 17.
+  const { DatabaseSync } = await import('node:sqlite')
+  const { mkdirSync } = await import('node:fs')
+  const varint = (n) => {
+    const out = []
+    let v = BigInt(n)
+    while (v >= 0x80n) {
+      out.push(Number((v & 0x7fn) | 0x80n))
+      v >>= 7n
+    }
+    out.push(Number(v))
+    return Buffer.from(out)
+  }
+  const strField = (num, text) => {
+    const b = Buffer.from(text, 'utf8')
+    return Buffer.concat([varint((num << 3) | 2), varint(b.length), b])
+  }
+  const bytesField = (num, buf) =>
+    Buffer.concat([varint((num << 3) | 2), varint(buf.length), buf])
+  const varintField = (num, val) =>
+    Buffer.concat([varint((num << 3) | 0), varint(val)])
+
+  const setupDb = (home, sid, setupRows) => {
+    const convDir = join(home, 'agy', 'conversations')
+    mkdirSync(convDir, { recursive: true })
+    const dbPath = join(convDir, `${sid}.db`)
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec(`
+        CREATE TABLE steps (
+          idx INTEGER PRIMARY KEY,
+          step_type INTEGER NOT NULL,
+          status INTEGER NOT NULL,
+          has_subtrajectory INTEGER NOT NULL DEFAULT 0,
+          metadata BLOB,
+          error_details BLOB,
+          task_details BLOB,
+          step_payload BLOB
+        );
+        CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);
+        CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);
+      `)
+      setupRows(db)
+    } finally {
+      db.close()
+    }
+    return dbPath
+  }
+  const makeDirectRuntime = (home) =>
+    new AntigravityRuntime({
+      config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false },
+      spawnAcp: () => {
+        throw new Error('unexpected spawnAcp')
+      },
+      runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+      log: { info() {}, warn() {} },
+      onModelsChanged() {},
+    })
+  const insertStep = (db, idx, row) => {
+    const meta = strField(12, 'exec-1')
+    let errorDetails = null
+    let stepPayload = null
+    if (row.stepType === 14) {
+      stepPayload = strField(1, row.userText ?? '')
+    } else if (row.stepType === 15) {
+      stepPayload = Buffer.concat([
+        ...(row.response ? [strField(1, row.response)] : []),
+        ...(row.stopReason !== undefined ? [varintField(12, row.stopReason)] : []),
+      ])
+    } else if (row.stepType === 17) {
+      errorDetails = Buffer.concat([
+        strField(3, row.errorText),
+        strField(10, row.errorText),
+      ])
+      stepPayload = bytesField(3, errorDetails)
+    }
+    db.prepare(
+      'INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, error_details, task_details, step_payload) VALUES (?, ?, ?, 0, ?, ?, NULL, ?)',
+    ).run(idx, row.stepType, row.status, meta, errorDetails, stepPayload)
+  }
+
+  // 3a. Visible answer + end_turn + step 17 -> DONE 15 STOP_PATTERN written on next tick clears 17 and allows clean checkpoint.
+  const homeContradict = mkdtempSync(join(tmpdir(), 'pi-agy-contradict-recheck-'))
+  t.after(() => rmSync(homeContradict, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const sidContradict = 's-contradict-1'
+  const dbPathContradict = setupDb(homeContradict, sidContradict, (db) => {
+    insertStep(db, 1, { stepType: 14, status: 3, userText: 'hi' })
+  })
+  const rContradict = makeDirectRuntime(homeContradict)
+  t.after(() => rContradict.dispose())
+  const procContradict = {
+    alive: true,
+    hasExited: false,
+    detachListener() {},
+    cancel() {},
+    async prompt() {
+      const db = new DatabaseSync(dbPathContradict)
+      insertStep(db, 2, { stepType: 17, status: 3, errorText: 'UNAVAILABLE (code 503): transient' })
+      db.close()
+      turnContradict.onUpdate({
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'Recovered final answer' },
+      })
+      setImmediate(() => {
+        const db2 = new DatabaseSync(dbPathContradict)
+        insertStep(db2, 3, { stepType: 15, status: 3, response: 'Recovered final answer', stopReason: 2 })
+        db2.close()
+      })
+      return { stopReason: 'end_turn' }
+    },
+  }
+  const convContradict = {
+    key: 'K-CONTRADICT',
+    inUse: true,
+    ephemeral: false,
+    needsRebuild: false,
+    poisonedSignature: false,
+    lastUsedMs: 0,
+    issuedIds: new Set(),
+    session: { sessionId: sidContradict, process: procContradict, metaFloorIdx: null },
+  }
+  const turnContradict = new AcpTurn()
+  const tokContradict = turnContradict.claimSegment()
+  const okContradict = await rContradict['runPromptSegment'](
+    convContradict,
+    turnContradict,
+    procContradict,
+    convContradict.session,
+    [{ type: 'text', text: 'hi' }],
+    tokContradict,
+  )
+  assert.equal(okContradict, true)
+  assert.equal(turnContradict.latestSettlement?.kind, 'stop')
+  assert.equal(turnContradict.latestSettlement?.canBecomeCleanCheckpoint, true)
+
+  // 3b. Completed FUNCTION_CALL (10) when RPC says end_turn -> rechecks once and catches delayed 17.
+  const homeMismatch = mkdtempSync(join(tmpdir(), 'pi-agy-mismatch-recheck-'))
+  t.after(() => rmSync(homeMismatch, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const sidMismatch = 's-mismatch-1'
+  const dbPathMismatch = setupDb(homeMismatch, sidMismatch, (db) => {
+    insertStep(db, 1, { stepType: 14, status: 3, userText: 'hi' })
+  })
+  const rMismatch = makeDirectRuntime(homeMismatch)
+  t.after(() => rMismatch.dispose())
+  const procMismatch = {
+    alive: true,
+    hasExited: false,
+    detachListener() {},
+    cancel() {},
+    async prompt() {
+      const db = new DatabaseSync(dbPathMismatch)
+      insertStep(db, 2, { stepType: 15, status: 3, response: 'tool intent', stopReason: 10 })
+      db.close()
+      turnMismatch.onUpdate({
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'partial text' },
+      })
+      setImmediate(() => {
+        const db2 = new DatabaseSync(dbPathMismatch)
+        insertStep(db2, 3, { stepType: 17, status: 3, errorText: 'QUOTA_EXHAUSTED: daily quota exhausted' })
+        db2.close()
+      })
+      return { stopReason: 'end_turn' }
+    },
+  }
+  const convMismatch = {
+    key: 'K-MISMATCH',
+    inUse: true,
+    ephemeral: false,
+    needsRebuild: false,
+    poisonedSignature: false,
+    lastUsedMs: 0,
+    issuedIds: new Set(),
+    session: { sessionId: sidMismatch, process: procMismatch, metaFloorIdx: null },
+  }
+  const turnMismatch = new AcpTurn()
+  const tokMismatch = turnMismatch.claimSegment()
+  const okMismatch = await rMismatch['runPromptSegment'](
+    convMismatch,
+    turnMismatch,
+    procMismatch,
+    convMismatch.session,
+    [{ type: 'text', text: 'hi' }],
+    tokMismatch,
+  )
+  assert.equal(okMismatch, false)
+  assert.equal(turnMismatch.latestSettlement?.kind, 'error')
+  assert.equal(turnMismatch.latestSettlement?.error?.code, 'QUOTA')
+})
+
+test('r3 CP3a fixes: recheck retains first step 17 on unreadable/short reread and recovers for visible refusal/max_tokens', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite')
+  const { mkdirSync, unlinkSync, writeFileSync } = await import('node:fs')
+  const varint = (n) => {
+    const out = []
+    let v = BigInt(n)
+    while (v >= 0x80n) {
+      out.push(Number((v & 0x7fn) | 0x80n))
+      v >>= 7n
+    }
+    out.push(Number(v))
+    return Buffer.from(out)
+  }
+  const strField = (num, text) => {
+    const b = Buffer.from(text, 'utf8')
+    return Buffer.concat([varint((num << 3) | 2), varint(b.length), b])
+  }
+  const bytesField = (num, buf) =>
+    Buffer.concat([varint((num << 3) | 2), varint(buf.length), buf])
+  const varintField = (num, val) =>
+    Buffer.concat([varint((num << 3) | 0), varint(val)])
+
+  const setupDb = (home, sid, setupRows) => {
+    const convDir = join(home, 'agy', 'conversations')
+    mkdirSync(convDir, { recursive: true })
+    const dbPath = join(convDir, `${sid}.db`)
+    const db = new DatabaseSync(dbPath)
+    try {
+      db.exec(`
+        CREATE TABLE steps (
+          idx INTEGER PRIMARY KEY,
+          step_type INTEGER NOT NULL,
+          status INTEGER NOT NULL,
+          has_subtrajectory INTEGER NOT NULL DEFAULT 0,
+          metadata BLOB,
+          error_details BLOB,
+          task_details BLOB,
+          step_payload BLOB
+        );
+        CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);
+        CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);
+      `)
+      setupRows(db)
+    } finally {
+      db.close()
+    }
+    return dbPath
+  }
+  const insertStep = (db, idx, row) => {
+    const meta = strField(12, 'exec-1')
+    let errorDetails = null
+    let stepPayload = null
+    if (row.stepType === 14) {
+      stepPayload = strField(1, row.userText ?? '')
+    } else if (row.stepType === 15) {
+      stepPayload = Buffer.concat([
+        ...(row.response ? [strField(1, row.response)] : []),
+        ...(row.stopReason !== undefined ? [varintField(12, row.stopReason)] : []),
+      ])
+    } else if (row.stepType === 17) {
+      errorDetails = Buffer.concat([
+        strField(3, row.errorText),
+        strField(10, row.errorText),
+      ])
+      stepPayload = bytesField(3, errorDetails)
+    }
+    db.prepare(
+      'INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, error_details, task_details, step_payload) VALUES (?, ?, ?, 0, ?, ?, NULL, ?)',
+    ).run(idx, row.stepType, row.status, meta, errorDetails, stepPayload)
+  }
+  const makeDirectRuntime = (home) =>
+    new AntigravityRuntime({
+      config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false },
+      spawnAcp: () => {
+        throw new Error('unexpected spawnAcp')
+      },
+      runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+      log: { info() {}, warn() {} },
+      onModelsChanged() {},
+    })
+
+  // 1. First read sees step 17 + visible answer, then DB becomes unreadable before recheck -> retains first failure.
+  const homeUnreadable = mkdtempSync(join(tmpdir(), 'pi-agy-recheck-unreadable-'))
+  t.after(() => rmSync(homeUnreadable, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const sidUnreadable = 's-recheck-unreadable'
+  const dbPathUnreadable = setupDb(homeUnreadable, sidUnreadable, (db) => {
+    insertStep(db, 1, { stepType: 14, status: 3, userText: 'hi' })
+  })
+  const rUnreadable = makeDirectRuntime(homeUnreadable)
+  t.after(() => rUnreadable.dispose())
+  const turnUnreadable = new AcpTurn()
+  const procUnreadable = {
+    alive: true,
+    hasExited: false,
+    detachListener() {},
+    cancel() {},
+    async prompt() {
+      const db = new DatabaseSync(dbPathUnreadable)
+      insertStep(db, 2, { stepType: 17, status: 3, errorText: 'QUOTA_EXHAUSTED: daily quota exhausted' })
+      db.close()
+      turnUnreadable.onUpdate({
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'Visible answer before unreadable reread' },
+      })
+      setImmediate(() => {
+        unlinkSync(dbPathUnreadable)
+        writeFileSync(dbPathUnreadable, 'not-a-sqlite-db')
+      })
+      return { stopReason: 'end_turn' }
+    },
+  }
+  const convUnreadable = {
+    key: 'K-UNREADABLE',
+    inUse: true,
+    ephemeral: false,
+    needsRebuild: false,
+    poisonedSignature: false,
+    lastUsedMs: 0,
+    issuedIds: new Set(),
+    session: { sessionId: sidUnreadable, process: procUnreadable, metaFloorIdx: null },
+  }
+  const okUnreadable = await rUnreadable['runPromptSegment'](
+    convUnreadable,
+    turnUnreadable,
+    procUnreadable,
+    convUnreadable.session,
+    [{ type: 'text', text: 'hi' }],
+    turnUnreadable.claimSegment(),
+  )
+  assert.equal(okUnreadable, false)
+  assert.equal(turnUnreadable.latestSettlement?.kind, 'error')
+  assert.equal(turnUnreadable.latestSettlement?.error?.code, 'QUOTA')
+
+  // 2. First read sees step 17 + visible answer, then DB is shortened to an old DONE 15 at idx <= errorIdx -> retains first failure.
+  const homeShort = mkdtempSync(join(tmpdir(), 'pi-agy-recheck-short-'))
+  t.after(() => rmSync(homeShort, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const sidShort = 's-recheck-short'
+  const dbPathShort = setupDb(homeShort, sidShort, (db) => {
+    insertStep(db, 1, { stepType: 14, status: 3, userText: 'hi' })
+  })
+  const rShort = makeDirectRuntime(homeShort)
+  t.after(() => rShort.dispose())
+  const turnShort = new AcpTurn()
+  const procShort = {
+    alive: true,
+    hasExited: false,
+    detachListener() {},
+    cancel() {},
+    async prompt() {
+      const db = new DatabaseSync(dbPathShort)
+      insertStep(db, 2, { stepType: 17, status: 3, errorText: 'UNAVAILABLE (code 503): transient' })
+      db.close()
+      turnShort.onUpdate({
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'Visible answer before short reread' },
+      })
+      setImmediate(() => {
+        const db2 = new DatabaseSync(dbPathShort)
+        db2.exec('DELETE FROM steps WHERE idx >= 2')
+        insertStep(db2, 2, { stepType: 15, status: 3, response: 'Replaced step', stopReason: 2 })
+        db2.close()
+      })
+      return { stopReason: 'end_turn' }
+    },
+  }
+  const convShort = {
+    key: 'K-SHORT',
+    inUse: true,
+    ephemeral: false,
+    needsRebuild: false,
+    poisonedSignature: false,
+    lastUsedMs: 0,
+    issuedIds: new Set(),
+    session: { sessionId: sidShort, process: procShort, metaFloorIdx: null },
+  }
+  const okShort = await rShort['runPromptSegment'](
+    convShort,
+    turnShort,
+    procShort,
+    convShort.session,
+    [{ type: 'text', text: 'hi' }],
+    turnShort.claimSegment(),
+  )
+  assert.equal(okShort, false)
+  assert.equal(turnShort.latestSettlement?.kind, 'error')
+  assert.equal(turnShort.latestSettlement?.error?.code, 'SERVER')
+
+  // 3. Visible refusal + step 17 -> late valid DONE 15 (CONTENT_FILTER) recovers to stop (not clean checkpoint).
+  const homeRefusal = mkdtempSync(join(tmpdir(), 'pi-agy-recheck-refusal-'))
+  t.after(() => rmSync(homeRefusal, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const sidRefusal = 's-recheck-refusal'
+  const dbPathRefusal = setupDb(homeRefusal, sidRefusal, (db) => {
+    insertStep(db, 1, { stepType: 14, status: 3, userText: 'hi' })
+  })
+  const rRefusal = makeDirectRuntime(homeRefusal)
+  t.after(() => rRefusal.dispose())
+  const turnRefusal = new AcpTurn()
+  const procRefusal = {
+    alive: true,
+    hasExited: false,
+    detachListener() {},
+    cancel() {},
+    async prompt() {
+      const db = new DatabaseSync(dbPathRefusal)
+      insertStep(db, 2, { stepType: 17, status: 3, errorText: 'UNAVAILABLE (code 503): transient' })
+      db.close()
+      turnRefusal.onUpdate({
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'Cannot comply with that request.' },
+      })
+      setImmediate(() => {
+        const db2 = new DatabaseSync(dbPathRefusal)
+        insertStep(db2, 3, { stepType: 15, status: 3, response: 'Cannot comply with that request.', stopReason: 11 })
+        db2.close()
+      })
+      return { stopReason: 'refusal' }
+    },
+  }
+  const convRefusal = {
+    key: 'K-REFUSAL',
+    inUse: true,
+    ephemeral: false,
+    needsRebuild: false,
+    poisonedSignature: false,
+    lastUsedMs: 0,
+    issuedIds: new Set(),
+    session: { sessionId: sidRefusal, process: procRefusal, metaFloorIdx: null },
+  }
+  const okRefusal = await rRefusal['runPromptSegment'](
+    convRefusal,
+    turnRefusal,
+    procRefusal,
+    convRefusal.session,
+    [{ type: 'text', text: 'hi' }],
+    turnRefusal.claimSegment(),
+  )
+  assert.equal(okRefusal, true)
+  assert.equal(turnRefusal.latestSettlement?.kind, 'stop')
+  assert.equal(turnRefusal.latestSettlement?.canBecomeCleanCheckpoint, false)
+
+  // 4. Visible max_tokens + step 17 -> late valid DONE 15 (MAX_TOKENS) recovers to continue.
+  const homeMaxTok = mkdtempSync(join(tmpdir(), 'pi-agy-recheck-maxtok-'))
+  t.after(() => rmSync(homeMaxTok, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const sidMaxTok = 's-recheck-maxtok'
+  const dbPathMaxTok = setupDb(homeMaxTok, sidMaxTok, (db) => {
+    insertStep(db, 1, { stepType: 14, status: 3, userText: 'hi' })
+  })
+  const rMaxTok = makeDirectRuntime(homeMaxTok)
+  t.after(() => rMaxTok.dispose())
+  const turnMaxTok = new AcpTurn()
+  const procMaxTok = {
+    alive: true,
+    hasExited: false,
+    detachListener() {},
+    cancel() {},
+    async prompt() {
+      const db = new DatabaseSync(dbPathMaxTok)
+      insertStep(db, 2, { stepType: 17, status: 3, errorText: 'UNAVAILABLE (code 503): transient' })
+      db.close()
+      turnMaxTok.onUpdate({
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'Partial output before max tokens' },
+      })
+      setImmediate(() => {
+        const db2 = new DatabaseSync(dbPathMaxTok)
+        insertStep(db2, 3, { stepType: 15, status: 3, response: 'Partial output before max tokens', stopReason: 3 })
+        db2.close()
+      })
+      return { stopReason: 'max_tokens' }
+    },
+  }
+  const convMaxTok = {
+    key: 'K-MAXTOK',
+    inUse: true,
+    ephemeral: false,
+    needsRebuild: false,
+    poisonedSignature: false,
+    lastUsedMs: 0,
+    issuedIds: new Set(),
+    session: { sessionId: sidMaxTok, process: procMaxTok, metaFloorIdx: null },
+  }
+  const okMaxTok = await rMaxTok['runPromptSegment'](
+    convMaxTok,
+    turnMaxTok,
+    procMaxTok,
+    convMaxTok.session,
+    [{ type: 'text', text: 'hi' }],
+    turnMaxTok.claimSegment(),
+  )
+  assert.equal(okMaxTok, true)
+  assert.equal(turnMaxTok.latestSettlement?.kind, 'continue')
+  assert.equal(turnMaxTok.latestSettlement?.canBecomeCleanCheckpoint, false)
+
+  // 5. First read sees step 17 (503) + visible answer, then newer step 17 (QUOTA) lands -> reports newer QUOTA failure.
+  const homeNewerErr = mkdtempSync(join(tmpdir(), 'pi-agy-recheck-newererr-'))
+  t.after(() => rmSync(homeNewerErr, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const sidNewerErr = 's-recheck-newererr'
+  const dbPathNewerErr = setupDb(homeNewerErr, sidNewerErr, (db) => {
+    insertStep(db, 1, { stepType: 14, status: 3, userText: 'hi' })
+  })
+  const rNewerErr = makeDirectRuntime(homeNewerErr)
+  t.after(() => rNewerErr.dispose())
+  const turnNewerErr = new AcpTurn()
+  const procNewerErr = {
+    alive: true,
+    hasExited: false,
+    detachListener() {},
+    cancel() {},
+    async prompt() {
+      const db = new DatabaseSync(dbPathNewerErr)
+      insertStep(db, 2, { stepType: 17, status: 3, errorText: 'UNAVAILABLE (code 503): transient' })
+      db.close()
+      turnNewerErr.onUpdate({
+        sessionUpdate: 'agent_message_chunk',
+        content: { type: 'text', text: 'Partial output before newer error' },
+      })
+      setImmediate(() => {
+        const db2 = new DatabaseSync(dbPathNewerErr)
+        insertStep(db2, 3, { stepType: 17, status: 3, errorText: 'QUOTA_EXHAUSTED: daily quota exhausted' })
+        db2.close()
+      })
+      return { stopReason: 'end_turn' }
+    },
+  }
+  const convNewerErr = {
+    key: 'K-NEWERERR',
+    inUse: true,
+    ephemeral: false,
+    needsRebuild: false,
+    poisonedSignature: false,
+    lastUsedMs: 0,
+    issuedIds: new Set(),
+    session: { sessionId: sidNewerErr, process: procNewerErr, metaFloorIdx: null },
+  }
+  const okNewerErr = await rNewerErr['runPromptSegment'](
+    convNewerErr,
+    turnNewerErr,
+    procNewerErr,
+    convNewerErr.session,
+    [{ type: 'text', text: 'hi' }],
+    turnNewerErr.claimSegment(),
+  )
+  assert.equal(okNewerErr, false)
+  assert.equal(turnNewerErr.latestSettlement?.kind, 'error')
+  assert.equal(turnNewerErr.latestSettlement?.error?.code, 'QUOTA')
 })

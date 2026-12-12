@@ -106,7 +106,6 @@ import {
   touchSessionDb,
   truncateSessionDb,
   writeSessionToolsSidecar,
-  type ClassifiedFailure,
   type SessionCursors,
   type SessionTurnData,
   type TruncateSessionCursors,
@@ -118,7 +117,14 @@ import {
   type AccountInfo,
   type QuotaSnapshot,
 } from './quota.ts'
-import { AcpTurn, pumpStep } from './turn.ts'
+import {
+  AcpTurn,
+  pumpStep,
+  settleSegment,
+  toLlmError,
+  type SegmentObservation,
+} from './turn.ts'
+import { STEP_STATUS, STEP_TYPE, STOP_REASON } from './trajectory-proof.ts'
 import {
   abortable,
   digest,
@@ -137,10 +143,9 @@ const SWEEP_INTERVAL_MS = 60_000
 const EMAIL_CACHE_TTL_MS = 10_000
 const STARTUP_TIMEOUT_MS = 120_000
 const SESSION_TIMEOUT_MS = 120_000
+const STALL_CANCEL_GRACE_MS = 1_000
 const MAX_RETRY_COOLDOWN_MS = 90_000
 const STALE_ARTIFACT_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000
-const HARNESS_BANNER_SAMPLE_LIMIT = 1_024
-const HARNESS_ERROR_BANNER_RE = /^\s*⚠\s+\S[\s\S]*$/
 
 /** Host services the runtime uses. */
 export interface RuntimeHost {
@@ -973,7 +978,7 @@ export class AntigravityRuntime {
       updatedKnownIds: false,
       segmentLaunched: false,
       emittedToolCall: false,
-      emittedTextSample: '',
+      emittedText: false,
       emittedReasoning: false,
       resumedParkedTurn: false,
       deliveredParkedTools: false,
@@ -981,7 +986,7 @@ export class AntigravityRuntime {
       usedDeltaSession: false,
     }
     const emittedAnyOutput = () =>
-      attempt.emittedToolCall || attempt.emittedTextSample.length > 0
+      attempt.emittedToolCall || attempt.emittedText
 
     try {
       const cooldownOk = await this.waitForModelCooldown(
@@ -1030,8 +1035,7 @@ export class AntigravityRuntime {
         )
         if (
           conv.turn !== undefined &&
-          conv.turn.isActive &&
-          conv.turn.parked.size > 0 &&
+          conv.turn.canDeliverParkedTools &&
           conv.session !== undefined &&
           conv.session.process.alive &&
           !conv.needsRebuild &&
@@ -1118,13 +1122,22 @@ export class AntigravityRuntime {
               this.home,
               conv.session.sessionId,
             )
+            conv.turn.beginPostToolWindow(
+              attempt.preDeliverCursors,
+              conv.session.metaFloorIdx,
+            )
+            let allDelivered = true
             for (const msg of delivery.tools) {
-              conv.turn.deliverToolResult(
-                msg.toolCallId,
-                toBridgeToolResult(msg),
-              )
+              if (
+                !conv.turn.deliverToolResult(
+                  msg.toolCallId,
+                  toBridgeToolResult(msg),
+                )
+              ) {
+                allDelivered = false
+              }
             }
-            attempt.deliveredParkedTools = true
+            attempt.deliveredParkedTools = allDelivered
           }
         } else {
           // Abandon any stale turn before starting a fresh prompt.
@@ -1394,47 +1407,70 @@ export class AntigravityRuntime {
               cancel: () => {
                 if (p.alive) p.cancel(session.sessionId)
               },
+              awaitStallSettlement: async (stallError, signal) => {
+                const settled = await settleWithTimeout(
+                  turn.promptSettled.promise,
+                  STALL_CANCEL_GRACE_MS,
+                  signal,
+                )
+                if (!settled && turn.isActive && !signal?.aborted) {
+                  await self.settleTurnSegment(conv, turn, p, session, {
+                    stallError,
+                  })
+                }
+              },
             },
             options.signal,
           )
           let handedOff = false
           let stepOutcome: 'completed' | 'aborted' | 'error' = 'error'
           const seenToolCallIds = new Set<string>()
-          for await (const chunk of pump) {
-            if (chunk.type === 'text-delta') {
-              if (
-                attempt.emittedTextSample.length <= HARNESS_BANNER_SAMPLE_LIMIT
+          try {
+            for await (const chunk of pump) {
+              if (chunk.type === 'text-delta') {
+                if (chunk.text.length > 0) attempt.emittedText = true
+              } else if (chunk.type === 'reasoning-delta') {
+                attempt.emittedReasoning = true
+              } else if (
+                chunk.type === 'block-end' &&
+                chunk.block.type === 'tool-call'
               ) {
-                attempt.emittedTextSample += chunk.text
-              }
-            } else if (chunk.type === 'reasoning-delta') {
-              attempt.emittedReasoning = true
-            } else if (
-              chunk.type === 'block-end' &&
-              chunk.block.type === 'tool-call'
-            ) {
-              seenToolCallIds.add(chunk.block.id)
-            } else if (chunk.type === 'finish') {
-              stepOutcome =
-                chunk.reason.kind === 'aborted' ? 'aborted' : 'completed'
-              handedOff = chunk.reason.kind === 'tool-calls'
-              outcome = stepOutcome
-              handedOffToolCalls = handedOff
-              if (handedOff) {
-                const publishedIds =
-                  chunk.reason.toolCallIds ?? [...seenToolCallIds]
-                if (publishedIds.length > 0) {
-                  attempt.emittedToolCall = true
-                  for (const id of publishedIds) {
-                    conv.issuedIds.add(id)
-                    attempt.emittedToolCallIds.push(id)
+                seenToolCallIds.add(chunk.block.id)
+              } else if (chunk.type === 'finish') {
+                if (turn.latestSettlement?.needsIsolation) {
+                  p.detachListener(session.sessionId)
+                  if (conv.session === session) {
+                    conv.needsRebuild = true
                   }
                 }
-              } else if (attempt.emittedToolCallIds.length === 0) {
-                attempt.emittedToolCall = false
+                stepOutcome =
+                  chunk.reason.kind === 'aborted' ? 'aborted' : 'completed'
+                handedOff = chunk.reason.kind === 'tool-calls'
+                outcome = stepOutcome
+                handedOffToolCalls = handedOff
+                if (handedOff) {
+                  const publishedIds =
+                    chunk.reason.toolCallIds ?? [...seenToolCallIds]
+                  if (publishedIds.length > 0) {
+                    attempt.emittedToolCall = true
+                    for (const id of publishedIds) {
+                      conv.issuedIds.add(id)
+                      attempt.emittedToolCallIds.push(id)
+                    }
+                  }
+                } else if (attempt.emittedToolCallIds.length === 0) {
+                  attempt.emittedToolCall = false
+                }
+              }
+              yield chunk
+            }
+          } finally {
+            if (turn.latestSettlement?.needsIsolation) {
+              p.detachListener(session.sessionId)
+              if (conv.session === session) {
+                conv.needsRebuild = true
               }
             }
-            yield chunk
           }
           return { handedOff, outcome: stepOutcome }
         }
@@ -1606,17 +1642,10 @@ export class AntigravityRuntime {
                   2_000,
                 )
               }
-              const effectiveTextSample =
-                attempt.emittedTextSample.length > 0
-                  ? attempt.emittedTextSample
-                  : (turnRef?.segmentTextSample ?? '')
               const hasSubstantiveOutput =
                 attempt.emittedToolCall ||
-                (turnRef?.segmentHasToolCall ?? false) ||
-                (effectiveTextSample.length > 0 &&
-                  (effectiveTextSample.length >
-                    HARNESS_BANNER_SAMPLE_LIMIT ||
-                    !HARNESS_ERROR_BANNER_RE.test(effectiveTextSample)))
+                (turnRef?.stepHasSubstantiveText ?? false) ||
+                (turnRef?.stepHasToolCall ?? false)
               const emittedReasoning =
                 attempt.emittedReasoning ||
                 (turnRef?.segmentHasThinking ?? false)
@@ -1817,19 +1846,14 @@ export class AntigravityRuntime {
       segmentToken,
       preCursors,
     )
-      .then((result) => {
-        settledOk = true
-        if (!turn.isCurrentSegment(segmentToken)) {
-          if (turn.isActive) turn.recordSupersededUsage(result.usage)
-          return
-        }
-        if (!turn.isActive) return
-        turn.segmentDone(result)
+      .then((ok) => {
+        settledOk = ok
       })
       .catch((error) => {
         if (!turn.isCurrentSegment(segmentToken)) return
         const reachedModel =
           turn.segmentHasOutput ||
+          turn.segmentHasBannerText ||
           turn.segmentHasThinking ||
           turn.segmentHasToolCall
         const mapped = mapError(error, {
@@ -1861,11 +1885,14 @@ export class AntigravityRuntime {
     blocks: AcpPromptBlock[],
     segmentToken: number,
     preCursors?: SessionCursors | null,
-  ): Promise<AcpPromptResult> {
+  ): Promise<boolean> {
     const cursors =
       preCursors !== undefined
         ? preCursors
         : readSessionCursors(this.home, session.sessionId)
+    if (turn.turnStartCursors === undefined) {
+      turn.turnStartCursors = cursors
+    }
     turn.metaFloorIdx =
       cursors === null
         ? null
@@ -1875,39 +1902,247 @@ export class AntigravityRuntime {
     turn.lastStepIdx = cursors === null ? null : cursors.lastStepIdx
     turn.estimatedContextTokens = undefined
 
-    const result = await proc.prompt(session.sessionId, blocks)
-    if (!turn.isCurrentSegment(segmentToken) || !turn.isActive) return result
-    const checkStepsError =
-      result.stopReason === 'end_turn' || result.stopReason === 'refusal'
-    const turnData = this.harvestSessionTurnData(session, {
+    let rpcResult: AcpPromptResult | undefined
+    let rpcError: unknown
+    try {
+      rpcResult = await proc.prompt(session.sessionId, blocks)
+    } catch (err) {
+      rpcError = err
+    }
+
+    if (!turn.isCurrentSegment(segmentToken)) {
+      if (rpcError === undefined && rpcResult !== undefined && turn.isActive) {
+        turn.recordSupersededUsage(rpcResult.usage)
+      }
+      return rpcError === undefined
+    }
+
+    turn.markSegmentRpcSettled(segmentToken)
+    turn.flushSegmentText()
+
+    return this.settleTurnSegment(conv, turn, proc, session, {
+      segmentToken,
+      rpcResult,
+      rpcError,
+      stallError: turn.stallError,
+    })
+  }
+
+  private async settleTurnSegment(
+    conv: Conversation,
+    turn: AcpTurn,
+    proc: AcpProcess,
+    session: LiveSession,
+    params: {
+      segmentToken?: number
+      rpcResult?: AcpPromptResult
+      rpcError?: unknown
+      stallError?: LlmError
+    },
+  ): Promise<boolean> {
+    const { segmentToken, rpcResult, rpcError, stallError } = params
+
+    if (turn.isSettledTerminal) return false
+
+    const firstDbPathKind = resolveSessionDbPath(
+      this.home,
+      session.sessionId,
+    ).kind
+    const firstTurnData = this.harvestSessionTurnData(session, {
       turn,
       lastStepIdx: turn.lastStepIdx,
-      checkStepsError,
+      checkStepsError: true,
+      updateTurnEstimate: false,
     })
-    const hidden = turnData?.hiddenError
-    if (hidden !== undefined) {
-      if (hidden.needsRebuild) conv.needsRebuild = true
-      if (hidden.kind === 'invalid_thinking_signature') {
+
+    const hasCompletePlannerProof = (
+      kind: 'ok' | 'missing' | 'invalid',
+      data: SessionTurnData | undefined,
+    ): boolean => {
+      const lastStep = data?.lastSignificantStep
+      if (
+        kind !== 'ok' ||
+        data === undefined ||
+        data.segmentState !== 'complete' ||
+        lastStep?.stepType !== STEP_TYPE.PLANNER_RESPONSE ||
+        lastStep.status !== STEP_STATUS.DONE
+      ) {
+        return false
+      }
+      if (
+        rpcResult?.stopReason === 'end_turn' ||
+        rpcResult?.stopReason === 'refusal'
+      ) {
+        return (
+          lastStep.stopReason === STOP_REASON.STOP_PATTERN ||
+          lastStep.stopReason === STOP_REASON.CONTENT_FILTER
+        )
+      }
+      if (rpcResult?.stopReason === 'max_tokens') {
+        return lastStep.stopReason === STOP_REASON.MAX_TOKENS
+      }
+      return false
+    }
+
+    const hasContradictoryHiddenError =
+      firstTurnData?.hiddenError !== undefined &&
+      turn.segmentHasSubstantiveText &&
+      (rpcResult?.stopReason === 'end_turn' ||
+        rpcResult?.stopReason === 'refusal' ||
+        rpcResult?.stopReason === 'max_tokens')
+
+    const missingOrContradictory =
+      this.lifecycle === 'active' &&
+      !this.shutdown.signal.aborted &&
+      !turn.isCancelled &&
+      (firstTurnData?.hiddenError === undefined
+        ? !hasCompletePlannerProof(firstDbPathKind, firstTurnData)
+        : hasContradictoryHiddenError)
+
+    let dbPathKind = firstDbPathKind
+    let turnData = firstTurnData
+
+    if (missingOrContradictory) {
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      if (segmentToken !== undefined && !turn.isCurrentSegment(segmentToken)) {
+        if (rpcError === undefined && rpcResult !== undefined && turn.isActive) {
+          turn.recordSupersededUsage(rpcResult.usage)
+        }
+        return rpcError === undefined
+      }
+      if (turn.isSettledTerminal) return false
+      const rereadDbPathKind = resolveSessionDbPath(
+        this.home,
+        session.sessionId,
+      ).kind
+      const rereadTurnData = this.harvestSessionTurnData(session, {
+        turn,
+        lastStepIdx: turn.lastStepIdx,
+        checkStepsError: true,
+        updateTurnEstimate: false,
+      })
+
+      if (firstTurnData?.hiddenError === undefined) {
+        dbPathKind = rereadDbPathKind
+        turnData = rereadTurnData
+      } else {
+        const firstStepIdx = firstTurnData.lastSignificantStep?.idx
+        const rereadStepIdx = rereadTurnData?.lastSignificantStep?.idx
+        const cursorsConsistent =
+          rereadTurnData?.cursors !== undefined &&
+          (firstTurnData.cursors === undefined ||
+            (rereadTurnData.cursors.lastStepIdx >=
+              firstTurnData.cursors.lastStepIdx &&
+              rereadTurnData.cursors.nextMetaIdx >=
+                firstTurnData.cursors.nextMetaIdx &&
+              rereadTurnData.cursors.lastExecMetaIdx >=
+                firstTurnData.cursors.lastExecMetaIdx))
+        const rereadHasNewerOrSameFailure =
+          rereadDbPathKind === 'ok' &&
+          rereadTurnData?.hiddenError !== undefined &&
+          (firstStepIdx === undefined ||
+            (rereadStepIdx !== undefined &&
+              (rereadStepIdx > firstStepIdx ||
+                (rereadStepIdx === firstStepIdx && cursorsConsistent))))
+        const rereadProvesRecovered =
+          rereadTurnData?.hiddenError === undefined &&
+          hasCompletePlannerProof(rereadDbPathKind, rereadTurnData) &&
+          firstStepIdx !== undefined &&
+          rereadStepIdx !== undefined &&
+          rereadStepIdx > firstStepIdx &&
+          cursorsConsistent &&
+          rereadTurnData!.cursors!.lastStepIdx >= rereadStepIdx
+        if (rereadHasNewerOrSameFailure || rereadProvesRecovered) {
+          dbPathKind = rereadDbPathKind
+          turnData = rereadTurnData
+        }
+      }
+    }
+
+    if (turnData?.estimatedTokensUsed !== undefined) {
+      turn.estimatedContextTokens = turnData.estimatedTokensUsed
+    }
+
+    const reachedModel =
+      turn.segmentHasSubstantiveText ||
+      turn.segmentHasBannerText ||
+      turn.segmentHasThinking ||
+      turn.segmentHasToolCall ||
+      turnData?.reachedModel === true
+    const mappedRpcError =
+      rpcError !== undefined
+        ? mapError(rpcError, {
+            reachedModel,
+            runtimeDisposing: this.lifecycle !== 'active',
+          })
+        : undefined
+
+    const observation: SegmentObservation = {
+      aborted: turn.isCancelled,
+      rpcStopReason: rpcResult?.stopReason,
+      rpcError: mappedRpcError,
+      stallError,
+      turnData,
+      dbPathKind,
+      preCursorsUnavailable: turn.lastStepIdx === null,
+      hasPendingToolBatch: turn.parked.size > 0,
+      toolBatchPublished: turn.hasPublishedToolBatch,
+      segmentHasSubstantiveText: turn.segmentHasSubstantiveText,
+      segmentHasBannerText: turn.segmentHasBannerText,
+      segmentHasThinking: turn.segmentHasThinking,
+      segmentHasToolCall: turn.segmentHasToolCall,
+      stepHasSubstantiveText: turn.stepHasSubstantiveText,
+      stepHasToolCall: turn.stepHasToolCall,
+      continuations: turn.continuations,
+      maxContinuations: conv.ephemeral
+        ? 0
+        : this.host.config.longDecodeContinuations,
+      outOfOrderObserved: turn.outOfOrderObserved,
+    }
+    const settlement = settleSegment(observation)
+    turn.latestSettlement = settlement
+
+    if (settlement.needsIsolation) {
+      proc.detachListener(session.sessionId)
+      if (conv.session === session) {
+        conv.needsRebuild = true
+      }
+    }
+
+    if (settlement.kind === 'aborted') {
+      if (turn.isActive) turn.abandon('Request aborted.')
+      return false
+    }
+
+    if (settlement.kind === 'error') {
+      const mapped = settlement.error!
+      if (mapped.needsRebuild && conv.session === session) {
+        conv.needsRebuild = true
+      }
+      if (mapped.poisonedSignature && conv.session === session) {
         conv.poisonedSignature = true
       }
-      const mapped = toLlmError(hidden)
       this.recordRetryCooldown(session.model, mapped)
-      this.logClassifiedFailure(mapped, undefined, 'sqlite_step')
-      throw mapped
-    }
-    if (
-      checkStepsError &&
-      !turn.segmentHasOutput &&
-      (turn.lastStepIdx === null || turnData === undefined) &&
-      resolveSessionDbPath(this.home, session.sessionId).kind !== 'missing'
-    ) {
-      throw new LlmError(
-        'Antigravity produced no output and session DB could not be read',
-        'PROVIDER_ERROR',
-        { kind: 'session_db_unreadable', disposition: 'permanent' },
+      this.logClassifiedFailure(
+        mapped,
+        rpcError ?? stallError,
+        turnData?.hiddenError !== undefined ? 'sqlite_step' : 'rpc:prompt',
       )
+      if (
+        segmentToken !== undefined &&
+        segmentToken > 1 &&
+        proc.alive
+      ) {
+        proc.cancel(session.sessionId)
+      }
+      if (turn.isActive) turn.fail(mapped)
+      return false
     }
-    return result
+
+    if (turn.isActive) {
+      turn.segmentDone(rpcResult!, settlement, observation)
+    }
+    return true
   }
 
   private harvestSessionTurnData(
@@ -1916,6 +2151,7 @@ export class AntigravityRuntime {
       turn?: AcpTurn
       lastStepIdx?: number | null
       checkStepsError?: boolean
+      updateTurnEstimate?: boolean
     },
   ): SessionTurnData | undefined {
     if (this.lifecycle !== 'active') return undefined
@@ -1926,7 +2162,11 @@ export class AntigravityRuntime {
       checkStepsError: options.checkStepsError,
     })
     if (data === undefined) return undefined
-    if (options.turn !== undefined && data.estimatedTokensUsed !== undefined) {
+    if (
+      options.updateTurnEstimate !== false &&
+      options.turn !== undefined &&
+      data.estimatedTokensUsed !== undefined
+    ) {
       options.turn.estimatedContextTokens = data.estimatedTokensUsed
     }
     return data
@@ -2994,19 +3234,72 @@ export class AntigravityRuntime {
         for (const conv of this.conversations.values()) {
           if (conv.session?.process === proc) {
             const sid = conv.session.sessionId
-            const hadActiveTurn = conv.inUse || conv.turn?.isActive === true
+            const turn = conv.turn
+            if (
+              turn !== undefined &&
+              turn.isActive &&
+              !turn.promptSettled.settled
+            ) {
+              // Defer fail and session teardown until runPromptSegment finishes
+              // harvesting SQLite (e.g. step_type=17) and settles via settleSegment.
+              void turn.promptSettled.promise.finally(() => {
+                if (conv.session?.process !== proc) return
+                this.clearSession(conv)
+                this.deferSessionCleanup(proc, sid)
+                conv.needsRebuild = true
+                conv.failedTurn = undefined
+              })
+              continue
+            }
+            const hadActiveTurn = conv.inUse || turn?.isActive === true
             const reachedModel =
-              conv.turn !== undefined &&
-              (conv.turn.segmentHasOutput ||
-                conv.turn.segmentHasThinking ||
-                conv.turn.segmentHasToolCall)
+              turn !== undefined &&
+              (turn.segmentHasOutput ||
+                turn.segmentHasBannerText ||
+                turn.segmentHasThinking ||
+                turn.segmentHasToolCall)
             const mapped = mapError(error, {
               reachedModel,
               runtimeDisposing:
                 this.lifecycle !== 'active' || this.shutdown.signal.aborted,
             })
-            this.logClassifiedFailure(mapped, error, 'worker_exit')
-            conv.turn?.fail(mapped)
+            if (turn !== undefined && turn.isActive) {
+              const dbPathKind = resolveSessionDbPath(this.home, sid).kind
+              const turnData =
+                turn.lastStepIdx !== null
+                  ? this.harvestSessionTurnData(conv.session, {
+                      turn,
+                      lastStepIdx: turn.lastStepIdx,
+                      checkStepsError: true,
+                    })
+                  : undefined
+              const settlement = settleSegment({
+                aborted: turn.isCancelled,
+                rpcError: mapped,
+                turnData,
+                dbPathKind,
+                preCursorsUnavailable: turn.lastStepIdx === null,
+                hasPendingToolBatch: turn.parked.size > 0,
+                toolBatchPublished: turn.hasPublishedToolBatch,
+                segmentHasSubstantiveText: turn.segmentHasSubstantiveText,
+                segmentHasBannerText: turn.segmentHasBannerText,
+                segmentHasThinking: turn.segmentHasThinking,
+                segmentHasToolCall: turn.segmentHasToolCall,
+                stepHasSubstantiveText: turn.stepHasSubstantiveText,
+                stepHasToolCall: turn.stepHasToolCall,
+                continuations: turn.continuations,
+                maxContinuations: conv.ephemeral
+                  ? 0
+                  : this.host.config.longDecodeContinuations,
+                outOfOrderObserved: turn.outOfOrderObserved,
+              })
+              turn.latestSettlement = settlement
+              const finalErr = settlement.error ?? mapped
+              this.logClassifiedFailure(finalErr, error, 'worker_exit')
+              turn.fail(finalErr)
+            } else {
+              this.logClassifiedFailure(mapped, error, 'worker_exit')
+            }
             const resumable = !hadActiveTurn
               ? this.snapshotResumable(conv)
               : undefined
@@ -3833,25 +4126,6 @@ function toBridgeToolResult(
   }
   if (content.length === 0) content.push({ type: 'text', text: '' })
   return { content, ...(msg.isError === true ? { isError: true } : {}) }
-}
-
-function toLlmError(classified: ClassifiedFailure): LlmError {
-  return new LlmError(classified.message, classified.code, {
-    kind: classified.kind,
-    disposition: classified.disposition,
-    ...(classified.retryAfterSeconds !== undefined
-      ? { retryAfterSeconds: classified.retryAfterSeconds }
-      : {}),
-    ...(classified.resetTimestamp !== undefined
-      ? { resetTimestamp: classified.resetTimestamp }
-      : {}),
-    ...(classified.needsRebuild !== undefined
-      ? { needsRebuild: classified.needsRebuild }
-      : {}),
-    ...(classified.poisonedSignature !== undefined
-      ? { poisonedSignature: classified.poisonedSignature }
-      : {}),
-  })
 }
 
 export interface MapErrorContext {
