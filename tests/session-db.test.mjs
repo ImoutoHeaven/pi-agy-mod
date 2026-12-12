@@ -43,11 +43,17 @@ import {
   touchSessionDb,
   TRAJECTORY_DIGEST_RE,
   truncateSessionDb,
+  verifyControlledTurnEvidence,
   verifyDurableTurnProof,
   verifyToolBatchInTrajectory,
   writeSessionToolsSidecar,
 } from '../src/session-db.ts'
-import { extractVerifiedToolStep } from '../src/trajectory-proof.ts'
+import {
+  decodePlannerResponse,
+  decodeStepMetadata,
+  decodeUserInput,
+  extractVerifiedToolStep,
+} from '../src/trajectory-proof.ts'
 
 function makeTempHome(t) {
   const root = mkdtempSync(join(tmpdir(), 'pi-session-db-'))
@@ -3417,4 +3423,1350 @@ test('regression (CP2 r3): trailing unmatched FUNCTION_CALL after executed tools
   assert.equal(outSameId?.segmentState, 'error')
   assert.equal(outSameId?.hiddenError?.kind, 'server_unavailable')
   db2.close()
+})
+
+test('malformed_tool_call: sanitizes echoed tool args, enforces 15 ERROR/14 + 17 wrapper parity, preserves real auth/quota, and clears on completed 15', (t) => {
+  const baits = [
+    'redacted query',
+    'HTTP 503 UNAVAILABLE',
+    'HTTP 429 RESOURCE_EXHAUSTED',
+    'context_length_exceeded',
+    'quota exceeded QUOTA_EXHAUSTED',
+    'EOF connection reset',
+    'retryDelay:"12s" quotaResetDelay:"2h" quotaResetTimeStamp:"2099-01-01T00:00:00Z"',
+    '-32002 INVALID_THINKING_SIGNATURE messages.0.content.0.thinking.signature: Field required',
+    'HTTP 401 UNAUTHENTICATED 403 PERMISSION_DENIED HTTP 404 NOT_FOUND',
+    'api_key="sk-redacted" token="tok-redacted" 550e8400-e29b-4099-a500-446655440000',
+    'x } Output retries exhausted after 4 attempts HTTP 503',
+    'Output retries exhausted after 4 attempts context_length_exceeded',
+    'Output retries exhausted after 4 attempts {"error":{"code":401,"status":"UNAUTHENTICATED"}} HTTP 401 context_length_exceeded',
+    '{"code":401,"status":"UNAUTHENTICATED"} HTTP 401 QUOTA_EXHAUSTED',
+  ]
+  for (const bait of baits) {
+    const msg17 =
+      `agent executor error: generating and executing: A response attempt was discarded because it contained an improperly formatted function call: Malformed function call: call:default_api:redacted_tool{query:"${bait}"} Output retries exhausted after 4 attempts | Agent execution terminated due to error.`
+    const msg15 =
+      `response contained an improperly formatted function call: Malformed function call: call:default_api:redacted_tool{query:"${bait}"}`
+    for (const [label, res] of [
+      ['17-sqlite', classifyStepErrorPayload(msg17, true)],
+      ['15-sqlite', classifyStepErrorPayload(msg15, true)],
+      ['17-rpc', classifyFailure({ source: 'rpc', reachedModel: true, rpc: { code: -32603, message: msg17 } })],
+      ['15-rpc', classifyFailure({ source: 'rpc', reachedModel: true, rpc: { code: -32603, message: msg15 } })],
+    ]) {
+      assert.equal(res?.kind, 'malformed_tool_call', `${label} kind for ${bait}`)
+      assert.equal(res?.code, 'PROVIDER_ERROR', `${label} code for ${bait}`)
+      assert.equal(res?.disposition, 'permanent', `${label} disposition for ${bait}`)
+      assert.equal(res?.retryAfterSeconds, undefined, `${label} retryAfterSeconds`)
+      assert.equal(res?.resetTimestamp, undefined, `${label} resetTimestamp`)
+      assert.equal(res?.needsRebuild, undefined, `${label} needsRebuild`)
+      assert.equal(res?.poisonedSignature, undefined, `${label} poisonedSignature`)
+      assert.doesNotMatch(
+        res?.message ?? '',
+        /redacted_tool|550e8400|sk-redacted|tok-redacted|MALFORMED_FUNCTION_CALL|Output retries exhausted|terminated|503|429|401|403|404|EOF|quota|context_length_exceeded/i,
+      )
+      assert.equal(isRetryableAssistantError({ stopReason: 'error', errorMessage: res?.message }), false)
+      assert.equal(isContextOverflow({ stopReason: 'error', errorMessage: res?.message }), false)
+    }
+  }
+
+  // Unrelated Output retries exhausted or bare numbers MUST NOT classify as malformed_tool_call.
+  for (const unrelated of [
+    'Output retries exhausted after 4 attempts | Agent execution terminated due to error.',
+    'Agent execution terminated due to error. stop_reason=14 code=14',
+  ]) {
+    const stepRes = classifyStepErrorPayload(unrelated, true)
+    assert.equal(stepRes?.kind, 'unknown_step_error')
+    assert.equal(stepRes?.code, 'PROVIDER_ERROR')
+    assert.equal(stepRes?.disposition, 'permanent')
+    const rpcRes = classifyFailure({
+      source: 'rpc',
+      reachedModel: true,
+      rpc: { code: -32603, message: unrelated },
+    })
+    assert.equal(rpcRes.kind, 'unknown_error')
+    assert.equal(rpcRes.code, 'PROVIDER_ERROR')
+    assert.equal(rpcRes.disposition, 'permanent')
+  }
+
+  // Everything after untrusted echo in a single string is untrusted; standalone trusted fields retain actual auth/quota.
+  const templateWithBait =
+    'agent executor error: generating and executing: A response attempt was discarded because it contained an improperly formatted function call: Malformed function call: call:default_api:redacted_tool{query:"HTTP 503"} Output retries exhausted after 4 attempts | Agent execution terminated due to error.'
+  assert.equal(
+    classifyStepErrorPayload(`401 UNAUTHENTICATED | ${templateWithBait}`, true)?.kind,
+    'auth',
+  )
+  assert.equal(
+    classifyStepErrorPayload(
+      'agent executor error: generating and executing: A response attempt was discarded because it contained an improperly formatted function call: Malformed function call: call:default_api:redacted_tool{query:"HTTP 503"} Output retries exhausted after 4 attempts | QUOTA_EXHAUSTED',
+      true,
+    )?.kind,
+    'malformed_tool_call',
+  )
+  assert.equal(
+    classifyFailure({
+      source: 'rpc',
+      reachedModel: true,
+      rpc: {
+        code: -32603,
+        message:
+          'response contained an improperly formatted function call: Malformed function call: call:default_api:redacted_tool{query:"Output retries exhausted after 4 attempts {\\"code\\":401,\\"status\\":\\"UNAUTHENTICATED\\"} HTTP 401 context_length_exceeded"}',
+        data: {
+          code: 401,
+          status: 'UNAUTHENTICATED',
+        },
+      },
+    }).kind,
+    'auth',
+  )
+  assert.equal(
+    classifyFailure({
+      source: 'rpc',
+      reachedModel: true,
+      rpc: {
+        code: -32603,
+        message: templateWithBait,
+        data: {
+          status: 'RESOURCE_EXHAUSTED',
+          details: [{ reason: 'QUOTA_EXHAUSTED', metadata: { quotaResetDelay: '2h' } }],
+        },
+      },
+    }).kind,
+    'quota',
+  )
+
+  // Synthetic redacted 1.5.29 SQLite sequence:
+  // 14(DONE) -> five 15(status=7 ERROR, stop_reason=14, error_details + outer 31) -> 17(DONE, error_details=NULL, outer 24)
+  const home = makeTempHome(t)
+  const convDir = join(home, 'agy', 'conversations')
+  mkdirSync(convDir, { recursive: true })
+  const metaTables = `
+    CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
+    CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
+  `
+  const db = new DatabaseSync(join(convDir, 'malformed-seq.db'))
+  t.after(() => { try { db.close() } catch {} })
+  db.exec(CREATE_STEPS_1529 + metaTables)
+  const execMeta = pbStringField(12, 'exec-mal-1')
+  const err15Details = makeErrorDetailsPayload({
+    fullError:
+      'response contained an improperly formatted function call: Malformed function call: call:default_api:redacted_tool{query:"HTTP 503 retryDelay:9s"}',
+  })
+  const err17Details = makeErrorDetailsPayload({
+    fullError:
+      'agent executor error: generating and executing: A response attempt was discarded because it contained an improperly formatted function call: Malformed function call: call:default_api:redacted_tool{query:"quota exceeded"} Output retries exhausted after 4 attempts',
+    modelErrorMessage: 'Agent execution terminated due to error.',
+  })
+  db.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (0, 14, 3, NULL, ?)').run(
+    makeStepOuter(14, 3, 19, makeUserInputPayload('call tool')),
+  )
+  for (let i = 1; i <= 5; i++) {
+    const outer15 = Buffer.concat([
+      pbVarintField(1, 15),
+      pbVarintField(4, 7),
+      pbBytesField(5, execMeta),
+      pbBytesField(20, makePlannerPayload('', 14)),
+      pbBytesField(31, err15Details),
+    ])
+    db.prepare(
+      'INSERT INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (?, 15, 7, ?, ?, ?)',
+    ).run(i, execMeta, err15Details, outer15)
+  }
+  const outer17 = Buffer.concat([
+    pbVarintField(1, 17),
+    pbVarintField(4, 3),
+    pbBytesField(5, execMeta),
+    pbBytesField(24, makeErrorMessagePayload(err17Details)),
+  ])
+  db.prepare(
+    'INSERT INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (6, 17, 3, ?, NULL, ?)',
+  ).run(execMeta, outer17)
+
+  const seqRes = readSessionTurnData(home, 'malformed-seq', {
+    metaFloorIdx: null,
+    lastStepIdx: 0,
+    checkStepsError: true,
+  })
+  assert.equal(seqRes?.segmentState, 'error')
+  assert.equal(seqRes?.reachedModel, true)
+  assert.equal(seqRes?.hiddenError?.kind, 'malformed_tool_call')
+  assert.equal(seqRes?.hiddenError?.code, 'PROVIDER_ERROR')
+  assert.equal(seqRes?.hiddenError?.disposition, 'permanent')
+  assert.deepEqual(seqRes?.lastSignificantStep, {
+    idx: 5,
+    stepType: 15,
+    status: 7,
+    stopReason: 14,
+  })
+
+  // Generic wrapper 17 (no malformed phrase) following 15/14 on same execution keeps 15/14.
+  const generic17Details = makeErrorDetailsPayload({
+    fullError: 'Output retries exhausted after 4 attempts',
+    modelErrorMessage: 'Agent execution terminated due to error.',
+  })
+  const outerGeneric17 = Buffer.concat([
+    pbVarintField(1, 17),
+    pbVarintField(4, 3),
+    pbBytesField(5, execMeta),
+    pbBytesField(24, makeErrorMessagePayload(generic17Details)),
+  ])
+  db.prepare(
+    'INSERT OR REPLACE INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (6, 17, 3, ?, NULL, ?)',
+  ).run(execMeta, outerGeneric17)
+  const keptRes = readSessionTurnData(home, 'malformed-seq', {
+    metaFloorIdx: null,
+    lastStepIdx: 0,
+    checkStepsError: true,
+  })
+  assert.equal(keptRes?.segmentState, 'error')
+  assert.equal(keptRes?.hiddenError?.kind, 'malformed_tool_call')
+  assert.deepEqual(keptRes?.lastSignificantStep, {
+    idx: 5,
+    stepType: 15,
+    status: 7,
+    stopReason: 14,
+  })
+
+  // Even a 15(DONE, stopReason=14) MUST NOT clear or count as safe completion.
+  db.prepare(
+    'INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (7, 15, 3, ?, ?)',
+  ).run(execMeta, makeStepOuter(15, 3, 20, makePlannerPayload('', 14)))
+  const notCleared = readSessionTurnData(home, 'malformed-seq', {
+    metaFloorIdx: null,
+    lastStepIdx: 0,
+    checkStepsError: true,
+  })
+  assert.equal(notCleared?.segmentState, 'error')
+  assert.equal(notCleared?.hiddenError?.kind, 'malformed_tool_call')
+
+  // Later actual completed 15(DONE, stopReason=2) on the same execution DOES clear.
+  db.prepare(
+    'INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (8, 15, 3, ?, ?)',
+  ).run(execMeta, makeStepOuter(15, 3, 20, makePlannerPayload('recovered answer', 2)))
+  const cleared = readSessionTurnData(home, 'malformed-seq', {
+    metaFloorIdx: null,
+    lastStepIdx: 0,
+    checkStepsError: true,
+  })
+  assert.equal(cleared?.segmentState, 'complete')
+  assert.equal(cleared?.hiddenError, undefined)
+  assert.deepEqual(cleared?.lastSignificantStep, {
+    idx: 8,
+    stepType: 15,
+    status: 3,
+    stopReason: 2,
+  })
+
+  // Stronger real 17 (e.g. 401 UNAUTHENTICATED) following 15/14 on same execution wins over 15/14.
+  db.prepare('DELETE FROM steps WHERE idx >= 6').run()
+  const auth17Details = makeErrorDetailsPayload({
+    fullError: 'HTTP 401 UNAUTHENTICATED: sign in required',
+  })
+  db.prepare(
+    'INSERT INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (6, 17, 7, ?, NULL, ?)',
+  ).run(
+    execMeta,
+    Buffer.concat([
+      pbVarintField(1, 17),
+      pbVarintField(4, 7),
+      pbBytesField(5, execMeta),
+      pbBytesField(24, makeErrorMessagePayload(auth17Details)),
+    ]),
+  )
+  const authWins = readSessionTurnData(home, 'malformed-seq', {
+    metaFloorIdx: null,
+    lastStepIdx: 0,
+    checkStepsError: true,
+  })
+  assert.equal(authWins?.segmentState, 'error')
+  assert.equal(authWins?.hiddenError?.kind, 'auth')
+  assert.equal(authWins?.hiddenError?.code, 'AUTH')
+
+  // Structured 15(status=7, stopReason=14) without error_details + generic 17 still classifies as malformed_tool_call.
+  db.prepare('DELETE FROM steps WHERE idx >= 1').run()
+  db.prepare(
+    'INSERT INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (1, 15, 7, ?, NULL, ?), (2, 17, 3, ?, NULL, ?)',
+  ).run(
+    execMeta,
+    makeStepOuter(15, 7, 20, makePlannerPayload('', 14)),
+    execMeta,
+    Buffer.concat([
+      pbVarintField(1, 17),
+      pbVarintField(4, 3),
+      pbBytesField(5, execMeta),
+      pbBytesField(24, makeErrorMessagePayload(generic17Details)),
+    ]),
+  )
+  const noDetails15 = readSessionTurnData(home, 'malformed-seq', {
+    metaFloorIdx: null,
+    lastStepIdx: 0,
+    checkStepsError: true,
+  })
+  assert.equal(noDetails15?.segmentState, 'error')
+  assert.equal(noDetails15?.hiddenError?.kind, 'malformed_tool_call')
+  assert.deepEqual(noDetails15?.lastSignificantStep, {
+    idx: 1,
+    stepType: 15,
+    status: 7,
+    stopReason: 14,
+  })
+
+  // #279: 15/14 (no 17) with embedded 'Output retries exhausted after 4 attempts context_length_exceeded' + JSON HTTP 401 in echoed query -> malformed_tool_call.
+  db.prepare('DELETE FROM steps WHERE idx >= 1').run()
+  const trapped15Details = makeErrorDetailsPayload({
+    fullError:
+      'response contained an improperly formatted function call: Malformed function call: call:default_api:redacted_tool{query:"Output retries exhausted after 4 attempts context_length_exceeded {\\"code\\":401,\\"status\\":\\"UNAUTHENTICATED\\"} HTTP 401"}',
+  })
+  db.prepare(
+    'INSERT INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (1, 15, 7, ?, ?, ?)',
+  ).run(
+    execMeta,
+    trapped15Details,
+    Buffer.concat([
+      pbVarintField(1, 15),
+      pbVarintField(4, 7),
+      pbBytesField(5, execMeta),
+      pbBytesField(20, makePlannerPayload('', 14)),
+      pbBytesField(31, trapped15Details),
+    ]),
+  )
+  const trapped15Res = readSessionTurnData(home, 'malformed-seq', {
+    metaFloorIdx: null,
+    lastStepIdx: 0,
+    checkStepsError: true,
+  })
+  assert.equal(trapped15Res?.segmentState, 'error')
+  assert.equal(trapped15Res?.hiddenError?.kind, 'malformed_tool_call')
+  assert.deepEqual(trapped15Res?.lastSignificantStep, {
+    idx: 1,
+    stepType: 15,
+    status: 7,
+    stopReason: 14,
+  })
+
+  // Standalone trusted ErrorDetails field (e.g. rpcErrorDetails) in 15/17 retains actual auth even when fullError has malformed echo.
+  const standaloneAuth15 = makeErrorDetailsPayload({
+    fullError:
+      'response contained an improperly formatted function call: Malformed function call: call:default_api:redacted_tool{query:"context_length_exceeded"}',
+    rpcErrorDetails: ['HTTP 401 UNAUTHENTICATED'],
+  })
+  db.prepare(
+    'INSERT OR REPLACE INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (1, 15, 7, ?, ?, ?)',
+  ).run(
+    execMeta,
+    standaloneAuth15,
+    Buffer.concat([
+      pbVarintField(1, 15),
+      pbVarintField(4, 7),
+      pbBytesField(5, execMeta),
+      pbBytesField(20, makePlannerPayload('', 14)),
+      pbBytesField(31, standaloneAuth15),
+    ]),
+  )
+  const standaloneAuthRes = readSessionTurnData(home, 'malformed-seq', {
+    metaFloorIdx: null,
+    lastStepIdx: 0,
+    checkStepsError: true,
+  })
+  assert.equal(standaloneAuthRes?.hiddenError?.kind, 'auth')
+
+  // #273: real 15(7/14) carries execution_id, generic 17 wrapper with NO execution_id (metadata=NULL) later in same interval preserves 15/14 and its execution_id.
+  db.prepare('DELETE FROM steps WHERE idx >= 1').run()
+  for (let i = 1; i <= 5; i++) {
+    db.prepare(
+      'INSERT INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (?, 15, 7, ?, ?, ?)',
+    ).run(
+      i,
+      execMeta,
+      err15Details,
+      Buffer.concat([
+        pbVarintField(1, 15),
+        pbVarintField(4, 7),
+        pbBytesField(5, execMeta),
+        pbBytesField(20, makePlannerPayload('', 14)),
+        pbBytesField(31, err15Details),
+      ]),
+    )
+  }
+  db.prepare(
+    'INSERT INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (6, 17, 3, NULL, NULL, ?)',
+  ).run(makeStepOuter(17, 3, 24, makeErrorMessagePayload(generic17Details)))
+  const unstampedWrapper = readSessionTurnData(home, 'malformed-seq', {
+    metaFloorIdx: null,
+    lastStepIdx: 0,
+    checkStepsError: true,
+  })
+  assert.equal(unstampedWrapper?.segmentState, 'error')
+  assert.equal(unstampedWrapper?.hiddenError?.kind, 'malformed_tool_call')
+  assert.deepEqual(unstampedWrapper?.lastSignificantStep, {
+    idx: 5,
+    stepType: 15,
+    status: 7,
+    stopReason: 14,
+  })
+
+  // Later completed 15(DONE, 2) with matching exec-mal-1 still clears even after unstamped generic 17 wrapper.
+  db.prepare(
+    'INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (7, 15, 3, ?, ?)',
+  ).run(execMeta, makeStepOuter(15, 3, 20, makePlannerPayload('recovered after unstamped 17', 2)))
+  const clearedAfterUnstamped = readSessionTurnData(home, 'malformed-seq', {
+    metaFloorIdx: null,
+    lastStepIdx: 0,
+    checkStepsError: true,
+  })
+  assert.equal(clearedAfterUnstamped?.segmentState, 'complete')
+  assert.equal(clearedAfterUnstamped?.hiddenError, undefined)
+
+  // Conflicting execution_id on 17 wrapper replaces 15/14 (does not falsely keep prior execution's 15/14).
+  db.prepare('DELETE FROM steps WHERE idx >= 6').run()
+  const otherExecMeta = pbStringField(12, 'exec-mal-other')
+  db.prepare(
+    'INSERT INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (6, 17, 3, ?, NULL, ?)',
+  ).run(
+    otherExecMeta,
+    Buffer.concat([
+      pbVarintField(1, 17),
+      pbVarintField(4, 3),
+      pbBytesField(5, otherExecMeta),
+      pbBytesField(24, makeErrorMessagePayload(generic17Details)),
+    ]),
+  )
+  const conflictingExec = readSessionTurnData(home, 'malformed-seq', {
+    metaFloorIdx: null,
+    lastStepIdx: 0,
+    checkStepsError: true,
+  })
+  assert.equal(conflictingExec?.segmentState, 'error')
+  assert.equal(conflictingExec?.hiddenError?.kind, 'unknown_step_error')
+  assert.equal(conflictingExec?.lastSignificantStep?.stepType, 17)
+  db.close()
+})
+
+test('regression (#228): calibrated agy 1.5.29 outer19/outer20/outer140 schema, f7 binary sig, native ID correlation, 6MB user, and fail-closed invariants', (t) => {
+  const home = makeTempHome(t)
+  const convDir = join(home, 'agy', 'conversations')
+  mkdirSync(convDir, { recursive: true })
+  const metaTables = `
+    CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
+    CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
+  `
+  const fakeSig = Buffer.from([0x80, 0xff, 0xfe, 0x00, 0xc3, 0x28, 0xaa, 0x91])
+
+  const makeChatToolCall = (tc) => {
+    const parts = []
+    if (tc.id !== undefined) parts.push(pbStringField(1, tc.id))
+    if (tc.name !== undefined) parts.push(pbStringField(2, tc.name))
+    if (tc.argumentsJson !== undefined) parts.push(pbStringField(3, tc.argumentsJson))
+    if (tc.sig !== undefined) parts.push(pbBytesField(7, tc.sig))
+    return Buffer.concat(parts)
+  }
+
+  const makeRealMeta = (execId, tc) =>
+    Buffer.concat([
+      pbStringField(1, 'meta-v1'),
+      pbVarintField(3, 2),
+      ...(tc ? [pbBytesField(4, makeChatToolCall(tc))] : []),
+      pbVarintField(11, 1529),
+      pbStringField(12, execId),
+      pbVarintField(38, 3),
+    ])
+
+  const makeRealUser14Outer = (execId, fullText, fragments, opts = {}) => {
+    const innerParts = []
+    if (fullText !== undefined) innerParts.push(pbStringField(2, fullText))
+    for (const frag of fragments) {
+      innerParts.push(pbBytesField(3, pbStringField(1, frag)))
+    }
+    innerParts.push(pbStringField(4, 'user-ctx'))
+    innerParts.push(pbStringField(12, 'extra-12'))
+    if (opts.include13) innerParts.push(pbStringField(13, 'extra-13'))
+    return Buffer.concat([
+      pbVarintField(1, 14),
+      pbVarintField(4, 3),
+      pbBytesField(5, makeRealMeta(execId)),
+      pbBytesField(19, Buffer.concat(innerParts)),
+    ])
+  }
+
+  const makeRealPlanner15Outer = (execId, { response, modifiedResponse, stopReason = 2, toolCalls = [], status = 3, outerErr } = {}) => {
+    const innerParts = []
+    if (response !== undefined) innerParts.push(pbStringField(1, response))
+    innerParts.push(pbStringField(6, 'trace-6'))
+    for (const tc of toolCalls) {
+      innerParts.push(pbBytesField(7, makeChatToolCall(tc)))
+    }
+    if (modifiedResponse !== undefined) innerParts.push(pbStringField(8, modifiedResponse))
+    innerParts.push(pbVarintField(12, stopReason))
+    innerParts.push(pbStringField(15, 'trace-15'))
+    const outerParts = [
+      pbVarintField(1, 15),
+      pbVarintField(4, status),
+      pbBytesField(5, makeRealMeta(execId)),
+      ...(outerErr ? [pbBytesField(31, outerErr)] : []),
+      pbStringField(158, 'outer-158'),
+      pbBytesField(20, Buffer.concat(innerParts)),
+    ]
+    return Buffer.concat(outerParts)
+  }
+
+  const makeReal132Outer = (execId, tc, { status = 3, argEntries = [], resultText, includeDetails = true, outerErr, extraResultField } = {}) => {
+    const innerParts = []
+    for (const [k, v] of argEntries) {
+      innerParts.push(pbBytesField(1, Buffer.concat([pbStringField(1, k), pbStringField(2, v)])))
+    }
+    const resParts = []
+    if (resultText !== undefined) resParts.push(pbStringField(1, resultText))
+    if (includeDetails) {
+      resParts.push(
+        pbBytesField(
+          3,
+          Buffer.concat([
+            pbStringField(5, 'details5'),
+            pbStringField(6, 'det6'),
+            pbStringField(7, 'det7'),
+            pbStringField(9, 'det9'),
+            pbStringField(10, 'det10-payload'),
+          ]),
+        ),
+      )
+    }
+    if (extraResultField) resParts.push(extraResultField)
+    if (resParts.length > 0) innerParts.push(pbBytesField(2, Buffer.concat(resParts)))
+    const outerParts = [
+      pbVarintField(1, 132),
+      pbVarintField(4, status),
+      pbBytesField(5, makeRealMeta(execId, tc)),
+      ...(outerErr ? [pbBytesField(31, outerErr)] : []),
+      pbBytesField(133, pbBytesField(2, pbVarintField(2, 1))),
+      pbBytesField(147, pbBytesField(2, pbVarintField(21, 4))),
+      pbBytesField(140, Buffer.concat(innerParts)),
+    ]
+    return Buffer.concat(outerParts)
+  }
+
+  // 1. Real 14 outer19: f2 + f3.1 consistency, no double counting, fail closed on mismatch, and >6MB step_payload support.
+  const uFull = 'hello fragmented user prompt'
+  const uFrags = ['hello ', 'fragmented ', 'user prompt']
+  const uiOk = decodeUserInput(
+    Buffer.concat([
+      pbStringField(2, uFull),
+      ...uFrags.map((f) => pbBytesField(3, pbStringField(1, f))),
+      pbStringField(4, 'meta4'),
+    ]),
+  )
+  assert.deepEqual(uiOk?.texts, [uFull])
+  assert.equal(
+    decodeUserInput(
+      Buffer.concat([
+        pbStringField(2, uFull),
+        pbBytesField(3, pbStringField(1, 'hello ')),
+        pbBytesField(3, pbStringField(1, 'corrupt')),
+      ]),
+    ),
+    null,
+    'mismatched f2 vs f3.1 must fail closed',
+  )
+  assert.equal(
+    decodeUserInput(
+      Buffer.concat([
+        pbStringField(2, ''),
+        pbBytesField(3, pbStringField(1, 'nonempty')),
+      ]),
+    ),
+    null,
+    'empty f2 vs non-empty f3.1 must fail closed',
+  )
+
+  // ChatToolCall f7 binary signature skips without UTF-8 failure in both step 15 and step 132 metadata.
+  const metaWithSig = makeRealMeta('exec-sig', {
+    id: 'call_agy_000000000001',
+    name: 'read',
+    argumentsJson: '{"path":"a.txt"}',
+    sig: fakeSig,
+  })
+  assert.equal(decodeStepMetadata(metaWithSig)?.toolCall?.id, 'call_agy_000000000001')
+  const prWithSig = decodePlannerResponse(
+    Buffer.concat([
+      pbBytesField(
+        7,
+        makeChatToolCall({
+          id: 'call_agy_000000000001',
+          name: 'read',
+          argumentsJson: '{"path":"a.txt"}',
+          sig: fakeSig,
+        }),
+      ),
+      pbVarintField(12, 2),
+    ]),
+  )
+  assert.equal(prWithSig?.stopReason, 2)
+  assert.equal(prWithSig?.toolCalls.length, 1)
+  assert.equal(prWithSig?.toolCalls[0]?.id, 'call_agy_000000000001')
+
+  // 2. Full real 1.5.29 workflow: 14(>6MB) -> 15(stop=2, f7=[c1]) -> 132(c1) -> 15(stop=2, f7=[c2,c3]) -> 132(c2) -> 132(c3) -> 15(stop=2, f7=[], plain)
+  const dbReal = new DatabaseSync(join(convDir, 'real-1529.db'))
+  t.after(() => { try { dbReal.close() } catch {} })
+  dbReal.exec(CREATE_STEPS_1529 + metaTables)
+
+  const bigPrefix = 'B'.repeat(3_050_000)
+  const bigSuffix = 'tail-fragment'
+  const bigFull = bigPrefix + bigSuffix
+  const u14BigPayload = makeRealUser14Outer('exec-r1', bigFull, [bigPrefix, bigSuffix], { include13: true })
+  assert.ok(u14BigPayload.byteLength > 6_000_000, 'synthetic 14 outer19 payload exceeds 6MB')
+
+  const c1 = { id: 'call_agy_aaaaaaaaaaaa01', name: 'read', argumentsJson: '{"path":"src/a.ts"}', sig: fakeSig }
+  const c2 = { id: 'call_agy_bbbbbbbbbbbb02', name: 'grep', argumentsJson: '{"q":"foo"}', sig: fakeSig }
+  const c3 = { id: 'call_agy_cccccccccccc03', name: 'read', argumentsJson: '{"path":"src/b.ts"}' } // subsequent call omits f7
+
+  const m1 = makeRealMeta('exec-r1', c1)
+  const m2 = makeRealMeta('exec-r1', c2)
+  const m3 = makeRealMeta('exec-r1', c3)
+
+  dbReal.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (0, 14, 3, ?, ?)').run(
+    makeRealMeta('exec-r1'),
+    u14BigPayload,
+  )
+  dbReal.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (1, 15, 3, ?, ?)').run(
+    makeRealMeta('exec-r1'),
+    makeRealPlanner15Outer('exec-r1', { stopReason: 2, toolCalls: [c1] }),
+  )
+  dbReal.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (2, 132, 3, ?, ?)').run(
+    m1,
+    makeReal132Outer('exec-r1', c1, { argEntries: [['path', 'src/a.ts']], resultText: 'file-a-contents' }),
+  )
+  dbReal.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (3, 15, 3, ?, ?)').run(
+    makeRealMeta('exec-r1'),
+    makeRealPlanner15Outer('exec-r1', { stopReason: 2, toolCalls: [c2, c3] }),
+  )
+  dbReal.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (4, 132, 3, ?, ?)').run(
+    m2,
+    makeReal132Outer('exec-r1', c2, { argEntries: [['q', 'foo']], resultText: 'grep-ok' }),
+  )
+  dbReal.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (5, 132, 3, ?, ?)').run(
+    m3,
+    makeReal132Outer('exec-r1', c3, { argEntries: [['path', 'src/b.ts']], resultText: 'file-b-contents' }),
+  )
+  dbReal.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (6, 15, 3, ?, ?)').run(
+    makeRealMeta('exec-r1'),
+    makeRealPlanner15Outer('exec-r1', { response: 'raw-ans', modifiedResponse: 'final calibrated answer', stopReason: 2 }),
+  )
+  dbReal.prepare('INSERT INTO gen_metadata (idx, data) VALUES (0, ?), (1, ?), (2, ?)').run(
+    makeGenMetadataWithRefs([1, 2], true, 'exec-r1'),
+    makeGenMetadataWithRefs([3, 4, 5], true, 'exec-r1'),
+    makeGenMetadataWithRefs([6], true, 'exec-r1'),
+  )
+
+  const turnDataReal = readSessionTurnData(home, 'real-1529', { metaFloorIdx: 0, lastStepIdx: -1, checkStepsError: true })
+  assert.equal(turnDataReal?.segmentState, 'complete')
+  assert.equal(turnDataReal?.lastSignificantStep?.idx, 6)
+  assert.equal(turnDataReal?.lastSignificantStep?.stopReason, 2)
+
+  // Caller supplies Pi-like tool names/args/results (NOT agy native IDs); correlation uses 15.f7 <-> 132.metadata.4 native IDs.
+  const durableReal = verifyDurableTurnProof(home, 'real-1529', {
+    afterStepIdx: -1,
+    endStepIdx: 6,
+    expectedInputTexts: [bigFull],
+    expectedAnswerText: 'final calibrated answer',
+    expectedToolCalls: [
+      { name: 'read', argumentsJson: '{ "path": "src/a.ts" }', isError: false, expectedResultText: 'file-a-contents' },
+      { name: 'grep', argumentsJson: '{ "q": "foo" }', isError: false, expectedResultText: 'grep-ok' },
+      { name: 'read', argumentsJson: '{ "path": "src/b.ts" }', isError: false, expectedResultText: 'file-b-contents' },
+    ],
+  })
+  assert.equal(durableReal.ok, true, `expected durableReal.ok=true, got ${JSON.stringify(durableReal)}`)
+  assert.equal(durableReal.inputStepIdx, 0)
+  assert.equal(durableReal.answerStepIdx, 6)
+
+  // verifyToolBatchInTrajectory works on 14(6MB) -> 15(stop=2, f7) -> 132(s3) and on parallel batch with trailing plain 15.
+  const batchR1 = verifyToolBatchInTrajectory(home, 'real-1529', {
+    fromStepIdx: 0,
+    toStepIdx: 2,
+    expectedLeadingInputTexts: [bigFull],
+    expectedCalls: [
+      { name: 'read', argumentsJson: '{"path":"src/a.ts"}', isError: false, expectedResultText: 'file-a-contents' },
+    ],
+  })
+  assert.equal(batchR1.ok, true)
+  assert.equal(batchR1.leadingInputStepIdx, 0)
+  assert.equal(batchR1.batchEndStepIdx, 2)
+
+  const batchR2 = verifyToolBatchInTrajectory(home, 'real-1529', {
+    fromStepIdx: 3,
+    toStepIdx: 6,
+    expectedCalls: [
+      { name: 'grep', argumentsJson: '{"q":"foo"}', isError: false, expectedResultText: 'grep-ok' },
+      { name: 'read', argumentsJson: '{"path":"src/b.ts"}', isError: false, expectedResultText: 'file-b-contents' },
+    ],
+  })
+  assert.equal(batchR2.ok, true)
+  assert.equal(batchR2.batchEndStepIdx, 5)
+
+  // Trajectory digest with empty executor_metadata (lastExecMetaIdx: -1) succeeds.
+  const digestReal = computeSessionTrajectoryDigests(home, 'real-1529', [
+    { lastStepIdx: 6, lastGenMetaIdx: 2, lastExecMetaIdx: -1 },
+  ])[0]
+  assert.equal(digestReal?.ok, true)
+
+  // 15 (stop=2, f7 toolCalls) WITHOUT final plain 15 MUST NOT be accepted as a clean answer!
+  assert.equal(
+    verifyDurableTurnProof(home, 'real-1529', {
+      afterStepIdx: -1,
+      endStepIdx: 1,
+      expectedInputTexts: [bigFull],
+      requireNonEmptyAnswerText: true,
+    }).reason,
+    'unexpected_tool_calls',
+  )
+  assert.equal(
+    verifyDurableTurnProof(home, 'real-1529', {
+      afterStepIdx: -1,
+      endStepIdx: 2,
+      expectedInputTexts: [bigFull],
+      expectedAnswerText: '',
+      expectedToolCalls: [{ name: 'read', expectedResultText: 'file-a-contents' }],
+    }).reason,
+    'unexpected_tool_calls',
+  )
+  dbReal.close()
+
+  // 3. Fail-closed checks: native ID mismatch, 132 status=7 error, uncalibrated isError/images/f2.3-only/extra-fields, metadata contradictions.
+  const dbFail = new DatabaseSync(join(convDir, 'real-fail.db'))
+  t.after(() => { try { dbFail.close() } catch {} })
+  dbFail.exec(CREATE_STEPS_1529 + metaTables)
+
+  const fCallA = { id: 'call_agy_expected_1', name: 'read', argumentsJson: '{"path":"a"}', sig: fakeSig }
+  const fCallWrongId = { id: 'call_agy_wrong_99', name: 'read', argumentsJson: '{"path":"a"}', sig: fakeSig }
+
+  // 3a: Native ID mismatch between 15.f7 and 132.metadata.4 (even when caller passes no agyToolCallId!).
+  dbFail.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (0, 14, 3, ?, ?), (1, 15, 3, ?, ?), (2, 132, 3, ?, ?), (3, 15, 3, ?, ?)').run(
+    makeRealMeta('exec-f1'),
+    makeRealUser14Outer('exec-f1', 'hi', ['hi']),
+    makeRealMeta('exec-f1'),
+    makeRealPlanner15Outer('exec-f1', { stopReason: 2, toolCalls: [fCallA] }),
+    makeRealMeta('exec-f1', fCallWrongId),
+    makeReal132Outer('exec-f1', fCallWrongId, { resultText: 'ok' }),
+    makeRealMeta('exec-f1'),
+    makeRealPlanner15Outer('exec-f1', { response: 'ans', stopReason: 2 }),
+  )
+  assert.equal(
+    verifyDurableTurnProof(home, 'real-fail', {
+      afterStepIdx: -1,
+      endStepIdx: 3,
+      expectedInputTexts: ['hi'],
+      expectedAnswerText: 'ans',
+      expectedToolCalls: [{ name: 'read', argumentsJson: '{"path":"a"}', expectedResultText: 'ok' }],
+    }).reason,
+    'missing_or_mismatched_tool_proof',
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'real-fail', {
+      fromStepIdx: 1,
+      toStepIdx: 2,
+      expectedCalls: [{ name: 'read', argumentsJson: '{"path":"a"}', expectedResultText: 'ok' }],
+    }).reason,
+    'missing_or_mismatched_tool_step',
+  )
+
+  // 3b: Real 132 status=7 (ERROR) is unverified and stops rollback cursors before it.
+  const err132Det = makeErrorDetailsPayload({ fullError: 'tool execution failed' })
+  dbFail.prepare('INSERT INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (4, 15, 3, ?, NULL, ?), (5, 132, 7, ?, ?, ?)').run(
+    makeRealMeta('exec-f2'),
+    makeRealPlanner15Outer('exec-f2', { stopReason: 2, toolCalls: [fCallA] }),
+    makeRealMeta('exec-f2', fCallA),
+    err132Det,
+    makeReal132Outer('exec-f2', fCallA, { status: 7, resultText: 'err', outerErr: err132Det }),
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'real-fail', {
+      fromStepIdx: 4,
+      toStepIdx: 5,
+      expectedCalls: [{ name: 'read', argumentsJson: '{"path":"a"}', isError: true, expectedResultText: 'err' }],
+    }).reason,
+    'incomplete_tool_step',
+  )
+  assert.equal(
+    resolveStepRollbackCursors(home, 'real-fail', { nextMetaIdx: 0, lastStepIdx: 4, lastExecMetaIdx: -1 })?.lastStepIdx,
+    4,
+  )
+  // Tool-calling 15 (stop=2, f7=[call], even with non-empty text) followed by 132(status=7) must NOT report segmentState='complete'.
+  const turnDataIncompleteTool = readSessionTurnData(home, 'real-fail', {
+    metaFloorIdx: null,
+    lastStepIdx: 3,
+    checkStepsError: true,
+  })
+  assert.equal(turnDataIncompleteTool?.segmentState, 'incomplete')
+  assert.equal(turnDataIncompleteTool?.lastSignificantStep?.idx, 4)
+
+  dbFail.prepare('INSERT INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (13, 15, 3, ?, NULL, ?), (14, 132, 7, ?, ?, ?)').run(
+    makeRealMeta('exec-f5'),
+    makeRealPlanner15Outer('exec-f5', { response: 'preamble text', stopReason: 2, toolCalls: [fCallA] }),
+    makeRealMeta('exec-f5', fCallA),
+    err132Det,
+    makeReal132Outer('exec-f5', fCallA, { status: 7, resultText: 'err', outerErr: err132Det }),
+  )
+  assert.equal(
+    readSessionTurnData(home, 'real-fail', {
+      metaFloorIdx: null,
+      lastStepIdx: 12,
+      checkStepsError: true,
+    })?.segmentState,
+    'incomplete',
+  )
+  assert.equal(
+    verifyDurableTurnProof(home, 'real-fail', {
+      afterStepIdx: 12,
+      endStepIdx: 14,
+      expectedAnswerText: 'preamble text',
+    }).reason,
+    'undecodable_or_invalid_tool_step',
+  )
+
+  // 3c: Status=3 132 (f2.1 + f2.3) fails if caller expects isError=true or images, or if f2.1 missing (f2.3 only), or unknown f2 field.
+  dbFail.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (6, 15, 3, ?, ?), (7, 132, 3, ?, ?)').run(
+    makeRealMeta('exec-f3'),
+    makeRealPlanner15Outer('exec-f3', { stopReason: 2, toolCalls: [fCallA] }),
+    makeRealMeta('exec-f3', fCallA),
+    makeReal132Outer('exec-f3', fCallA, { resultText: 'plain-res' }),
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'real-fail', {
+      fromStepIdx: 6,
+      toStepIdx: 7,
+      expectedCalls: [{ name: 'read', isError: true, expectedResultText: 'plain-res' }],
+    }).reason,
+    'missing_or_mismatched_tool_step',
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'real-fail', {
+      fromStepIdx: 6,
+      toStepIdx: 7,
+      expectedCalls: [{ name: 'read', expectedResultText: 'plain-res', expectedResultImages: [{ data: Buffer.from('x').toString('base64'), mimeType: 'image/png' }] }],
+    }).reason,
+    'missing_or_mismatched_tool_step',
+  )
+
+  // f2.3 details only (no f2.1 text) -> fails closed (not tolerated as aux row).
+  dbFail.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (8, 132, 3, ?, ?)').run(
+    makeRealMeta('exec-f3', fCallA),
+    makeReal132Outer('exec-f3', fCallA, { resultText: undefined, includeDetails: true }),
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'real-fail', {
+      fromStepIdx: 8,
+      toStepIdx: 8,
+      expectedCalls: [{ name: 'read' }],
+    }).reason,
+    'undecodable_or_invalid_tool_step',
+  )
+
+  // Unknown f2 subfield alongside f2.1 -> fails closed.
+  dbFail.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (9, 132, 3, ?, ?)').run(
+    makeRealMeta('exec-f3', fCallA),
+    makeReal132Outer('exec-f3', fCallA, { resultText: 'ok', extraResultField: pbStringField(5, 'unknown') }),
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'real-fail', {
+      fromStepIdx: 9,
+      toStepIdx: 9,
+      expectedCalls: [{ name: 'read', expectedResultText: 'ok' }],
+    }).reason,
+    'undecodable_or_invalid_tool_step',
+  )
+
+  // Uncalibrated image in f2.4 without f2.9 -> fails closed.
+  dbFail.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (10, 132, 3, ?, ?)').run(
+    makeRealMeta('exec-f3', fCallA),
+    makeReal132Outer('exec-f3', fCallA, {
+      resultText: undefined,
+      extraResultField: pbBytesField(4, Buffer.concat([pbStringField(1, 'image/png'), pbBytesField(2, Buffer.from('img'))])),
+    }),
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'real-fail', {
+      fromStepIdx: 10,
+      toStepIdx: 10,
+      expectedCalls: [{ name: 'read', expectedResultImages: [{ data: Buffer.from('img').toString('base64'), mimeType: 'image/png' }] }],
+    }).reason,
+    'undecodable_or_invalid_tool_step',
+  )
+
+  // 15.f7 without native id fails closed.
+  dbFail.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (11, 15, 3, ?, ?), (12, 132, 3, ?, ?)').run(
+    makeRealMeta('exec-f4'),
+    makeRealPlanner15Outer('exec-f4', { stopReason: 2, toolCalls: [{ name: 'read', argumentsJson: '{"path":"a"}', sig: fakeSig }] }),
+    makeRealMeta('exec-f4', fCallA),
+    makeReal132Outer('exec-f4', fCallA, { resultText: 'ok' }),
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'real-fail', {
+      fromStepIdx: 11,
+      toStepIdx: 12,
+      expectedCalls: [{ name: 'read', expectedResultText: 'ok' }],
+    }).reason,
+    'missing_or_mismatched_tool_step',
+  )
+  dbFail.close()
+})
+
+test('regression (#279 part2): observed 132 metadata.4 rejects standalone without 15.f7, enforces ID/args/order, prevents unproven skips, keeps self-contained genai 132', (t) => {
+  const home = makeTempHome(t)
+  const convDir = join(home, 'agy', 'conversations')
+  mkdirSync(convDir, { recursive: true })
+  const metaTables = `
+    CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
+    CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
+  `
+  const db = new DatabaseSync(join(convDir, 'native2-strict.db'))
+  t.after(() => { try { db.close() } catch {} })
+  db.exec(CREATE_STEPS_1529 + metaTables)
+
+  const mkMeta = (execId, tc) =>
+    Buffer.concat([
+      pbStringField(1, 'meta-v1'),
+      ...(tc
+        ? [
+            pbBytesField(
+              4,
+              Buffer.concat([
+                ...(tc.id !== undefined ? [pbStringField(1, tc.id)] : []),
+                ...(tc.name !== undefined ? [pbStringField(2, tc.name)] : []),
+                ...(tc.argumentsJson !== undefined ? [pbStringField(3, tc.argumentsJson)] : []),
+              ]),
+            ),
+          ]
+        : []),
+      pbStringField(12, execId),
+    ])
+  const mk132MetaOnly = (execId, tc, resText = 'ok') =>
+    Buffer.concat([
+      pbVarintField(1, 132),
+      pbVarintField(4, 3),
+      pbBytesField(5, mkMeta(execId, tc)),
+      pbBytesField(
+        140,
+        Buffer.concat([
+          pbBytesField(2, Buffer.concat([pbStringField(1, resText), pbBytesField(3, pbStringField(5, 'det'))])),
+        ]),
+      ),
+    ])
+  const mk15Outer = (execId, { response, stopReason = 2, toolCalls = [] } = {}) =>
+    Buffer.concat([
+      pbVarintField(1, 15),
+      pbVarintField(4, 3),
+      pbBytesField(5, mkMeta(execId)),
+      pbBytesField(20, makePlannerPayload(response, stopReason, toolCalls)),
+    ])
+  const mk14Outer = (execId, text) =>
+    Buffer.concat([
+      pbVarintField(1, 14),
+      pbVarintField(4, 3),
+      pbBytesField(5, mkMeta(execId)),
+      pbBytesField(19, pbStringField(2, text)),
+    ])
+
+  const c1 = { id: 'call_agy_s1', name: 'read', argumentsJson: '{"path":"a.ts"}' }
+  const c2 = { id: 'call_agy_s2', name: 'grep', argumentsJson: '{"q":"x"}' }
+
+  // 1. Standalone observed 132 (metadata.4, 1 step and multiple steps) MUST fail without 15.f7.
+  db.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (0, 14, 3, ?, ?), (1, 132, 3, ?, ?), (2, 132, 3, ?, ?), (3, 15, 3, ?, ?)').run(
+    mkMeta('ex1'),
+    mk14Outer('ex1', 'u1'),
+    mkMeta('ex1', c1),
+    mk132MetaOnly('ex1', c1, 'r1'),
+    mkMeta('ex1', c2),
+    mk132MetaOnly('ex1', c2, 'r2'),
+    mkMeta('ex1'),
+    mk15Outer('ex1', { response: 'ans1' }),
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'native2-strict', {
+      fromStepIdx: 1,
+      toStepIdx: 1,
+      expectedCalls: [{ name: 'read', argumentsJson: '{"path":"a.ts"}', expectedResultText: 'r1' }],
+    }).reason,
+    'missing_or_mismatched_tool_step',
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'native2-strict', {
+      fromStepIdx: 0,
+      toStepIdx: 2,
+      expectedLeadingInputTexts: ['u1'],
+      expectedCalls: [
+        { name: 'read', expectedResultText: 'r1' },
+        { name: 'grep', expectedResultText: 'r2' },
+      ],
+    }).reason,
+    'missing_or_mismatched_tool_step',
+  )
+  assert.equal(
+    verifyDurableTurnProof(home, 'native2-strict', {
+      afterStepIdx: -1,
+      endStepIdx: 3,
+      expectedInputTexts: ['u1'],
+      expectedAnswerText: 'ans1',
+      expectedToolCalls: [
+        { name: 'read', expectedResultText: 'r1' },
+        { name: 'grep', expectedResultText: 'r2' },
+      ],
+    }).reason,
+    'missing_or_mismatched_tool_proof',
+  )
+
+  // Hybrid 132 (metadata.4 + f2.9 GenaiToolResult without f3/f2.8 GenaiToolCall) also cannot stand alone.
+  const hybrid132 = pbBytesField(
+    2,
+    pbBytesField(
+      9,
+      Buffer.concat([
+        pbStringField(1, c1.id),
+        pbBytesField(7, Buffer.concat([pbStringField(1, 'read'), pbStringField(2, 'host'), pbBytesField(7, pbStringField(3, 'ok'))])),
+      ]),
+    ),
+  )
+  db.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (4, 132, 3, ?, ?)').run(
+    mkMeta('ex1', c1),
+    hybrid132,
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'native2-strict', {
+      fromStepIdx: 4,
+      toStepIdx: 4,
+      expectedCalls: [{ name: 'read', expectedResultText: 'ok' }],
+    }).reason,
+    'missing_or_mismatched_tool_step',
+  )
+
+  // 2. Args mismatch, missing args on 15.f7, reversed order, and extra 132 fail closed.
+  db.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (10, 15, 3, ?, ?), (11, 132, 3, ?, ?)').run(
+    mkMeta('ex2'),
+    mk15Outer('ex2', { toolCalls: [{ id: c1.id, name: c1.name, argumentsJson: '{"path":"other.ts"}' }] }),
+    mkMeta('ex2', c1),
+    mk132MetaOnly('ex2', c1, 'r1'),
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'native2-strict', {
+      fromStepIdx: 10,
+      toStepIdx: 11,
+      expectedCalls: [{ name: 'read', expectedResultText: 'r1' }],
+    }).reason,
+    'missing_or_mismatched_tool_step',
+  )
+  db.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (12, 15, 3, ?, ?), (13, 132, 3, ?, ?)').run(
+    mkMeta('ex2b'),
+    mk15Outer('ex2b', { toolCalls: [{ id: c1.id, name: c1.name }] }),
+    mkMeta('ex2b', c1),
+    mk132MetaOnly('ex2b', c1, 'r1'),
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'native2-strict', {
+      fromStepIdx: 12,
+      toStepIdx: 13,
+      expectedCalls: [{ name: 'read', expectedResultText: 'r1' }],
+    }).reason,
+    'missing_or_mismatched_tool_step',
+  )
+  db.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (14, 15, 3, ?, ?), (15, 132, 3, ?, ?), (16, 132, 3, ?, ?)').run(
+    mkMeta('ex3'),
+    mk15Outer('ex3', { toolCalls: [c1, c2] }),
+    mkMeta('ex3', c2),
+    mk132MetaOnly('ex3', c2, 'r2'),
+    mkMeta('ex3', c1),
+    mk132MetaOnly('ex3', c1, 'r1'),
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'native2-strict', {
+      fromStepIdx: 14,
+      toStepIdx: 16,
+      expectedCalls: [
+        { name: 'grep', expectedResultText: 'r2' },
+        { name: 'read', expectedResultText: 'r1' },
+      ],
+    }).reason,
+    'missing_or_mismatched_tool_step',
+  )
+
+  // 3. Unproven step skips prevented in verifyToolBatchInTrajectory (23 CHECKPOINT, non-DONE 15, unsafe stop=3 15, empty 132, trailing 132 after plain 15).
+  db.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (20, 15, 3, ?, ?), (21, 23, 3, NULL, ?), (22, 132, 3, ?, ?)').run(
+    mkMeta('ex4'),
+    mk15Outer('ex4', { toolCalls: [c1] }),
+    pbStringField(1, 'ckpt'),
+    mkMeta('ex4', c1),
+    mk132MetaOnly('ex4', c1, 'r1'),
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'native2-strict', {
+      fromStepIdx: 20,
+      toStepIdx: 22,
+      expectedCalls: [{ name: 'read', expectedResultText: 'r1' }],
+    }).reason,
+    'unexpected_step_type',
+  )
+  db.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (23, 15, 3, ?, ?), (24, 15, 8, ?, ?), (25, 132, 3, ?, ?)').run(
+    mkMeta('ex5'),
+    mk15Outer('ex5', { toolCalls: [c1] }),
+    mkMeta('ex5'),
+    mk15Outer('ex5', { response: 'gen' }),
+    mkMeta('ex5', c1),
+    mk132MetaOnly('ex5', c1, 'r1'),
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'native2-strict', {
+      fromStepIdx: 23,
+      toStepIdx: 25,
+      expectedCalls: [{ name: 'read', expectedResultText: 'r1' }],
+    }).reason,
+    'incomplete_tool_step',
+  )
+  db.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (26, 15, 3, ?, ?), (27, 132, 3, ?, ?), (28, 15, 3, ?, ?)').run(
+    mkMeta('ex6'),
+    mk15Outer('ex6', { toolCalls: [c1] }),
+    mkMeta('ex6', c1),
+    mk132MetaOnly('ex6', c1, 'r1'),
+    mkMeta('ex6'),
+    mk15Outer('ex6', { response: 'trunc', stopReason: 3 }),
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'native2-strict', {
+      fromStepIdx: 26,
+      toStepIdx: 28,
+      expectedCalls: [{ name: 'read', expectedResultText: 'r1' }],
+    }).reason,
+    'unsafe_planner_stop_reason',
+  )
+  db.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (29, 15, 3, ?, ?), (30, 132, 3, ?, ?), (31, 132, 3, ?, ?)').run(
+    mkMeta('ex7'),
+    mk15Outer('ex7', { toolCalls: [c1] }),
+    mkMeta('ex7', c1),
+    mk132MetaOnly('ex7', c1, 'r1'),
+    mkMeta('ex7'),
+    pbStringField(99, 'unknown-aux-132'),
+  )
+  assert.equal(
+    verifyToolBatchInTrajectory(home, 'native2-strict', {
+      fromStepIdx: 29,
+      toStepIdx: 31,
+      expectedCalls: [{ name: 'read', expectedResultText: 'r1' }],
+    }).reason,
+    'undecodable_or_invalid_tool_step',
+  )
+
+  // 4. Genuinely self-contained synthetic genai 132 (f3 + f2.9) across multiple steps still works standalone.
+  db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (40, 132, 3, ?), (41, 132, 3, ?)').run(
+    makeGenericToolDonePayload({ callId: 'sc1', name: 'read', resultText: 's1' }),
+    makeGenericToolDonePayload({ callId: 'sc2', name: 'bash', resultText: 's2' }),
+  )
+  const selfOk = verifyToolBatchInTrajectory(home, 'native2-strict', {
+    fromStepIdx: 40,
+    toStepIdx: 41,
+    expectedCalls: [
+      { name: 'read', expectedResultText: 's1' },
+      { name: 'bash', expectedResultText: 's2' },
+    ],
+  })
+  assert.equal(selfOk.ok, true)
+  assert.equal(selfOk.batchEndStepIdx, 41)
+  db.close()
+})
+
+test('CP3b r2: verifyControlledTurnEvidence enforces ordered steps, rejects 101/unknown/non-DONE/extra calls/unrelated content, and verifies ordered max_tokens continuations', (t) => {
+  const home = makeTempHome(t)
+  const convDir = join(home, 'agy', 'conversations')
+  mkdirSync(convDir, { recursive: true })
+  const metaTables = `
+    CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
+    CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
+  `
+  const execMeta = (execId) => pbStringField(12, execId)
+  const resetSteps = (db, rows) => {
+    db.exec('DELETE FROM steps')
+    const ins = db.prepare(
+      'INSERT INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (?, ?, ?, ?, ?, ?)',
+    )
+    for (const r of rows) {
+      ins.run(r.idx, r.stepType, r.status ?? 3, r.metadata ?? null, r.errorDetails ?? null, r.payload)
+    }
+  }
+  const sid = 'ctrl-ordered'
+  const db = new DatabaseSync(join(convDir, `${sid}.db`))
+  t.after(() => { try { db.close() } catch {} })
+  db.exec(CREATE_STEPS_1529 + metaTables)
+
+  // 1. Valid single turn + valid 17 -> same-execution 15 recovery.
+  const err503 = makeErrorDetailsPayload({ fullError: 'UNAVAILABLE (code 503): down' })
+  resetSteps(db, [
+    { idx: 0, stepType: 14, metadata: execMeta('e1'), payload: makeUserInputPayload('hello') },
+    { idx: 1, stepType: 17, status: 7, metadata: execMeta('e1'), errorDetails: err503, payload: makeErrorMessagePayload(err503) },
+    { idx: 2, stepType: 15, metadata: execMeta('e1'), payload: makePlannerPayload('world', 2) },
+  ])
+  assert.equal(
+    verifyControlledTurnEvidence(home, sid, {
+      afterStepIdx: -1,
+      endStepIdx: 2,
+      expectInput: true,
+      expectedInputText: 'hello',
+      continuations: 0,
+      expectedAnswerText: 'world',
+    }).ok,
+    true,
+  )
+
+  // 2. Rejects reordered 15(A), 14(U).
+  resetSteps(db, [
+    { idx: 0, stepType: 15, metadata: execMeta('e1'), payload: makePlannerPayload('world', 2) },
+    { idx: 1, stepType: 14, metadata: execMeta('e1'), payload: makeUserInputPayload('hello') },
+  ])
+  assert.equal(
+    verifyControlledTurnEvidence(home, sid, {
+      afterStepIdx: -1,
+      endStepIdx: 1,
+      expectInput: true,
+      expectedInputText: 'hello',
+      continuations: 0,
+      expectedAnswerText: 'world',
+    }).reason,
+    'reordered_or_extra_step',
+  )
+
+  // 3. Rejects extra DONE 15 before or after final 15.
+  resetSteps(db, [
+    { idx: 0, stepType: 14, metadata: execMeta('e1'), payload: makeUserInputPayload('hello') },
+    { idx: 1, stepType: 15, metadata: execMeta('e1'), payload: makePlannerPayload('bogus', 2) },
+    { idx: 2, stepType: 15, metadata: execMeta('e1'), payload: makePlannerPayload('world', 2) },
+  ])
+  assert.equal(
+    verifyControlledTurnEvidence(home, sid, {
+      afterStepIdx: -1,
+      endStepIdx: 2,
+      expectInput: true,
+      expectedInputText: 'hello',
+      continuations: 0,
+      expectedAnswerText: 'world',
+    }).reason,
+    'trailing_step_after_answer',
+  )
+
+  // 4. Rejects unverified unknown steps including 101 SYSTEM_MESSAGE, 23 CHECKPOINT, and 999.
+  for (const [stepType, payload] of [
+    [101, makeStepOuter(101, 3, 114, pbStringField(1, 'injected sys'))],
+    [23, Buffer.from('cp')],
+    [999, Buffer.from('unknown')],
+  ]) {
+    resetSteps(db, [
+      { idx: 0, stepType: 14, metadata: execMeta('e1'), payload: makeUserInputPayload('hello') },
+      { idx: 1, stepType, metadata: execMeta('e1'), payload },
+      { idx: 2, stepType: 15, metadata: execMeta('e1'), payload: makePlannerPayload('world', 2) },
+    ])
+    assert.equal(
+      verifyControlledTurnEvidence(home, sid, {
+        afterStepIdx: -1,
+        endStepIdx: 2,
+        expectInput: true,
+        expectedInputText: 'hello',
+        continuations: 0,
+        expectedAnswerText: 'world',
+      }).reason,
+      'unexpected_step_type',
+      `stepType=${stepType} must be rejected`,
+    )
+  }
+
+  // 5. Rejects non-DONE 15 and unexplained extra tool calls (15 with toolCalls or 132 when disallowed).
+  resetSteps(db, [
+    { idx: 0, stepType: 14, metadata: execMeta('e1'), payload: makeUserInputPayload('hello') },
+    { idx: 1, stepType: 15, status: 7, metadata: execMeta('e1'), payload: makePlannerPayload('partial', 2) },
+    { idx: 2, stepType: 15, metadata: execMeta('e1'), payload: makePlannerPayload('world', 2) },
+  ])
+  assert.equal(
+    verifyControlledTurnEvidence(home, sid, {
+      afterStepIdx: -1,
+      endStepIdx: 2,
+      expectInput: true,
+      expectedInputText: 'hello',
+      continuations: 0,
+      expectedAnswerText: 'world',
+    }).reason,
+    'planner_not_done',
+  )
+
+  const tcCall = pbBytesField(7, Buffer.concat([pbStringField(1, 'c1'), pbStringField(2, 'bash'), pbStringField(3, '{}')]))
+  resetSteps(db, [
+    { idx: 0, stepType: 14, metadata: execMeta('e1'), payload: makeUserInputPayload('hello') },
+    {
+      idx: 1,
+      stepType: 15,
+      metadata: execMeta('e1'),
+      payload: Buffer.concat([makePlannerPayload('world', 2), tcCall]),
+    },
+  ])
+  assert.equal(
+    verifyControlledTurnEvidence(home, sid, {
+      afterStepIdx: -1,
+      endStepIdx: 1,
+      expectInput: true,
+      expectedInputText: 'hello',
+      continuations: 0,
+      expectedAnswerText: 'world',
+    }).reason,
+    'unexpected_tool_calls',
+  )
+
+  // 6. Ordered max_tokens continuations: valid ordered sequence passes; unrelated content or non-MAX_TOKENS step rejects.
+  resetSteps(db, [
+    { idx: 0, stepType: 14, metadata: execMeta('e1'), payload: makeUserInputPayload('hello') },
+    { idx: 1, stepType: 15, metadata: execMeta('e1'), payload: makePlannerPayload('part1 ', 3) },
+    { idx: 2, stepType: 14, metadata: execMeta('e2'), payload: makeUserInputPayload('CONT') },
+    { idx: 3, stepType: 15, metadata: execMeta('e2'), payload: makePlannerPayload('part2', 2) },
+  ])
+  assert.equal(
+    verifyControlledTurnEvidence(home, sid, {
+      afterStepIdx: -1,
+      endStepIdx: 3,
+      expectInput: true,
+      expectedInputText: 'hello',
+      continuePromptText: 'CONT',
+      continuations: 1,
+      expectedAnswerText: 'part1 part2',
+    }).ok,
+    true,
+  )
+
+  // Unrelated content in segment 0 even when segment 1 matches expectedAnswerText must fail.
+  resetSteps(db, [
+    { idx: 0, stepType: 14, metadata: execMeta('e1'), payload: makeUserInputPayload('hello') },
+    { idx: 1, stepType: 15, metadata: execMeta('e1'), payload: makePlannerPayload('UNRELATED ', 3) },
+    { idx: 2, stepType: 14, metadata: execMeta('e2'), payload: makeUserInputPayload('CONT') },
+    { idx: 3, stepType: 15, metadata: execMeta('e2'), payload: makePlannerPayload('part2', 2) },
+  ])
+  assert.equal(
+    verifyControlledTurnEvidence(home, sid, {
+      afterStepIdx: -1,
+      endStepIdx: 3,
+      expectInput: true,
+      expectedInputText: 'hello',
+      continuePromptText: 'CONT',
+      continuations: 1,
+      expectedAnswerText: 'part2',
+    }).reason,
+    'answer_text_mismatch',
+  )
+
+  // Intermediate segment with STOP_PATTERN instead of MAX_TOKENS when continuations=1 must fail.
+  resetSteps(db, [
+    { idx: 0, stepType: 14, metadata: execMeta('e1'), payload: makeUserInputPayload('hello') },
+    { idx: 1, stepType: 15, metadata: execMeta('e1'), payload: makePlannerPayload('part1 ', 2) },
+    { idx: 2, stepType: 14, metadata: execMeta('e2'), payload: makeUserInputPayload('CONT') },
+    { idx: 3, stepType: 15, metadata: execMeta('e2'), payload: makePlannerPayload('part2', 2) },
+  ])
+  assert.equal(
+    verifyControlledTurnEvidence(home, sid, {
+      afterStepIdx: -1,
+      endStepIdx: 3,
+      expectInput: true,
+      expectedInputText: 'hello',
+      continuePromptText: 'CONT',
+      continuations: 1,
+      expectedAnswerText: 'part1 part2',
+    }).reason,
+    'reordered_or_extra_step',
+  )
+  db.close()
 })

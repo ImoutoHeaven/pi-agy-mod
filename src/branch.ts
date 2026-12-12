@@ -26,8 +26,10 @@ import {
 import {
   BranchPayloadHasher,
   messagePrefixKey,
+  prefixContentKey,
   PROJECTION_DIGEST_RE,
   computeCheckpointProjectionDigest,
+  textOf,
 } from './history.ts'
 import { requestMessages } from './pi-stream.ts'
 import type { ContentBlock, RequestMessage } from './protocol.ts'
@@ -98,6 +100,7 @@ export interface CommittedBranchState {
   readonly pendingToolCallIds: ReadonlySet<string>
   readonly projectedToolCallIds: ReadonlySet<string>
   readonly projectedToolResultIds: ReadonlySet<string>
+  readonly projectedStrictKeys?: readonly string[]
   readonly candidates: readonly SessionCheckpoint[]
 }
 
@@ -107,6 +110,8 @@ export interface CheckpointAnchorEvidence {
   readonly prefixIds: readonly string[]
   readonly branchPayloadDigest: string
   readonly isCleanAssistant: boolean
+  readonly anchorText?: string
+  readonly anchorHasImage?: boolean
 }
 
 export interface RetainedForkCandidate {
@@ -281,10 +286,13 @@ function projectFullBranch(
 interface AnchorSnapshot {
   readonly prefixCount: number
   readonly branchPayloadDigest: string
+  readonly anchorText: string
+  readonly anchorHasImage: boolean
 }
 
 interface LinearProjectionScan {
   readonly sharedPrefixIds: readonly string[]
+  readonly projectedStrictKeys: readonly string[]
   readonly anchorSnapshots: ReadonlyMap<string, AnchorSnapshot>
   readonly lastProjectedEntryId: string | undefined
   readonly projectedToolCallIds: ReadonlySet<string>
@@ -360,6 +368,7 @@ function scanProjectionLinear(
   provider: string,
 ): LinearProjectionScan {
   const sharedPrefixIds: string[] = []
+  const projectedStrictKeys: string[] = []
   const anchorSnapshots = new Map<string, AnchorSnapshot>()
   const projectedTools = new ToolBatchTracker()
   const hasher = new BranchPayloadHasher()
@@ -442,6 +451,8 @@ function scanProjectionLinear(
         anchorSnapshots.set(sourceEntry.id, {
           prefixCount: sharedPrefixIds.length,
           branchPayloadDigest: hasher.digestWithAnchor(anchorReq, provider, true),
+          anchorText: textOf(anchorReq.content).trim(),
+          anchorHasImage: anchorReq.content.some((b) => b.type === 'image'),
         })
       }
     }
@@ -482,12 +493,14 @@ function scanProjectionLinear(
       }
       const key = messagePrefixKey(m, sharedPrefixIds.length, provider, isConfirmedPrefixOwn)
       sharedPrefixIds.push(key)
+      projectedStrictKeys.push(prefixContentKey(m, provider, 'strict'))
       hasher.pushPrefixMessage(m, provider, isConfirmedPrefixOwn)
     }
   }
 
   return {
     sharedPrefixIds,
+    projectedStrictKeys,
     anchorSnapshots,
     lastProjectedEntryId,
     projectedToolCallIds: projectedTools.committed,
@@ -958,6 +971,8 @@ export function inspectCommittedBranch(
           prefixIds: scan.sharedPrefixIds.slice(0, snapshot.prefixCount),
           branchPayloadDigest: snapshot.branchPayloadDigest,
           isCleanAssistant: true,
+          anchorText: snapshot.anchorText,
+          anchorHasImage: snapshot.anchorHasImage,
         }
       }
     }
@@ -1140,6 +1155,7 @@ export function inspectCommittedBranch(
     pendingToolCallIds,
     projectedToolCallIds: scan?.projectedToolCallIds ?? new Set<string>(),
     projectedToolResultIds: scan?.projectedToolResultIds ?? new Set<string>(),
+    ...(scan !== undefined ? { projectedStrictKeys: scan.projectedStrictKeys } : {}),
     candidates,
   }
   return {

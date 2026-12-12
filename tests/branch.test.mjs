@@ -127,7 +127,7 @@ function buildValidCp(sm, anchorId, acpSessionId, lastStepIdx, opts = {}) {
       : {
           anchorEntryId: anchorId,
           projectionDigest,
-          ...(opts.trajectoryDigest ? { trajectoryDigest: opts.trajectoryDigest } : {}),
+          trajectoryDigest: opts.trajectoryDigest ?? `sha256:v1:${'0'.repeat(64)}`,
         }),
   }
 }
@@ -179,6 +179,14 @@ test('parseSessionCheckpoint enforces v0.3 digest/anchor invariants without down
   )
   assert.equal(
     parseSessionCheckpoint({ ...base, trajectoryDigest: 'bad-digest' }),
+    undefined,
+  )
+  assert.equal(
+    parseSessionCheckpoint({ ...base, trajectoryDigest: undefined }),
+    undefined,
+  )
+  assert.equal(
+    parseSessionCheckpoint({ ...base, projectionDigest: undefined }),
     undefined,
   )
 })

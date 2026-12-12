@@ -121,10 +121,13 @@ const PI_KIND_MESSAGES: Partial<Record<FailureKind, string>> = {
   invalid_thinking_signature:
     'Antigravity rejected an invalid thinking signature',
   session_db_unreadable: 'Antigravity session DB could not be read',
+  unknown_tool_execution:
+    'Antigravity pending tool handoff interrupted without tool results; execution state is unknown',
   empty_request:
     'Antigravity rejected empty request: no prompt content or tool continuation to send',
   invalid_image:
     'Antigravity rejected request: unsupported image or unable to process input image',
+  malformed_tool_call: 'Antigravity model generated a malformed tool call',
 }
 
 class PayloadValidationError extends LlmError {

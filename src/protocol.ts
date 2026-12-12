@@ -82,6 +82,8 @@ export type FailureKind =
   | 'empty_response'
   | 'refusal'
   | 'session_db_unreadable'
+  | 'malformed_tool_call'
+  | 'unknown_tool_execution'
   | 'unknown_step_error'
   | 'unknown_error'
 

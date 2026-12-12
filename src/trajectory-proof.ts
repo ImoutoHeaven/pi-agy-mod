@@ -37,6 +37,7 @@ export const STOP_REASON = {
   MAX_TOKENS: 3,
   FUNCTION_CALL: 10,
   CONTENT_FILTER: 11,
+  MALFORMED_FUNCTION_CALL: 14,
 } as const
 
 export const SAFE_PLANNER_STOP_REASONS: ReadonlySet<number> = new Set([2, 3, 10, 11])
@@ -190,7 +191,7 @@ const STEP_ONEOF_FIELD: Readonly<Record<number, number>> = {
   [STEP_TYPE.GENERIC]: 140,
 }
 
-const OUTER_STEP_FIELDS: ReadonlySet<number> = new Set([1, 4, 5, 6, 31, 148, 19, 20, 24, 30, 47, 114, 140])
+const OUTER_STEP_FIELDS: ReadonlySet<number> = new Set([1, 4, 5, 6, 31, 133, 147, 148, 158, 19, 20, 24, 30, 47, 114, 140])
 
 export interface UnwrappedStepPayload {
   readonly innerBytes: Uint8Array
@@ -269,7 +270,7 @@ export function unwrapStepPayload(
 
 export function decodeErrorDetails(
   bytes: Uint8Array,
-): { text: string; isBenign: boolean } | null {
+): { text: string; isBenign: boolean; parts: readonly string[] } | null {
   let userMsg = ''
   let shortMsg = ''
   let fullMsg = ''
@@ -298,19 +299,21 @@ export function decodeErrorDetails(
     if (s && !parts.includes(s)) parts.push(s)
   }
   if (parts.length === 0 && errorCode > 0) parts.push(`code ${errorCode}`)
-  return { text: parts.join(' | '), isBenign }
+  return { text: parts.join(' | '), isBenign, parts }
 }
 
-export function decodeErrorMessageText(bytes: Uint8Array): string | null {
-  let text = ''
+export function decodeErrorMessageParts(
+  bytes: Uint8Array,
+): readonly string[] | null {
+  let parts: readonly string[] = []
   const ok = walkProto(bytes, (field, wt, _v, b) => {
     if (field === 3 && wt === 2 && b) {
       const d = decodeErrorDetails(b)
       if (d === null) return false
-      text = d.text
+      parts = d.parts
     }
   })
-  return ok ? text : null
+  return ok ? parts : null
 }
 
 interface ChatToolCall {
@@ -322,12 +325,14 @@ interface ChatToolCall {
 function decodeChatToolCall(bytes: Uint8Array): ChatToolCall | null {
   const tc: ChatToolCall = {}
   const ok = walkProto(bytes, (field, wt, _v, b) => {
-    if (wt !== 2 || !b) return
-    const s = decodeUtf8(b)
-    if (s === null) return false
-    if (field === 1) tc.id = s
-    else if (field === 2) tc.name = s
-    else if (field === 3) tc.argumentsJson = s
+    if (field === 1 || field === 2 || field === 3) {
+      if (wt !== 2 || !b) return false
+      const s = decodeUtf8(b)
+      if (s === null) return false
+      if (field === 1) tc.id = s
+      else if (field === 2) tc.name = s
+      else tc.argumentsJson = s
+    }
   })
   return ok ? tc : null
 }
@@ -387,26 +392,49 @@ function decodeMedia(bytes: Uint8Array): VerifiedImageEntry {
 export function decodeUserInput(
   bytes: Uint8Array,
 ): { texts: string[]; images: VerifiedImageEntry[] } | null {
-  const texts: string[] = []
+  let f1Text: string | undefined
+  let f2Text: string | undefined
+  const f3Fragments: string[] = []
   const images: VerifiedImageEntry[] = []
   const ok = walkProto(bytes, (field, wt, _v, b) => {
-    if (wt !== 2 || !b) return
     if (field === 1 || field === 2) {
+      if (wt !== 2 || !b) return false
       const s = decodeUtf8(b)
       if (s === null) return false
-      if (s.length > 0) texts.push(s)
+      if (field === 1) {
+        if (f1Text !== undefined && f1Text !== s) return false
+        f1Text = s
+      } else {
+        if (f2Text !== undefined && f2Text !== s) return false
+        f2Text = s
+      }
     } else if (field === 3) {
+      if (wt !== 2 || !b) return false
       return walkProto(b, (sf, swt, _sv, sb) => {
-        if (sf === 1 && swt === 2 && sb) {
+        if (sf === 1) {
+          if (swt !== 2 || !sb) return false
           const s = decodeUtf8(sb)
           if (s === null) return false
-          if (s.length > 0) texts.push(s)
+          f3Fragments.push(s)
         }
       })
-    } else if (field === 5) images.push(decodeImageData(b))
-    else if (field === 9) images.push(decodeMedia(b))
+    } else if (wt === 2 && b) {
+      if (field === 5) images.push(decodeImageData(b))
+      else if (field === 9) images.push(decodeMedia(b))
+    }
   })
-  return ok ? { texts, images } : null
+  if (!ok) return null
+  const joinedFragments = f3Fragments.length > 0 ? f3Fragments.join('') : undefined
+  if (f2Text !== undefined && joinedFragments !== undefined && joinedFragments !== f2Text) {
+    return null
+  }
+  if (f1Text !== undefined) {
+    if (f2Text !== undefined && f1Text !== f2Text) return null
+    if (joinedFragments !== undefined && f1Text !== joinedFragments) return null
+  }
+  const canonicalText = f2Text ?? joinedFragments ?? f1Text
+  const texts = canonicalText !== undefined && canonicalText.length > 0 ? [canonicalText] : []
+  return { texts, images }
 }
 
 function decodeGenaiStruct(bytes: Uint8Array, depth: number): Record<string, unknown> | null {
@@ -645,18 +673,30 @@ export function decodeGenericStep(bytes: Uint8Array): { hasToolCallOrResult: boo
   let hasToolCallOrResult = false
   const ok = walkProto(bytes, (field, wt, _v, b) => {
     if (wt !== 2 || !b) return
-    if (field === 3) {
+    if (field === 1) {
+      hasToolCallOrResult = true
+      if (!walkProto(b, (af, awt, _av, ab) => {
+        if (af === 1 && (awt !== 2 || !ab || decodeUtf8(ab) === null)) return false
+      })) return false
+    } else if (field === 3) {
       hasToolCallOrResult = true
       if (!decodeGenaiToolCall(b)) return false
     } else if (field === 2) {
+      hasToolCallOrResult = true
       return walkProto(b, (rf, rwt, _rv, rb) => {
-        if (rwt !== 2 || !rb) return
-        if (rf === 8) {
-          hasToolCallOrResult = true
+        if (rwt !== 2 || !rb) return false
+        if (rf === 1) {
+          if (decodeUtf8(rb) === null) return false
+        } else if (rf === 3) {
+          if (!walkProto(rb, () => {})) return false
+        } else if (rf === 4) {
+          // media validated in extractVerifiedToolStep
+        } else if (rf === 8) {
           if (!decodeGenaiToolCall(rb)) return false
         } else if (rf === 9) {
-          hasToolCallOrResult = true
           if (!decodeGenaiToolResult(rb)) return false
+        } else {
+          return false
         }
       })
     }
@@ -792,15 +832,26 @@ export interface StepDigestRow {
  * Excludes zero fields until real `agy 1.5.29` fork samples prove reallocation.
  */
 export class TrajectoryDigestHasher {
-  private readonly hash = createHash('sha256')
-  private count = 0
+  private readonly hash: ReturnType<typeof createHash>
+  private count: number
 
-  constructor() {
-    this.hash.update(DOMAIN_SEP)
+  constructor(initialHash?: ReturnType<typeof createHash>, initialCount = 0) {
+    if (initialHash !== undefined) {
+      this.hash = initialHash
+      this.count = initialCount
+    } else {
+      this.hash = createHash('sha256')
+      this.hash.update(DOMAIN_SEP)
+      this.count = 0
+    }
   }
 
   get stepCount(): number {
     return this.count
+  }
+
+  clone(): TrajectoryDigestHasher {
+    return new TrajectoryDigestHasher(this.hash.copy(), this.count)
   }
 
   update(row: StepDigestRow): void {
@@ -879,6 +930,7 @@ export interface VerifiedToolStep {
   readonly resultText?: string
   readonly resultImages: readonly VerifiedImageEntry[]
   readonly ambiguousMixedOrder: boolean
+  readonly requiresPrecedingPlanner?: boolean
 }
 
 function checkNoNonBenignError(bytes: Uint8Array | null | undefined): boolean {
@@ -993,23 +1045,32 @@ export function extractVerifiedToolStep(row: {
   if (row.stepType === STEP_TYPE.GENERIC) {
     let topCall: (ChatToolCall & { serverName?: string }) | undefined
     let resCall: (ChatToolCall & { serverName?: string }) | undefined
-    let resTool: ReturnType<typeof decodeGenaiToolResult> | undefined
+    let resTool: NonNullable<ReturnType<typeof decodeGenaiToolResult>> | undefined
     let resText: string | undefined
+    let hasResText = false
     const resImages: VerifiedImageEntry[] = []
 
     const ok = walkProto(unwrapped.innerBytes, (field, wt, _v, b) => {
       if (wt !== 2 || !b) return
-      if (field === 3) {
+      if (field === 1) {
+        return walkProto(b, (af, awt, _av, ab) => {
+          if (af === 1 && (awt !== 2 || !ab || decodeUtf8(ab) === null)) return false
+        })
+      } else if (field === 3) {
         const tc = decodeGenaiToolCall(b)
         if (!tc) return false
         topCall = tc
       } else if (field === 2) {
         return walkProto(b, (rf, rwt, _rv, rb) => {
-          if (rwt !== 2 || !rb) return
+          if (rwt !== 2 || !rb) return false
           if (rf === 1) {
             const s = decodeUtf8(rb)
             if (s === null) return false
+            if (hasResText && resText !== s) return false
             resText = s
+            hasResText = true
+          } else if (rf === 3) {
+            if (!walkProto(rb, () => {})) return false
           } else if (rf === 4) {
             resImages.push(decodeMedia(rb))
           } else if (rf === 8) {
@@ -1020,11 +1081,14 @@ export function extractVerifiedToolStep(row: {
             const tr = decodeGenaiToolResult(rb)
             if (!tr) return false
             resTool = tr
+          } else {
+            return false
           }
         })
       }
     })
-    if (!ok || !resTool?.callId) return null
+    if (!ok) return null
+    if (resTool !== undefined && !resTool.callId) return null
 
     const hasCallSideId =
       topCall?.id !== undefined ||
@@ -1034,21 +1098,21 @@ export function extractVerifiedToolStep(row: {
     if (!hasCallSideId) return null
 
     const callId = unifyString([
-      resTool.callId,
+      resTool?.callId,
       topCall?.id,
       resCall?.id,
       metaCall?.id,
       outerMetaCall?.id,
     ])
     const toolName = unifyString([
-      resTool.name,
+      resTool?.name,
       topCall?.name,
       resCall?.name,
       metaCall?.name,
       outerMetaCall?.name,
     ])
     const serverName = unifyString([
-      resTool.serverName,
+      resTool?.serverName,
       topCall?.serverName,
       resCall?.serverName,
     ])
@@ -1062,6 +1126,33 @@ export function extractVerifiedToolStep(row: {
       outerMetaCall?.argumentsJson,
     ])
     if (!callId || !toolName || !argsRes.ok) return null
+
+    const hasSelfContainedGenaiCall =
+      (topCall?.id !== undefined &&
+        topCall.id.length > 0 &&
+        topCall.name !== undefined &&
+        topCall.name.length > 0) ||
+      (resCall?.id !== undefined &&
+        resCall.id.length > 0 &&
+        resCall.name !== undefined &&
+        resCall.name.length > 0)
+
+    if (resTool === undefined) {
+      // Real 1.5.29 132 (f2.1 + f2.3): images and error status/isError=true are uncalibrated -> fail closed.
+      if (resImages.length > 0 || !hasResText) return null
+      return {
+        idx: row.idx,
+        stepType: STEP_TYPE.GENERIC,
+        callId,
+        toolName,
+        ...(argsRes.json !== undefined ? { argumentsJson: argsRes.json } : {}),
+        isError: false,
+        ...(resText !== undefined ? { resultText: resText } : {}),
+        resultImages: [],
+        ambiguousMixedOrder: false,
+        requiresPrecedingPlanner: true,
+      }
+    }
 
     if (
       resText !== undefined &&
@@ -1092,6 +1183,7 @@ export function extractVerifiedToolStep(row: {
       ...(resultText !== undefined ? { resultText } : {}),
       resultImages,
       ambiguousMixedOrder,
+      ...(!hasSelfContainedGenaiCall ? { requiresPrecedingPlanner: true } : {}),
     }
   }
 

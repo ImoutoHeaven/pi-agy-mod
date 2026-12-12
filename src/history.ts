@@ -16,7 +16,7 @@ import {
   type RequestMessage,
 } from './protocol.ts'
 import { CALL_TOOL_NAME } from './mcp-bridge.ts'
-import { digest } from './util.ts'
+import { digest, isRecord } from './util.ts'
 
 /** Live input for a rebuild whose trailing messages are all tool results. */
 export const EMPTY_INPUT_CONTINUATION =
@@ -287,6 +287,485 @@ export function inputPrompt(
   return blocks
 }
 
+/** Live input for a retry after verified tool-batch delivery with empty tail. */
+export const RETRY_TOOL_CONTINUATION_PROMPT =
+  'Continue from the latest tool results.'
+
+/** Split trailing user input messages from earlier conversation history. */
+export function splitTrailingInput(messages: readonly RequestMessage[]): {
+  history: readonly RequestMessage[]
+  input: readonly RequestMessage[]
+} {
+  let splitAt = messages.length
+  while (splitAt > 0 && messages[splitAt - 1]!.role === 'user') splitAt--
+  return {
+    history: messages.slice(0, splitAt),
+    input: messages.slice(splitAt),
+  }
+}
+
+/** Whether any assistant tool-call batch and tool results in `messages` are unpaired, duplicated, or out of order. */
+export function hasToolPairingErrors(
+  messages: readonly RequestMessage[],
+): boolean {
+  let pending: Set<string> | undefined
+  let seen: Set<string> | undefined
+  for (const msg of messages) {
+    if (msg.role === 'tool') {
+      if (
+        pending === undefined ||
+        !pending.has(msg.toolCallId) ||
+        seen!.has(msg.toolCallId)
+      ) {
+        return true
+      }
+      seen!.add(msg.toolCallId)
+      pending.delete(msg.toolCallId)
+      if (pending.size === 0) {
+        pending = undefined
+        seen = undefined
+      }
+      continue
+    }
+    if (pending !== undefined) return true
+    if (msg.role === 'assistant') {
+      const ids = msg.content
+        .filter(
+          (b): b is Extract<ContentBlock, { type: 'tool-call' }> =>
+            b.type === 'tool-call',
+        )
+        .map((b) => b.id)
+      if (ids.length > 0) {
+        const distinct = new Set(ids)
+        if (distinct.size !== ids.length) return true
+        pending = distinct
+        seen = new Set()
+      }
+    }
+  }
+  return pending !== undefined
+}
+
+export type PrefixKeyMode = 'strict' | 'live_own' | 'confirmed_own'
+
+/** Canonical content key for prefix matching; ignores `message.id` so edits cannot masquerade behind an unchanged ID. */
+export function prefixContentKey(
+  message: RequestMessage,
+  provider: string,
+  mode: PrefixKeyMode = 'strict',
+): string {
+  if (message.role === 'assistant') {
+    if (mode === 'confirmed_own' && isOwnProviderAssistant(message, provider)) {
+      const toolCalls = message.content
+        .filter(
+          (b): b is Extract<ContentBlock, { type: 'tool-call' }> =>
+            b.type === 'tool-call',
+        )
+        .map((b) => ({ id: b.id, name: b.name, arguments: b.arguments }))
+      return `own-assistant:${digest(toolCalls)}`
+    }
+    if (mode === 'live_own' && isOwnProviderAssistant(message, provider)) {
+      return `live-own:${digest({
+        role: 'assistant',
+        own: true,
+        content: normalizeProjectionContentBlocks(message.content, false),
+      })}`
+    }
+    return `msg:${digest({
+      role: 'assistant',
+      source: { kind: message.source.kind, provider: message.source.provider },
+      content: normalizeProjectionContentBlocks(message.content, true),
+    })}`
+  }
+  if (message.role === 'tool') {
+    return `msg:${digest({
+      role: 'tool',
+      toolCallId: message.toolCallId,
+      isError: message.isError === true,
+      content: normalizeProjectionContentBlocks(message.content, false),
+    })}`
+  }
+  return `msg:${digest({
+    role: message.role,
+    content: normalizeProjectionContentBlocks(message.content, false),
+  })}`
+}
+
+export interface PrefixMatchCandidate {
+  readonly systemHash: string
+  /** Canonical content keys for live/dormant snapshots. */
+  readonly prefixKeys?: readonly string[]
+  /** Verification mode per index in `prefixKeys`. */
+  readonly prefixModes?: readonly PrefixKeyMode[]
+  /** Legacy/v1 `knownIds` for SessionCheckpoint matching. */
+  readonly checkpointKnownIds?: readonly string[]
+  /** Positions inside `checkpointKnownIds` (or `prefixKeys`) backed by validated branch stop anchors. */
+  readonly confirmedOwnIndices?: ReadonlySet<number>
+  /** Immediately adjacent completed answer bound before `agent_settled` creates a branch entry ID. */
+  readonly pendingAnswer?: {
+    readonly text: string
+    readonly provider: string
+  }
+  /** Strict content keys of the current committed branch projection (required before allowing display/reasoning normalization). */
+  readonly committedStrictKeys?: readonly string[]
+  /** Strict content keys of in-memory `sentMessages` (fallback strict check when no committed branch projection is synced). */
+  readonly sentStrictKeys?: readonly string[]
+  /** True when matching a SessionCheckpoint (which covers `[...knownIds, adjacentCompletedAssistant]`). */
+  readonly requireAdjacentAssistant?: boolean
+  readonly projectionDigest?: string
+  readonly anchorEntryId?: string
+  readonly toolsDigest?: string
+  readonly knownTools?: Readonly<Record<string, string>>
+  readonly checkpointHasHistory?: boolean
+}
+
+export type TailKind =
+  | 'input'
+  | 'replay'
+  | 'empty_tool_continuation'
+  | 'empty_no_continuation'
+
+export interface PrefixMatchResult {
+  readonly coveredCount: number
+  readonly tail: readonly RequestMessage[]
+  readonly tailKind: TailKind
+  readonly blocks: AcpPromptBlock[]
+}
+
+export interface MatchedPrefixOnly {
+  readonly coveredCount: number
+  readonly tail: readonly RequestMessage[]
+  readonly tailKind: TailKind
+  readonly checkpointHasHistory?: boolean
+}
+
+function isCleanAdjacentAssistant(
+  message: RequestMessage,
+  provider: string,
+): message is Extract<RequestMessage, { role: 'assistant' }> {
+  if (!isOwnProviderAssistant(message, provider)) return false
+  if (message.content.some((b) => b.type === 'tool-call')) return false
+  return message.content.some(
+    (b) =>
+      (b.type === 'text' && b.text.trim().length > 0) || b.type === 'image',
+  )
+}
+
+/**
+ * Pure prefix matcher (§1 C, §2, §4, §5) without materializing replay blocks.
+ * Never skips arbitrary assistants by provider or issuedIds; only counts an
+ * adjacent assistant when proven by `pendingAnswer` or checkpoint anchor proof.
+ */
+export function matchPrefixOnly(
+  input: {
+    readonly systemHash: string
+    readonly messages: readonly RequestMessage[]
+    readonly provider: string
+  },
+  candidate: PrefixMatchCandidate,
+): MatchedPrefixOnly | undefined {
+  if (candidate.systemHash !== input.systemHash) return undefined
+  const { messages, provider } = input
+  const matchesCommittedStrict = (idx: number): boolean =>
+    candidate.committedStrictKeys !== undefined &&
+    idx < candidate.committedStrictKeys.length &&
+    prefixContentKey(messages[idx]!, provider, 'strict') ===
+      candidate.committedStrictKeys[idx]
+
+  let coveredCount: number
+  if (candidate.prefixKeys !== undefined) {
+    const baseLen = candidate.prefixKeys.length
+    if (messages.length < baseLen) return undefined
+    for (let i = 0; i < baseLen; i++) {
+      const msg = messages[i]!
+      const wantsConfirmed =
+        candidate.confirmedOwnIndices?.has(i) === true ||
+        candidate.prefixModes?.[i] === 'confirmed_own'
+      if (wantsConfirmed) {
+        if (matchesCommittedStrict(i)) {
+          if (
+            prefixContentKey(msg, provider, 'confirmed_own') !==
+            candidate.prefixKeys[i]
+          ) {
+            return undefined
+          }
+        } else if (
+          candidate.committedStrictKeys === undefined &&
+          candidate.sentStrictKeys !== undefined &&
+          i < candidate.sentStrictKeys.length
+        ) {
+          if (
+            prefixContentKey(msg, provider, 'strict') !==
+            candidate.sentStrictKeys[i]
+          ) {
+            return undefined
+          }
+        } else {
+          return undefined
+        }
+      } else {
+        const mode: PrefixKeyMode = candidate.prefixModes?.[i] ?? 'strict'
+        if (prefixContentKey(msg, provider, mode) !== candidate.prefixKeys[i]) {
+          return undefined
+        }
+      }
+    }
+    if (candidate.pendingAnswer !== undefined) {
+      if (messages.length <= baseLen) return undefined
+      const adj = messages[baseLen]!
+      if (!isOwnProviderAssistant(adj, candidate.pendingAnswer.provider)) {
+        return undefined
+      }
+      if (adj.content.some((b) => b.type === 'tool-call')) return undefined
+      if (adj.content.some((b) => b.type === 'image')) return undefined
+      if (
+        textOf(adj.content).trim() !== candidate.pendingAnswer.text.trim()
+      ) {
+        return undefined
+      }
+      coveredCount = baseLen + 1
+    } else {
+      coveredCount = baseLen
+    }
+  } else if (candidate.checkpointKnownIds !== undefined) {
+    const baseLen = candidate.checkpointKnownIds.length
+    const requireAdj = candidate.requireAdjacentAssistant !== false
+    if (requireAdj ? messages.length <= baseLen : messages.length < baseLen) {
+      return undefined
+    }
+    const effectiveConfirmedOwn = new Set<number>()
+    for (let i = 0; i < baseLen; i++) {
+      const allowConfirmed =
+        candidate.confirmedOwnIndices?.has(i) === true &&
+        matchesCommittedStrict(i)
+      if (allowConfirmed) effectiveConfirmedOwn.add(i)
+      if (
+        messagePrefixKey(messages[i]!, i, provider, allowConfirmed) !==
+        candidate.checkpointKnownIds[i]
+      ) {
+        return undefined
+      }
+    }
+    if (requireAdj) {
+      const adj = messages[baseLen]!
+      if (!isCleanAdjacentAssistant(adj, provider)) return undefined
+      if (candidate.projectionDigest !== undefined) {
+        if (
+          candidate.anchorEntryId === undefined ||
+          candidate.toolsDigest === undefined ||
+          candidate.knownTools === undefined
+        ) {
+          return undefined
+        }
+        const anchorConfirmedOwn = matchesCommittedStrict(baseLen)
+        const prefix = messages.slice(0, baseLen)
+        const branchPayloadDigest = computeBranchPayloadDigest(
+          prefix,
+          adj,
+          provider,
+          effectiveConfirmedOwn,
+          anchorConfirmedOwn,
+        )
+        const expectedProj = computeCheckpointProjectionDigest({
+          systemHash: candidate.systemHash,
+          branchPayloadDigest,
+          toolsDigest: candidate.toolsDigest,
+          knownTools: candidate.knownTools,
+          anchorEntryId: candidate.anchorEntryId,
+        })
+        if (expectedProj !== candidate.projectionDigest) return undefined
+      }
+      coveredCount = baseLen + 1
+    } else {
+      coveredCount = baseLen
+    }
+  } else {
+    return undefined
+  }
+
+  const coveredSlice = messages.slice(0, coveredCount)
+  if (hasToolPairingErrors(coveredSlice)) return undefined
+
+  const tail = messages.slice(coveredCount)
+  if (tail.length === 0) {
+    if (coveredCount > 0 && endsWithCompleteToolGroup(coveredSlice)) {
+      return {
+        coveredCount,
+        tail,
+        tailKind: 'empty_tool_continuation',
+        checkpointHasHistory: candidate.checkpointHasHistory,
+      }
+    }
+    return {
+      coveredCount,
+      tail,
+      tailKind: 'empty_no_continuation',
+      checkpointHasHistory: candidate.checkpointHasHistory,
+    }
+  }
+
+  if (tail.every((m) => m.role === 'user' || m.role === 'system')) {
+    return {
+      coveredCount,
+      tail,
+      tailKind: 'input',
+      checkpointHasHistory: candidate.checkpointHasHistory,
+    }
+  }
+
+  return {
+    coveredCount,
+    tail,
+    tailKind: 'replay',
+    checkpointHasHistory: candidate.checkpointHasHistory,
+  }
+}
+
+/** Materialize ACP prompt blocks for a previously matched prefix/tail. */
+export function projectMatchedTail(
+  matched: MatchedPrefixOnly,
+): AcpPromptBlock[] {
+  switch (matched.tailKind) {
+    case 'empty_no_continuation':
+      return []
+    case 'empty_tool_continuation':
+      return [{ type: 'text', text: RETRY_TOOL_CONTINUATION_PROMPT }]
+    case 'input':
+      return inputPrompt(matched.tail)
+    case 'replay': {
+      const { history: tailHistory, input: tailInput } = splitTrailingInput(
+        matched.tail,
+      )
+      const blocks = replayPrompt(tailHistory, tailInput)
+      if (
+        matched.coveredCount > 0 &&
+        matched.checkpointHasHistory === false &&
+        blocks.length > 0 &&
+        blocks[0]!.type === 'text' &&
+        blocks[0]!.text.startsWith('<conversation_history>')
+      ) {
+        blocks.unshift({
+          type: 'text',
+          text: 'The <conversation_history> block below summarizes the turns since your last checkpoint; continue from the latest user input.\n\n',
+        })
+      }
+      return blocks
+    }
+  }
+}
+
+/**
+ * Pure prefix matcher and tail projector (§1 C, §2, §4, §5).
+ * Never skips arbitrary assistants by provider or issuedIds; only counts an
+ * adjacent assistant when proven by `pendingAnswer` or checkpoint anchor proof.
+ */
+export function matchPrefixAndProjectTail(
+  input: {
+    readonly systemHash: string
+    readonly messages: readonly RequestMessage[]
+    readonly provider: string
+  },
+  candidate: PrefixMatchCandidate,
+): PrefixMatchResult | undefined {
+  const matched = matchPrefixOnly(input, candidate)
+  if (matched === undefined) return undefined
+  return {
+    coveredCount: matched.coveredCount,
+    tail: matched.tail,
+    tailKind: matched.tailKind,
+    blocks: projectMatchedTail(matched),
+  }
+}
+
+export interface ExpectedParkedCall {
+  readonly id: string
+  readonly name: string
+  readonly arguments: Record<string, unknown>
+}
+
+export interface ParkedDeliveryMatch {
+  readonly assistantMsg: Extract<RequestMessage, { role: 'assistant' }>
+  readonly toolResults: readonly Extract<RequestMessage, { role: 'tool' }>[]
+  readonly trailing: readonly RequestMessage[]
+}
+
+function canonicalArgumentsEqual(
+  rawJson: string,
+  expectedArgs: Record<string, unknown>,
+): boolean {
+  try {
+    const parsed: unknown = JSON.parse(rawJson)
+    return isRecord(parsed) && digest(parsed) === digest(expectedArgs)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Match a direct Pi tool-result delivery immediately after `prefixLen`
+ * against the active parked call batch (checking ID set, name, canonical
+ * arguments, duplicates, and ordered full pairing).
+ */
+export function matchParkedToolDelivery(
+  messages: readonly RequestMessage[],
+  prefixLen: number,
+  expectedCalls: readonly ExpectedParkedCall[],
+  provider: string,
+): ParkedDeliveryMatch | undefined {
+  if (expectedCalls.length === 0) return undefined
+  if (messages.length < prefixLen + 1 + expectedCalls.length) return undefined
+  const assistantMsg = messages[prefixLen]!
+  if (
+    assistantMsg.role !== 'assistant' ||
+    !isOwnProviderAssistant(assistantMsg, provider)
+  ) {
+    return undefined
+  }
+  const actualCalls = assistantMsg.content.filter(
+    (b): b is Extract<ContentBlock, { type: 'tool-call' }> =>
+      b.type === 'tool-call',
+  )
+  if (actualCalls.length !== expectedCalls.length) return undefined
+  if (new Set(actualCalls.map((c) => c.id)).size !== expectedCalls.length) {
+    return undefined
+  }
+  for (let i = 0; i < expectedCalls.length; i++) {
+    const actual = actualCalls[i]!
+    const expected = expectedCalls[i]!
+    if (
+      actual.id !== expected.id ||
+      actual.name !== expected.name ||
+      !canonicalArgumentsEqual(actual.arguments, expected.arguments)
+    ) {
+      return undefined
+    }
+  }
+
+  const toolResults: Extract<RequestMessage, { role: 'tool' }>[] = []
+  const seenResultIds = new Set<string>()
+  let idx = prefixLen + 1
+  for (let i = 0; i < expectedCalls.length; i++, idx++) {
+    const msg = messages[idx]!
+    if (msg.role !== 'tool') return undefined
+    if (
+      msg.toolCallId !== expectedCalls[i]!.id ||
+      seenResultIds.has(msg.toolCallId)
+    ) {
+      return undefined
+    }
+    seenResultIds.add(msg.toolCallId)
+    toolResults.push(msg)
+  }
+
+  const trailing: RequestMessage[] = []
+  for (; idx < messages.length; idx++) {
+    const msg = messages[idx]!
+    if (msg.role !== 'user' && msg.role !== 'system') return undefined
+    trailing.push(msg)
+  }
+  return { assistantMsg, toolResults, trailing }
+}
+
 // --- Canonical Checkpoint Projection Identity (§2) ---
 
 export const PROJECTION_DIGEST_PREFIX = 'sha256:v1:'
@@ -307,7 +786,7 @@ export function messagePrefixKey(
   message: RequestMessage,
   index: number,
   provider: string,
-  confirmedOwn = true,
+  confirmedOwn = false,
 ): string {
   if (confirmedOwn && isOwnProviderAssistant(message, provider)) {
     const toolCalls = message.content
@@ -381,14 +860,6 @@ function normalizeProjectionMessage(
   }
 }
 
-export function canonicalMessageKey(
-  message: RequestMessage,
-  provider: string,
-  confirmedOwn = false,
-): string {
-  return digest(normalizeProjectionMessage(message, provider, confirmedOwn))
-}
-
 export class BranchPayloadHasher {
   private readonly hasher = createHash('sha256')
 
@@ -431,6 +902,7 @@ export function computeBranchPayloadDigest(
   anchorMessage: RequestMessage,
   provider: string,
   confirmedOwnIndices?: ReadonlySet<number>,
+  anchorConfirmedOwn = true,
 ): string {
   const hasher = new BranchPayloadHasher()
   for (let i = 0; i < prefixMessages.length; i++) {
@@ -440,7 +912,7 @@ export function computeBranchPayloadDigest(
       confirmedOwnIndices?.has(i) === true,
     )
   }
-  return hasher.digestWithAnchor(anchorMessage, provider, true)
+  return hasher.digestWithAnchor(anchorMessage, provider, anchorConfirmedOwn)
 }
 
 export function computeCheckpointProjectionDigest(input: {

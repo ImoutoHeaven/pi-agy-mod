@@ -57,29 +57,69 @@ with a streamlined TypeScript ACP extension (`src/`, `index.ts`).
 ## ACP transport, replay, and tool execution
 
 - **Launch:** `agy acp --gemini-dir <PI_AGY_HOME> --app-data-dir agy --agent host-bridge --process-per-session --disable-telemetry --log-file <PI_AGY_HOME>/acp.<pid>.log` (per-PID logs prevent multi-process write collisions; startup reaps dead-PID logs independently of live siblings while retaining legacy `acp.log` fallback).
-- **Native system prompt & single-shot replay (`src/history.ts`):** `session/new`
-  delivers `bridgeSystemPrompt(system, { hasHistory, hasTools })` (Pi's system prompt
-  followed by optional tool-dispatch and `<conversation_history>` protocol notes)
-  through `_meta.antigravity.systemPrompt.append`. Opening prompts
-  deliver `<conversation_history>` and trailing live input in a single `session/prompt`.
-- **Raw MCP tool schemas (`src/mcp-bridge.ts`):** Loopback HTTP/SSE server on
-  `127.0.0.1` with per-session constant-time bearer auth and an 8 MiB POST cap.
-  Advertises raw Pi tool schemas directly alongside `call_tool` (for dynamic
-  mid-session tool deltas via `consumeToolDelta()`).
-- **Parked tool calls (`src/turn.ts`):** Parallel tool calls batch over
-  `parkSettleMs` (250 ms) and stay parked until Pi returns tool results.
-  `max_tokens` auto-continues up to `longDecodeContinuations` (3).
-- **Session capacity, prefix stability, and resume (`src/runtime.ts`):**
-  `capacityMutex` enforces `maxLiveSessions` (16). Idle sweeps (60 s sweeper,
-  30 min `idleSessionTtlMs`), capacity evictions, and unexpected process exits
-  for idle sessions all park dormant sessions for `session/resume`, preserving
-  their SQLite state and frozen `advertisedTools` (mid-dormancy tool changes
-  travel via `consumeToolDelta()`). Cross-turn incremental deltas skip the
-  session's own assistant and tool messages (`issuedIds`), update `knownIds` on
-  parked tool-result delivery, preserve live sessions across transient 5xx/429
-  failures (both retries and follow-up turns after persisted error assistant
-  messages, including post-tool-delivery failures), and honor upstream
-  `retryDelay` cooldowns per model before dispatching retries.
+- **Native system prompt & ordered multimodal projection (`src/history.ts`):**
+  `session/new` delivers `bridgeSystemPrompt(system, { hasHistory, hasTools })`
+  (Pi's system prompt followed by optional tool-dispatch and
+  `<conversation_history>` protocol notes) through
+  `_meta.antigravity.systemPrompt.append`; leading system messages reject image
+  content. `matchPrefixAndProjectTail` aligns the active Pi projection against a
+  verified `PrefixSnapshot` or branch checkpoint using content keys, digests,
+  and branch-anchored assistant proofs. Pure `user`/`system` tails use
+  `inputPrompt`; mixed tails and full openings use `replayPrompt`, splitting
+  transcript text around embedded images and emitting interleaved role-tagged
+  blocks (`<user>`, `<assistant>`, `<tool_call>`, `<tool_result>`,
+  `<system_update>`) with real ACP `image` blocks. Empty tails continue only
+  after a complete tool-result group (`RETRY_TOOL_CONTINUATION_PROMPT` when
+  covered, `EMPTY_INPUT_CONTINUATION` after replayed tool calls/results).
+  `ephemeral` calls (`cacheRetention=none` or `disableContinuation`) isolate
+  without reusing or persisting checkpoints and omit MCP servers when toolless.
+- **Raw MCP tool schemas & ingress binding (`src/mcp-bridge.ts`, `src/runtime.ts`):**
+  Loopback HTTP/SSE server on `127.0.0.1` with per-session constant-time bearer
+  auth and an 8 MiB POST cap. Advertises raw Pi tool schemas directly alongside
+  `call_tool` (for mid-session tool deltas via `consumeToolDelta()`). `tools/call`
+  binds the current tenant, session, and active turn synchronously (`bindCall`)
+  right after HTTP bearer authorization and before async body parsing, then
+  re-validates that binding and SSE abort state before dispatching to
+  `turn.invokeTool`; `initialize` and `tools/list` require no active turn.
+- **Segment observation, pure settlement, and parked handoff (`src/stream-text.ts`, `src/turn.ts`, `src/pi-stream.ts`):**
+  `SegmentTextObserver` classifies post-filter text at packet ingress
+  (distinguishing substantive assistant output from whitespace and recognized
+  `agy` system warning banners without a length cap), and `AcpTurn` preserves
+  observed segment facts even when output guards suppress buffer emission.
+  `settleSegment` resolves every prompt end path in priority order: local abort
+  > unrecovered SQLite `17`/RPC/transport/timeout failure > active pending MCP
+  batch (`tool_use`, publishing only still-live valid calls at final `toolUse`
+  and stripping cancelled previews) > legal `max_tokens` continuation
+  (`longDecodeContinuations`, 3) > `end_turn` substantive output or displayable
+  `refusal` > remaining transient or permanent failures. `streamPi` delegates
+  retries to Pi by mapping normalized `LlmError`/`finish.failure` states to
+  stable Pi-compatible retry, context-overflow, and hard-quota messages without
+  leaking raw RPC, stderr, or protobuf text. Parked parallel tool batches
+  (`parkSettleMs`, 250 ms) are the only state suspended across Pi calls, bound to
+  the originating session, branch leaf/compaction, model/effort, and pre-tool
+  `PrefixSnapshot`; branch divergence, disconnect, or model/effort change
+  isolates the parked handoff without re-executing tools.
+- **Prefix recovery, capacity, and session lifecycle (`src/runtime.ts`, `src/branch.ts`):**
+  `capacityMutex` enforces `maxLiveSessions` (16) serially per Pi session
+  across replacements and rollbacks. Idle sweeps (60 s sweeper, 30 min
+  `idleSessionTtlMs`), capacity evictions, and idle worker exits park dormant
+  sessions (`resumableSessions`) with their `PrefixSnapshot` and frozen
+  `advertisedTools` (`knownTools` deltas travel via `consumeToolDelta()`).
+  `selectAndOpenCandidate` ranks live, dormant, rollback, and branch-checkpoint
+  candidates by longest covered prefix then lowest open cost (`live_fast` >
+  `dormant_resume` > exclusive in-place truncation > `fork` + `truncate` +
+  `resume`), falling back to `session/new` only when no valid candidate covers a
+  prefix or after per-source failures (never masking global capacity, process,
+  auth, timeout, or abort errors). A `PrefixSnapshot` advances only after
+  verified completion or `verifyToolBatchInTrajectory` confirmation of every
+  tool call and result in a delivered batch; clean `no_new_steps` failures
+  without isolation keep live sessions reusable, while dirty suffixes roll back
+  via `truncateSessionDb` or `fork` + `truncate` + `resume`. Timeouts,
+  disconnects, unconfirmed cancels, steer-ack timeouts, and out-of-order updates
+  isolate `(process, sessionId)` via `detachListener` and hold ownership claims
+  until exit. Explicit `stale_session` errors before model output or side
+  effects allow one transparent reopen; transient errors honor per-model
+  `retryDelay` cooldowns before Pi retries.
 
 ## Security boundaries and SQLite telemetry
 
@@ -92,20 +132,30 @@ with a streamlined TypeScript ACP extension (`src/`, `index.ts`).
   an advertised tool after an MCP handshake with `kind` absent or `'other'`, plus
   the narrow identity-less empty-input `kind === 'other'` probe after an MCP
   handshake.
-- **SQLite telemetry, truncation, and checkpoint-backed fork/revert/resume (`src/session-db.ts`):**
-  On `end_turn` and `refusal`, inspects the session-scoped `conversations/<id>.db`
-  (`step_type = 17` vs `15`) to surface hidden API errors (`CONTEXT_WINDOW_EXCEEDED`,
-  `QUOTA`, `RATE_LIMIT`, `AUTH`, `SERVER`, `INVALID_REQUEST`, `UNKNOWN_MODEL`,
-  and `thinking.signature` rebuilds) while rejecting symlinked DBs/sidecars.
-  For checkpoint-backed fork, revert, and resume, `buildCheckpoint` lazily
-  writes immutable `advertisedTools` once per session to a symlink-safe
+- **Failure classification, SQLite telemetry, and trajectory proof (`src/session-db.ts`, `src/trajectory-proof.ts`, `src/branch.ts`, `index.ts`):**
+  `classifyFailure` unifies SQLite `step_type = 17`, JSON-RPC, transport, and
+  runtime errors into `FailureDisposition` and `FailureKind`. `readSessionTurnData`
+  inspects `conversations/<id>.db` (`steps` `14`/`15`/`17`/`132`, `gen_metadata`,
+  `executor_metadata`) in a single read snapshot—rechecking once after
+  `setImmediate` when evidence is missing or contradictory—while rejecting
+  symlinked DBs/sidecars. `index.ts` and `src/branch.ts` (`inspectCommittedBranch`)
+  maintain reachable `pi-agy-checkpoint` candidates along Pi's committed branch
+  (including metadata descendants and read-only trusted `previousSessionFile`
+  lookup on persistent forks) without crossing intervening messages, edits, or
+  compactions. At `agent_settled`, `captureCheckpoint` idempotently binds the
+  snapshot settled for that answer (never re-reading SQLite `MAX`), writes
+  immutable `advertisedTools` once per session to a symlink-safe
   `<PI_AGY_HOME>/agy/conversations/<acpSessionId>.tools.json` sidecar (capped at
-  8 MiB) and emits a slim `pi-agy-checkpoint` carrying `toolsDigest` (while
-  retaining legacy inline `advertisedTools` compatibility), `truncateSessionDb`
-  truncates closed offline forked DBs back to the checkpoint's step and metadata
-  cursors before `session/resume`, and `pruneStaleSessionArtifacts` ages out
-  orphaned `.db` and `.tools.json` artifacts without touching active or
-  checkpointed sessions.
+  8 MiB), and emits a `pi-agy-checkpoint` carrying `anchorEntryId`, `toolsDigest`,
+  `knownTools`, `projectionDigest`, and `trajectoryDigest` (length-delimited
+  SHA-256 over `agy 1.5.29` protobuf steps via `src/trajectory-proof.ts`),
+  rejecting mismatched digests without downgrade while verifying checkpoints
+  without digests via `verifyDurableTurnProof`. `truncateSessionDb` verifies tables,
+  target cursors, metadata references, and `trajectoryDigest` inside
+  `BEGIN IMMEDIATE` before deleting suffix rows and re-verifying the post-delete
+  boundary before `COMMIT`, rolling back on any error; `pruneStaleSessionArtifacts`
+  protects reachable candidates and ages out orphaned `.db` and `.tools.json`
+  artifacts.
 - **Multi-process live-session ownership (`src/session-db.ts`, `src/runtime.ts`):**
   Each `AntigravityRuntime` claims `<PI_AGY_HOME>/live/<acpSessionId>.<pid>.<instanceId>`
   markers before resume, source fork, or deletion. Each contender publishes its

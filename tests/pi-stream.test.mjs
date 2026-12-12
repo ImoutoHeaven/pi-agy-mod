@@ -69,7 +69,7 @@ test('Pi to ACP tool loop, next turn, rewritten history, usage and images', asyn
     onModelsChanged() {},
   })
   try {
-    const first = user('CALL bash {"command":"pwd"}')
+    const first = user('INPLACE_CALL bash {"command":"pwd"}')
     const a = await result(runtime, context(system, first))
     assert.equal(a.message.stopReason, 'toolUse', a.message.errorMessage)
     const call = a.message.content.find((b) => b.type === 'toolCall')
@@ -1401,5 +1401,164 @@ test('worker exit excludes stderr from decision/logs and failed model switch coo
   } finally {
     await rt2.dispose()
     rmSync(home2, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  }
+})
+
+test('streamPi enforces malformed_tool_call parity, real Pi retry/overflow=false, no tool execution or clean checkpoint', async () => {
+  const bait =
+    'HTTP 503 429 context_length_exceeded quota exceeded EOF retryDelay:"8s" api_key="sk-secret" 550e8400-e29b-4099-a500-446655440000'
+  const raw17 =
+    `agent executor error: generating and executing: A response attempt was discarded because it contained an improperly formatted function call: Malformed function call: call:default_api:redacted_tool{query:"${bait}"} Output retries exhausted after 4 attempts | Agent execution terminated due to error.`
+
+  const fromSqlite = classifyStepErrorPayload(raw17, true)
+  const fromRpc = mapError(
+    new JsonRpcRemoteError('session/prompt', {
+      code: -32603,
+      message: raw17,
+    }),
+    { reachedModel: true },
+  )
+  assert.equal(fromSqlite?.kind, 'malformed_tool_call')
+  assert.equal(fromRpc.kind, 'malformed_tool_call')
+  assert.equal(fromRpc.code, 'PROVIDER_ERROR')
+  assert.equal(fromRpc.disposition, 'permanent')
+
+  for (const mode of ['throw', 'finish']) {
+    const out = await result(
+      {
+        async *stream() {
+          if (mode === 'throw') throw fromRpc
+          yield {
+            type: 'finish',
+            reason: {
+              kind: 'error',
+              failure: {
+                code: 'PROVIDER_ERROR',
+                kind: 'malformed_tool_call',
+                disposition: 'permanent',
+                message: raw17,
+              },
+            },
+          }
+        },
+      },
+      context(user('hi')),
+    )
+    assert.equal(out.message.stopReason, 'error', mode)
+    assert.equal(
+      out.message.errorMessage,
+      'Antigravity model generated a malformed tool call',
+      mode,
+    )
+    assert.doesNotMatch(
+      out.message.errorMessage ?? '',
+      /redacted_tool|sk-secret|550e8400|Output retries exhausted|terminated|MALFORMED_FUNCTION_CALL/i,
+    )
+    assert.equal(isRetryableAssistantError(out.message), false, mode)
+    assert.equal(isContextOverflow(out.message), false, mode)
+  }
+
+  // Real Pi AgentSession with retry enabled does NOT retry malformed_tool_call, executes 0 tools, and emits no clean checkpoint.
+  const agentDir = mkdtempSync(join(tmpdir(), 'pi-agent-malformed-'))
+  const home = mkdtempSync(join(tmpdir(), 'pi-agy-malformed-'))
+  let toolExecutions = 0
+  let attempts = 0
+  const rt = new AntigravityRuntime({
+    config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false },
+    spawnAcp: spawnFakeAcp,
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+    log: { info() {}, warn() {} },
+    onModelsChanged() {},
+  })
+  let session
+  try {
+    const modelRuntime = await ModelRuntime.create({
+      authPath: join(agentDir, 'auth.json'),
+      modelsPath: join(agentDir, 'models.json'),
+    })
+    modelRuntime.registerProvider('antigravity-acp', {
+      baseUrl: 'acp://local',
+      apiKey: 'local-agy',
+      api: 'antigravity-acp',
+      models: [
+        {
+          id: 'gemini-4-argon',
+          name: 'Gemini 4 Argon',
+          reasoning: false,
+          input: ['text'],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 1_000_000,
+          maxTokens: 65_536,
+        },
+      ],
+      streamSimple(m, ctx, opts) {
+        attempts++
+        return streamPi(
+          {
+            async *stream() {
+              throw fromRpc
+            },
+          },
+          m,
+          ctx,
+          opts,
+        )
+      },
+    })
+    const settingsManager = SettingsManager.inMemory({
+      retry: { enabled: true, maxRetries: 2, baseDelayMs: 5, maxAgentDelayMs: 10 },
+    })
+    const sessionManager = SessionManager.inMemory()
+    const resourceLoader = new DefaultResourceLoader({
+      cwd: agentDir,
+      agentDir,
+      settingsManager,
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+    })
+    await resourceLoader.reload()
+    const created = await createAgentSession({
+      cwd: agentDir,
+      agentDir,
+      modelRuntime,
+      model: modelRuntime.getModel('antigravity-acp', 'gemini-4-argon'),
+      thinkingLevel: 'off',
+      customTools: [
+        {
+          name: 'redacted_tool',
+          label: 'Redacted',
+          description: 'test tool',
+          parameters: {},
+          async execute() {
+            toolExecutions++
+            return { content: [{ type: 'text', text: 'never' }], details: {} }
+          },
+        },
+      ],
+      settingsManager,
+      sessionManager,
+      resourceLoader,
+    })
+    session = created.session
+    const events = []
+    session.subscribe((ev) => events.push(ev))
+    await session.prompt('trigger malformed')
+    assert.equal(attempts, 1)
+    assert.equal(toolExecutions, 0)
+    assert.equal(events.some((e) => e.type === 'auto_retry_start'), false)
+    assert.equal(events.some((e) => e.type === 'auto_compaction_start'), false)
+    assert.equal(rt.captureCheckpoint('missing-session'), undefined)
+    const assistant = session.state.messages.filter((m) => m.role === 'assistant').at(-1)
+    assert.equal(assistant?.stopReason, 'error')
+    assert.equal(assistant?.errorMessage, 'Antigravity model generated a malformed tool call')
+    assert.equal(isRetryableAssistantError(assistant), false)
+    assert.equal(isContextOverflow(assistant), false)
+  } finally {
+    await session?.dispose()
+    await rt.dispose()
+    rmSync(agentDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   }
 })

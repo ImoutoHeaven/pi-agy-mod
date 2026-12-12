@@ -4,6 +4,7 @@ import {
   EMPTY_INPUT_CONTINUATION,
   endsWithCompleteToolGroup,
   inputPrompt,
+  matchParkedToolDelivery,
   renderTranscript,
   replayPrompt,
   splitSystem,
@@ -276,5 +277,104 @@ test('replayPrompt appends EMPTY_INPUT_CONTINUATION only for complete trailing t
   assert.deepEqual(
     replayPrompt([], [{ role: 'user', content: [{ type: 'text', text: '' }] }]),
     [],
+  )
+})
+
+test('matchParkedToolDelivery validates call IDs, names, canonical arguments, ordered full pairing, and trailing roles', () => {
+  const provider = 'antigravity-acp'
+  const u1 = { role: 'user', content: [{ type: 'text', text: 'run' }] }
+  const expected = [
+    { id: 'c1', name: 'read', arguments: { a: 1, b: 2 } },
+    { id: 'c2', name: 'write', arguments: { path: 'x.txt' } },
+  ]
+  const a1 = {
+    role: 'assistant',
+    source: { kind: 'model', provider },
+    content: [
+      { type: 'tool-call', id: 'c1', name: 'read', arguments: '{"b":2,"a":1}' },
+      { type: 'tool-call', id: 'c2', name: 'write', arguments: '{"path":"x.txt"}' },
+    ],
+  }
+  const tr1 = { role: 'tool', toolCallId: 'c1', content: [{ type: 'text', text: 'r1' }] }
+  const tr2 = { role: 'tool', toolCallId: 'c2', content: [{ type: 'text', text: 'r2' }] }
+  const u2 = { role: 'user', content: [{ type: 'text', text: 'steer' }] }
+
+  const ok = matchParkedToolDelivery([u1, a1, tr1, tr2, u2], 1, expected, provider)
+  assert.ok(ok)
+  assert.equal(ok.toolResults.length, 2)
+  assert.equal(ok.trailing.length, 1)
+
+  // Rejects mismatched name, mismatched args, invalid JSON args, duplicate IDs, wrong order, missing/extra tool results.
+  assert.equal(
+    matchParkedToolDelivery(
+      [
+        u1,
+        {
+          ...a1,
+          content: [
+            { type: 'tool-call', id: 'c1', name: 'bash', arguments: '{"a":1,"b":2}' },
+            a1.content[1],
+          ],
+        },
+        tr1,
+        tr2,
+      ],
+      1,
+      expected,
+      provider,
+    ),
+    undefined,
+  )
+  assert.equal(
+    matchParkedToolDelivery(
+      [
+        u1,
+        {
+          ...a1,
+          content: [
+            { type: 'tool-call', id: 'c1', name: 'read', arguments: '{"a":1,"b":999}' },
+            a1.content[1],
+          ],
+        },
+        tr1,
+        tr2,
+      ],
+      1,
+      expected,
+      provider,
+    ),
+    undefined,
+  )
+  assert.equal(
+    matchParkedToolDelivery(
+      [
+        u1,
+        {
+          ...a1,
+          content: [
+            { type: 'tool-call', id: 'c1', name: 'read', arguments: '{not-json' },
+            a1.content[1],
+          ],
+        },
+        tr1,
+        tr2,
+      ],
+      1,
+      expected,
+      provider,
+    ),
+    undefined,
+  )
+  assert.equal(
+    matchParkedToolDelivery([u1, a1, tr2, tr1], 1, expected, provider),
+    undefined,
+  )
+  assert.equal(
+    matchParkedToolDelivery([u1, a1, tr1], 1, expected, provider),
+    undefined,
+  )
+  assert.equal(
+    matchParkedToolDelivery([u1, a1, tr1, tr2, tr2], 1, expected, provider),
+    undefined,
   )
 })

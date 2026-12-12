@@ -22,9 +22,16 @@ import {
   isContextOverflow,
   isRetryableAssistantError,
 } from '@earendil-works/pi-ai'
+import { SessionManager } from '@earendil-works/pi-coding-agent'
 import { AcpProcess } from '../src/acp-process.ts'
+import { inspectCommittedBranch } from '../src/branch.ts'
 import { CONTEXT_WINDOW_1M, DEFAULT_CONFIG } from '../src/config.ts'
-import { EMPTY_INPUT_CONTINUATION } from '../src/history.ts'
+import {
+  computeBranchPayloadDigest,
+  EMPTY_INPUT_CONTINUATION,
+  messagePrefixKey,
+  prefixContentKey,
+} from '../src/history.ts'
 import { JsonRpcRemoteError } from '../src/jsonrpc.ts'
 import { CALL_TOOL_NAME, consumeToolDelta, toBridgeTools } from '../src/mcp-bridge.ts'
 import { streamPi } from '../src/pi-stream.ts'
@@ -36,6 +43,7 @@ import {
 } from '../src/runtime.ts'
 import {
   claimLiveSession,
+  computeSessionTrajectoryDigests,
   hasAnyLiveSessionOwner,
   MAX_TOOLS_SIDECAR_BYTES,
   pruneStaleSessionArtifacts,
@@ -87,7 +95,7 @@ function makeRuntime(t, overrides = {}) {
       stdout: argv.includes('--version') ? '1.5.29\n' : '{}',
       stderr: '',
     }),
-    log: { info: () => {}, warn: () => {} },
+    log: overrides.log ?? { info: () => {}, warn: () => {} },
     onModelsChanged: () => {},
     ...(overrides.monotonicNow ? { monotonicNow: overrides.monotonicNow } : {}),
   })
@@ -104,6 +112,83 @@ async function collect(iter) {
   const chunks = []
   for await (const chunk of iter) chunks.push(chunk)
   return chunks
+}
+
+function textFromChunks(chunks) {
+  return chunks
+    .filter((c) => c.type === 'text-delta')
+    .map((c) => c.text)
+    .join('')
+}
+
+function makeOwnAssistant(id, chunks, model = 'gemini-4-argon') {
+  return {
+    id,
+    role: 'assistant',
+    source: { kind: 'model', provider: 'antigravity-acp', model },
+    content: [{ type: 'text', text: textFromChunks(chunks) }],
+  }
+}
+
+function syncProjectedStrictKeys(runtime, sessionId, messages, candidates) {
+  const existing = runtime.branchStates.get(sessionId)
+  const provider = 'antigravity-acp'
+  runtime.syncBranchState(sessionId, {
+    sessionId,
+    leafId: existing?.leafId ?? null,
+    branchEntryIds: existing?.branchEntryIds ?? [],
+    ...(existing?.compactionId !== undefined ? { compactionId: existing.compactionId } : {}),
+    committedToolCallIds: existing?.committedToolCallIds ?? new Set(),
+    completedToolCallIds: existing?.completedToolCallIds ?? new Set(),
+    pendingToolCallIds: existing?.pendingToolCallIds ?? new Set(),
+    projectedToolCallIds: existing?.projectedToolCallIds ?? new Set(),
+    projectedToolResultIds: existing?.projectedToolResultIds ?? new Set(),
+    projectedStrictKeys: messages.map((m) => prefixContentKey(m, provider, 'strict')),
+    candidates: candidates ?? existing?.candidates ?? [],
+  })
+}
+
+function stageAnchoredCheckpoint(runtime, sessionId, cp, committedMessages) {
+  runtime.stageCheckpoint(sessionId, cp)
+  if (committedMessages !== undefined) {
+    syncProjectedStrictKeys(runtime, sessionId, committedMessages)
+  }
+}
+
+function captureAnchoredCheckpoint(runtime, sessionId, prefixMessages, anchorId, anchorMsg, opts = {}) {
+  const provider = 'antigravity-acp'
+  const confirmedOwn = new Set()
+  const prefixIds = prefixMessages.map((m, i) => {
+    const isOwn =
+      m.role === 'assistant' &&
+      m.source?.kind === 'model' &&
+      m.source?.provider === provider
+    if (isOwn) confirmedOwn.add(i)
+    return messagePrefixKey(m, i, provider, isOwn)
+  })
+  const branchPayloadDigest = computeBranchPayloadDigest(
+    prefixMessages,
+    anchorMsg,
+    provider,
+    confirmedOwn,
+  )
+  const cp = runtime.captureCheckpoint(sessionId, {
+    anchorEntryId: anchorId,
+    leafId: opts.leafId ?? anchorId,
+    prefixIds,
+    branchPayloadDigest,
+    isCleanAssistant: true,
+    anchorText: anchorMsg.content
+      .filter((b) => b.type === 'text')
+      .map((b) => b.text)
+      .join('')
+      .trim(),
+    anchorHasImage: anchorMsg.content.some((b) => b.type === 'image'),
+  })
+  if (cp !== undefined && runtime.branchStates.has(sessionId)) {
+    syncProjectedStrictKeys(runtime, sessionId, [...prefixMessages, anchorMsg])
+  }
+  return cp
 }
 
 test('warmup discovers models, efforts, tier and caches catalog.json', async (t) => {
@@ -224,7 +309,7 @@ test('incremental turn skips own assistant messages instead of replaying them as
   t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
   const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
 
-  await collect(
+  const chunks1 = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-DELTA',
@@ -241,12 +326,7 @@ test('incremental turn skips own assistant messages instead of replaying them as
       system: 'You are Pi.',
       messages: [
         { id: 'u1', role: 'user', content: [{ type: 'text', text: 'first' }] },
-        {
-          id: 'a1',
-          role: 'assistant',
-          source: { kind: 'model', provider: 'antigravity-acp' },
-          content: [{ type: 'text', text: 'OWN_ASSISTANT_REPLY' }],
-        },
+        makeOwnAssistant('a1', chunks1),
         { id: 'u2', role: 'user', content: [{ type: 'text', text: 'second' }] },
       ],
     }),
@@ -259,7 +339,7 @@ test('incremental turn skips own assistant messages instead of replaying them as
   assert.equal(entries.length, 2)
   assert.equal(entries[1].session, entries[0].session)
   assert.equal(entries[1].text, 'second')
-  assert.ok(!entries[1].text.includes('OWN_ASSISTANT_REPLY'))
+  assert.ok(!entries[1].text.includes('echo:gemini-4-argon'))
   assert.ok(!entries[1].text.includes('<assistant>'))
 })
 
@@ -367,7 +447,7 @@ test('idle-swept session resumes via session/resume without replaying history', 
   })
   const verifyResume = checkExclusiveOpen(t, home, 'resumeSession')
 
-  await collect(
+  const chunks1 = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-RESUME',
@@ -390,12 +470,7 @@ test('idle-swept session resumes via session/resume without replaying history', 
       system: 'You are Pi.',
       messages: [
         { id: 'u1', role: 'user', content: [{ type: 'text', text: 'before idle' }] },
-        {
-          id: 'a1',
-          role: 'assistant',
-          source: { kind: 'model', provider: 'antigravity-acp' },
-          content: [{ type: 'text', text: 'prior reply' }],
-        },
+        makeOwnAssistant('a1', chunks1),
         { id: 'u2', role: 'user', content: [{ type: 'text', text: 'after idle' }] },
       ],
     }),
@@ -418,7 +493,7 @@ test('failed turn rolls back knownIds so retrying the same prompt reuses the liv
   t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
   const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
 
-  await collect(
+  const chunks1 = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-RETRY',
@@ -429,7 +504,7 @@ test('failed turn rolls back knownIds so retrying the same prompt reuses the liv
     }),
   )
 
-  // Turn 2 fails with a transient RPC error; runtime must roll back knownIds.
+  // Turn 2 fails with a transient RPC error; runtime must preserve prior proven prefix.
   await assert.rejects(
     () =>
       collect(
@@ -439,12 +514,7 @@ test('failed turn rolls back knownIds so retrying the same prompt reuses the liv
           system: 'You are Pi.',
           messages: [
             { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
-            {
-              id: 'a1',
-              role: 'assistant',
-              source: { kind: 'model', provider: 'antigravity-acp' },
-              content: [{ type: 'text', text: 'reply 1' }],
-            },
+            makeOwnAssistant('a1', chunks1),
             { id: 'u2', role: 'user', content: [{ type: 'text', text: 'PROMPT_ERR' }] },
           ],
         }),
@@ -460,12 +530,7 @@ test('failed turn rolls back knownIds so retrying the same prompt reuses the liv
       system: 'You are Pi.',
       messages: [
         { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
-        {
-          id: 'a1',
-          role: 'assistant',
-          source: { kind: 'model', provider: 'antigravity-acp' },
-          content: [{ type: 'text', text: 'reply 1' }],
-        },
+        makeOwnAssistant('a1', chunks1),
         { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2 retried' }] },
       ],
     }),
@@ -499,7 +564,7 @@ test('capacity eviction parks evicted session for session/resume and preserves f
     parameters: { type: 'object' },
   }
 
-  await collect(
+  const mainChunks1 = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
       sessionId: 'MAIN',
@@ -532,12 +597,7 @@ test('capacity eviction parks evicted session for session/resume and preserves f
       tools: [toolA, toolB],
       messages: [
         { id: 'u1', role: 'user', content: [{ type: 'text', text: 'main 1' }] },
-        {
-          id: 'a1',
-          role: 'assistant',
-          source: { kind: 'model', provider: 'antigravity-acp' },
-          content: [{ type: 'text', text: 'main reply 1' }],
-        },
+        makeOwnAssistant('a1', mainChunks1),
         { id: 'u2', role: 'user', content: [{ type: 'text', text: 'main 2' }] },
       ],
     }),
@@ -569,7 +629,7 @@ test('resetConversation isolates sibling sessions and preserves sibling prompt c
       messages: [{ id: 'm1', role: 'user', content: [{ type: 'text', text: 'main 1' }] }],
     }),
   )
-  await collect(
+  const subChunks1 = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-SUB',
@@ -590,12 +650,7 @@ test('resetConversation isolates sibling sessions and preserves sibling prompt c
       system: 'Sub.',
       messages: [
         { id: 's1', role: 'user', content: [{ type: 'text', text: 'sub 1' }] },
-        {
-          id: 'sa1',
-          role: 'assistant',
-          source: { kind: 'model', provider: 'antigravity-acp' },
-          content: [{ type: 'text', text: 'sub reply 1' }],
-        },
+        makeOwnAssistant('sa1', subChunks1),
         { id: 's2', role: 'user', content: [{ type: 'text', text: 'sub 2' }] },
       ],
     }),
@@ -639,7 +694,7 @@ test('failed turn rolls back knownTools so retrying delivers the tool delta on t
   const toolA = { name: 'alpha', description: 'A', parameters: { type: 'object' } }
   const toolB = { name: 'beta', description: 'B', parameters: { type: 'object' } }
 
-  await collect(
+  const tdChunks1 = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-TD',
@@ -659,12 +714,7 @@ test('failed turn rolls back knownTools so retrying delivers the tool delta on t
           tools: [toolA, toolB],
           messages: [
             { id: 'u1', role: 'user', content: [{ type: 'text', text: 'first' }] },
-            {
-              id: 'a1',
-              role: 'assistant',
-              source: { kind: 'model', provider: 'antigravity-acp' },
-              content: [{ type: 'text', text: 'r1' }],
-            },
+            makeOwnAssistant('a1', tdChunks1),
             { id: 'u2', role: 'user', content: [{ type: 'text', text: 'PROMPT_ERR' }] },
           ],
         }),
@@ -680,12 +730,7 @@ test('failed turn rolls back knownTools so retrying delivers the tool delta on t
       tools: [toolA, toolB],
       messages: [
         { id: 'u1', role: 'user', content: [{ type: 'text', text: 'first' }] },
-        {
-          id: 'a1',
-          role: 'assistant',
-          source: { kind: 'model', provider: 'antigravity-acp' },
-          content: [{ type: 'text', text: 'r1' }],
-        },
+        makeOwnAssistant('a1', tdChunks1),
         { id: 'u2', role: 'user', content: [{ type: 'text', text: 'retried' }] },
       ],
     }),
@@ -1000,12 +1045,7 @@ test('mid-turn steer timeout withholds MCP tool results, fails with TIMEOUT, and
         tools: [BASH_TOOL],
         messages: [
           { id: 'u-next', role: 'user', content: [{ type: 'text', text: 'NEXT_TURN' }] },
-          {
-            id: 'a-next',
-            role: 'assistant',
-            source: { kind: 'model', provider: 'antigravity-acp' },
-            content: [{ type: 'text', text: 'ok' }],
-          },
+          makeOwnAssistant('a-next', nextTurn),
           { id: 'u-follow', role: 'user', content: [{ type: 'text', text: 'FOLLOW_UP' }] },
         ],
       }),
@@ -1091,12 +1131,7 @@ test('user abort while waiting for delayed mid-turn steer aborts cleanly without
       tools: [BASH_TOOL],
       messages: [
         { id: 'u-next', role: 'user', content: [{ type: 'text', text: 'NEXT_TURN' }] },
-        {
-          id: 'a-next',
-          role: 'assistant',
-          source: { kind: 'model', provider: 'antigravity-acp' },
-          content: [{ type: 'text', text: 'ok' }],
-        },
+        makeOwnAssistant('a-next', recovered),
         { id: 'u-follow', role: 'user', content: [{ type: 'text', text: 'FOLLOW_UP' }] },
       ],
     }),
@@ -1178,9 +1213,9 @@ test('turnInactivityTimeoutMs aborts stalled prompts with TIMEOUT but pauses dur
 test('reused session returning -32002 before output restores from checkpoint first and falls back to rebuild without checkpoint', async (t) => {
   const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-32002-')), 'prompts.jsonl')
   t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
-  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile, FAKE_AGY_REALISTIC_STEPS: '1' } })
 
-  await collect(
+  const chunks1 = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-STALE',
@@ -1188,6 +1223,7 @@ test('reused session returning -32002 before output restores from checkpoint fir
       messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] }],
     }),
   )
+  const a1 = makeOwnAssistant('a1', chunks1)
   // Close the ACP session behind the runtime's back so the next prompt fails with -32002.
   const conv = runtime.conversations.get('S-STALE')
   const staleSid = conv.session.sessionId
@@ -1200,16 +1236,12 @@ test('reused session returning -32002 before output restores from checkpoint fir
       system: 'Sys.',
       messages: [
         { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
-        {
-          id: 'a1',
-          role: 'assistant',
-          source: { kind: 'model', provider: 'antigravity-acp' },
-          content: [{ type: 'text', text: 'reply 1' }],
-        },
+        a1,
         { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2 after drop' }] },
       ],
     }),
   )
+  const a2 = makeOwnAssistant('a2', chunks2)
   assert.equal(chunks2.at(-1)?.reason.kind, 'stop')
   const restoredSid = runtime.conversations.get('S-STALE')?.session?.sessionId
   assert.notEqual(restoredSid, staleSid)
@@ -1233,19 +1265,9 @@ test('reused session returning -32002 before output restores from checkpoint fir
       system: 'Sys.',
       messages: [
         { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
-        {
-          id: 'a1',
-          role: 'assistant',
-          source: { kind: 'model', provider: 'antigravity-acp' },
-          content: [{ type: 'text', text: 'reply 1' }],
-        },
+        a1,
         { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2 after drop' }] },
-        {
-          id: 'a2',
-          role: 'assistant',
-          source: { kind: 'model', provider: 'antigravity-acp' },
-          content: [{ type: 'text', text: 'reply 2' }],
-        },
+        a2,
         { id: 'u3', role: 'user', content: [{ type: 'text', text: 'turn 3 no checkpoint' }] },
       ],
     }),
@@ -1302,62 +1324,54 @@ test('reformatting persisted own assistant text/reasoning keeps live session pre
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
 
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] }
   // Turn 1
-  await collect(
+  const chunks1 = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-OWN-PREFIX',
       system: 'Sys.',
-      messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] }],
+      messages: [u1],
     }),
   )
   const sid1 = runtime.conversations.get('S-OWN-PREFIX')?.session?.sessionId
   assert.ok(sid1)
+  const a1 = makeOwnAssistant('a1-entry', chunks1)
+  const cp1 = captureAnchoredCheckpoint(runtime, 'S-OWN-PREFIX', [u1], 'a1-entry', a1)
+  assert.ok(cp1)
+  runtime.stageCheckpoint('S-OWN-PREFIX', cp1)
 
-  // Turn 2 records own assistant message a1 into knownIds
-  await collect(
+  // Turn 2 runs on the same live session and produces a2.
+  const u2 = { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2' }] }
+  const chunks2 = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-OWN-PREFIX',
       system: 'Sys.',
-      messages: [
-        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
-        {
-          id: 'a1-v1',
-          role: 'assistant',
-          source: { kind: 'model', provider: 'antigravity-acp' },
-          content: [
-            { type: 'reasoning', text: 'raw thought' },
-            { type: 'text', text: 'reply 1' },
-          ],
-        },
-        { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2' }] },
-      ],
+      messages: [u1, a1, u2],
     }),
   )
   assert.equal(runtime.conversations.get('S-OWN-PREFIX')?.session?.sessionId, sid1)
+  const a2 = makeOwnAssistant('a2-entry', chunks2)
 
-  // Turn 3: upstream extension reformats a1's text/reasoning (new id/content), same tool-call skeleton
+  // Turn 3: branch-anchored own assistant a1-entry is reformatted (new id/content/reasoning), same tool-call skeleton
+  const a1Reformatted = {
+    id: 'a1-v2-reformatted',
+    role: 'assistant',
+    source: { kind: 'model', provider: 'antigravity-acp' },
+    content: [{ type: 'text', text: '<think>raw thought</think>\n\nreformatted reply 1' }],
+  }
+  syncProjectedStrictKeys(runtime, 'S-OWN-PREFIX', [u1, a1Reformatted, u2, a2])
   await collect(
     runtime.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-OWN-PREFIX',
       system: 'Sys.',
       messages: [
-        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
-        {
-          id: 'a1-v2-reformatted',
-          role: 'assistant',
-          source: { kind: 'model', provider: 'antigravity-acp' },
-          content: [{ type: 'text', text: '<think>raw thought</think>\n\nreply 1' }],
-        },
-        { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2' }] },
-        {
-          id: 'a2',
-          role: 'assistant',
-          source: { kind: 'model', provider: 'antigravity-acp' },
-          content: [{ type: 'text', text: 'reply 2' }],
-        },
+        u1,
+        a1Reformatted,
+        u2,
+        a2,
         { id: 'u3', role: 'user', content: [{ type: 'text', text: 'turn 3' }] },
       ],
     }),
@@ -1378,7 +1392,7 @@ test('reformatting persisted own assistant text/reasoning keeps live session pre
       sessionId: 'S-OWN-PREFIX',
       system: 'Sys.',
       messages: [
-        { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
+        u1,
         {
           id: 'a1-v3-tool',
           role: 'assistant',
@@ -1387,13 +1401,8 @@ test('reformatting persisted own assistant text/reasoning keeps live session pre
             { type: 'tool-call', id: 'c1', name: 'read', arguments: '{}' },
           ],
         },
-        { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2' }] },
-        {
-          id: 'a2',
-          role: 'assistant',
-          source: { kind: 'model', provider: 'antigravity-acp' },
-          content: [{ type: 'text', text: 'reply 2' }],
-        },
+        u2,
+        a2,
         { id: 'u3', role: 'user', content: [{ type: 'text', text: 'turn 3' }] },
         {
           id: 'a3',
@@ -1413,7 +1422,7 @@ test('user follow-up after a 503 hidden error (even with harness warning banner)
   t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
   const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
 
-  await collect(
+  const chunks1 = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-503-FOLLOWUP',
@@ -1425,6 +1434,7 @@ test('user follow-up after a 503 hidden error (even with harness warning banner)
   )
   const sid1 = runtime.conversations.get('S-503-FOLLOWUP')?.session?.sessionId
   assert.ok(sid1)
+  const a1 = makeOwnAssistant('a1', chunks1)
 
   // Turn 2 hits hidden SQLite 503 and emits a harness warning banner.
   await assert.rejects(
@@ -1436,12 +1446,7 @@ test('user follow-up after a 503 hidden error (even with harness warning banner)
           system: 'Sys.',
           messages: [
             { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
-            {
-              id: 'a1',
-              role: 'assistant',
-              source: { kind: 'model', provider: 'antigravity-acp' },
-              content: [{ type: 'text', text: 'reply 1' }],
-            },
+            a1,
             {
               id: 'u2',
               role: 'user',
@@ -1471,12 +1476,7 @@ test('user follow-up after a 503 hidden error (even with harness warning banner)
       system: 'Sys.',
       messages: [
         { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
-        {
-          id: 'a1',
-          role: 'assistant',
-          source: { kind: 'model', provider: 'antigravity-acp' },
-          content: [{ type: 'text', text: 'reply 1' }],
-        },
+        a1,
         { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2 failed' }] },
         {
           id: 'a2-err',
@@ -1496,38 +1496,37 @@ test('user follow-up after a 503 hidden error (even with harness warning banner)
     .map((line) => JSON.parse(line))
   assert.equal(entries.length, 3)
   assert.equal(entries[2].session, sid1)
-  assert.equal(entries[2].text, 'turn 3 follow-up')
-  assert.ok(!entries[2].text.includes('<conversation_history>'))
+  assert.match(entries[2].text, /turn 2 failed/)
+  assert.match(entries[2].text, /turn 3 follow-up/)
 })
 
 test('parked tool delivery hitting 503 preserves live session for both Pi retry continuation and user follow-up', async (t) => {
   const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-parked-503-')), 'prompts.jsonl')
   t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
-  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile, FAKE_AGY_REALISTIC_STEPS: '1' } })
   const tool = { name: 'bash', description: 'Run shell.', parameters: { type: 'object' } }
 
+  const u1 = {
+    id: 'u1',
+    role: 'user',
+    content: [
+      {
+        type: 'text',
+        text: [
+          'INPLACE_CALL bash {"cmd":"ls"}',
+          'STEP 17 UNAVAILABLE (code 503): Service temporarily unavailable',
+          'STOP end_turn',
+        ].join('\n'),
+      },
+    ],
+  }
   const step1 = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-PARKED-503',
       system: 'Sys.',
       tools: [tool],
-      messages: [
-        {
-          id: 'u1',
-          role: 'user',
-          content: [
-            {
-              type: 'text',
-              text: [
-                'CALL bash {"cmd":"ls"}',
-                'STEP 17 UNAVAILABLE (code 503): Service temporarily unavailable',
-                'STOP end_turn',
-              ].join('\n'),
-            },
-          ],
-        },
-      ],
+      messages: [u1],
     }),
   )
   const sid1 = runtime.conversations.get('S-PARKED-503')?.session?.sessionId
@@ -1536,7 +1535,7 @@ test('parked tool delivery hitting 503 preserves live session for both Pi retry 
   assert.ok(callId)
 
   const deliveredMessages = [
-    { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
+    u1,
     {
       id: 'a1',
       role: 'assistant',
@@ -1588,34 +1587,33 @@ test('parked tool delivery hitting 503 preserves live session for both Pi retry 
   assert.ok(!entries[1].text.includes('<conversation_history>'))
 
   // Path 3b: Post-tool-delivery 503 followed by a user follow-up (with persisted A_err) reuses live session.
+  const u1b = {
+    id: 'u1',
+    role: 'user',
+    content: [
+      {
+        type: 'text',
+        text: [
+          'INPLACE_CALL bash {"cmd":"pwd"}',
+          'STEP 17 UNAVAILABLE (code 503): Service temporarily unavailable',
+          'STOP end_turn',
+        ].join('\n'),
+      },
+    ],
+  }
   const step2 = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-PARKED-503-FOLLOWUP',
       system: 'Sys.',
       tools: [tool],
-      messages: [
-        {
-          id: 'u1',
-          role: 'user',
-          content: [
-            {
-              type: 'text',
-              text: [
-                'CALL bash {"cmd":"pwd"}',
-                'STEP 17 UNAVAILABLE (code 503): Service temporarily unavailable',
-                'STOP end_turn',
-              ].join('\n'),
-            },
-          ],
-        },
-      ],
+      messages: [u1b],
     }),
   )
   const sid2 = runtime.conversations.get('S-PARKED-503-FOLLOWUP')?.session?.sessionId
   const callId2 = step2.find((c) => c.type === 'block-end' && c.block.type === 'tool-call').block.id
   const delivered2 = [
-    { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
+    u1b,
     {
       id: 'a1',
       role: 'assistant',
@@ -1806,22 +1804,10 @@ test('cached fork and revert restore from SessionCheckpoint via session/fork + S
       : []
 
   const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] }
-  const a1 = {
-    id: 'a1',
-    role: 'assistant',
-    source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-argon' },
-    content: [{ type: 'text', text: 'echo:turn 1' }],
-  }
   const u2 = { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2' }] }
-  const a2 = {
-    id: 'a2',
-    role: 'assistant',
-    source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-argon' },
-    content: [{ type: 'text', text: 'echo:turn 2' }],
-  }
 
-  // Turn 1 -> capture checkpoint C1.
-  await collect(
+  // Turn 1 -> capture v0.4 anchored checkpoint C1.
+  const chunks1 = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-FORK',
@@ -1829,9 +1815,10 @@ test('cached fork and revert restore from SessionCheckpoint via session/fork + S
       messages: [u1],
     }),
   )
-  const cp1 = runtime.captureCheckpoint('S-FORK')
+  const a1 = makeOwnAssistant('a1', chunks1)
+  const cp1 = captureAnchoredCheckpoint(runtime, 'S-FORK', [u1], 'a1', a1)
   assert.ok(cp1, 'expected checkpoint after clean turn 1')
-  assert.equal(cp1.lastStepIdx, 0)
+  assert.equal(cp1.lastStepIdx, 1)
   assert.ok(parseSessionCheckpoint(JSON.parse(JSON.stringify(cp1))))
 
   // Turn 2 advances the SQLite DB beyond C1.
@@ -1843,7 +1830,7 @@ test('cached fork and revert restore from SessionCheckpoint via session/fork + S
       messages: [u1, a1, u2],
     }),
   )
-  assert.equal(readSessionCursors(home, cp1.acpSessionId)?.lastStepIdx, 1)
+  assert.equal(readSessionCursors(home, cp1.acpSessionId)?.lastStepIdx, 3)
 
   // Simulate /tree revert to turn 1: detach with preserveArtifacts and stage C1.
   await runtime.resetConversation('S-FORK', { preserveArtifacts: true })
@@ -1851,14 +1838,14 @@ test('cached fork and revert restore from SessionCheckpoint via session/fork + S
     existsSync(join(home, 'agy', 'conversations', `${cp1.acpSessionId}.db`)),
     true,
   )
-  runtime.stageCheckpoint('S-FORK', cp1)
+  stageAnchoredCheckpoint(runtime, 'S-FORK', cp1, [u1, a1])
 
   const u2Branch = {
     id: 'u2-branch',
     role: 'user',
     content: [{ type: 'text', text: 'branched turn 2' }],
   }
-  await collect(
+  const branchChunks = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-FORK',
@@ -1876,9 +1863,9 @@ test('cached fork and revert restore from SessionCheckpoint via session/fork + S
   )
   assert.match(branchPrompt.text, /branched turn 2/)
   // Ancestor DB remains intact at turn 2 while forked DB was truncated to turn 1 + new branch turn 2.
-  assert.equal(readSessionCursors(home, cp1.acpSessionId)?.lastStepIdx, 1)
-  assert.equal(readSessionCursors(home, branchPrompt.session)?.lastStepIdx, 1)
-  assert.ok(a2)
+  assert.equal(readSessionCursors(home, cp1.acpSessionId)?.lastStepIdx, 3)
+  assert.equal(readSessionCursors(home, branchPrompt.session)?.lastStepIdx, 3)
+  assert.ok(textFromChunks(branchChunks).length > 0)
 })
 
 test('cancelled parked tool call recovers via lastCleanCheckpoint with aborted tail instead of full rebuild', async (t) => {
@@ -1903,13 +1890,7 @@ test('cancelled parked tool call recovers via lastCleanCheckpoint with aborted t
     },
   ]
   const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'setup turn' }] }
-  const a1 = {
-    id: 'a1',
-    role: 'assistant',
-    source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-argon' },
-    content: [{ type: 'text', text: 'setup ok' }],
-  }
-  await collect(
+  const chunks1 = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-ESC',
@@ -1918,7 +1899,8 @@ test('cancelled parked tool call recovers via lastCleanCheckpoint with aborted t
       messages: [u1],
     }),
   )
-  const cp1 = runtime.captureCheckpoint('S-ESC')
+  const a1 = makeOwnAssistant('a1', chunks1)
+  const cp1 = captureAnchoredCheckpoint(runtime, 'S-ESC', [u1], 'a1', a1)
   assert.ok(cp1)
 
   // Turn 2 parks on a tool call.
@@ -1958,7 +1940,7 @@ test('cancelled parked tool call recovers via lastCleanCheckpoint with aborted t
     content: [{ type: 'text', text: 'Aborted by user' }],
   }
   const u3 = { id: 'u3', role: 'user', content: [{ type: 'text', text: 'try another way' }] }
-  await collect(
+  const steerChunks = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-ESC',
@@ -1972,12 +1954,7 @@ test('cancelled parked tool call recovers via lastCleanCheckpoint with aborted t
   // Case B (Cold recovery): Turn 3 parks on a tool call, then user abandons without delivering
   // the parked tool result (e.g., Esc + new prompt without matching parked delivery).
   // Runtime cancels the parked turn and forks from lastCleanCheckpoint instead of full rebuild.
-  const a3 = {
-    id: 'a3',
-    role: 'assistant',
-    source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-argon' },
-    content: [{ type: 'text', text: 'ok another way' }],
-  }
+  const a3 = makeOwnAssistant('a3', steerChunks)
   const u4 = {
     id: 'u4',
     role: 'user',
@@ -2042,13 +2019,7 @@ test('checkpoint restore fails closed to session/new on fork error without delet
     env: { FAKE_AGY_FORK_ERROR: '-32603', FAKE_AGY_LOG: logFile },
   })
   const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'hello' }] }
-  const a1 = {
-    id: 'a1',
-    role: 'assistant',
-    source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-argon' },
-    content: [{ type: 'text', text: 'hi' }],
-  }
-  await collect(
+  const chunks1 = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-FAIL',
@@ -2056,7 +2027,8 @@ test('checkpoint restore fails closed to session/new on fork error without delet
       messages: [u1],
     }),
   )
-  const cp1 = runtime.captureCheckpoint('S-FAIL')
+  const a1 = makeOwnAssistant('a1', chunks1)
+  const cp1 = captureAnchoredCheckpoint(runtime, 'S-FAIL', [u1], 'a1', a1)
   assert.ok(cp1)
 
   await runtime.resetConversation('S-FAIL', { preserveArtifacts: true })
@@ -2095,13 +2067,7 @@ test('restoreFromCheckpoint fails closed when forkSession returns same sessionId
     env: { FAKE_AGY_LOG: logFile },
   })
   const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn one' }] }
-  const a1 = {
-    id: 'a1',
-    role: 'assistant',
-    source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-argon' },
-    content: [{ type: 'text', text: 'reply one' }],
-  }
-  await collect(
+  const chunks1 = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-GUARD',
@@ -2109,14 +2075,15 @@ test('restoreFromCheckpoint fails closed when forkSession returns same sessionId
       messages: [u1],
     }),
   )
-  const cp1 = runtime.captureCheckpoint('S-GUARD')
+  const a1 = makeOwnAssistant('a1', chunks1)
+  const cp1 = captureAnchoredCheckpoint(runtime, 'S-GUARD', [u1], 'a1', a1)
   assert.ok(cp1)
   const origDb = join(home, 'agy', 'conversations', `${cp1.acpSessionId}.db`)
   assert.equal(existsSync(origDb), true)
 
   // Case 1: forkSession returns the same sessionId as the checkpoint.
   await runtime.resetConversation('S-GUARD', { preserveArtifacts: true })
-  runtime.stageCheckpoint('S-GUARD', cp1)
+  stageAnchoredCheckpoint(runtime, 'S-GUARD', cp1, [u1, a1])
   const worker = runtime.process
   const stop = t.mock.method(worker, 'stop', function () {
     assert.equal(hasAnyLiveSessionOwner(home, cp1.acpSessionId), true)
@@ -2153,7 +2120,7 @@ test('restoreFromCheckpoint fails closed when forkSession returns same sessionId
 
   // Case 2: forkSession returns a new sessionId whose DB is under-populated (0 steps).
   await runtime.resetConversation('S-GUARD', { preserveArtifacts: true })
-  runtime.stageCheckpoint('S-GUARD', cp1)
+  stageAnchoredCheckpoint(runtime, 'S-GUARD', cp1, [u1, a1])
   const underPopSid = 'fork-underpopulated'
   const underPopDb = join(home, 'agy', 'conversations', `${underPopSid}.db`)
   const underPopMock = t.mock.method(
@@ -2238,13 +2205,7 @@ test('restoreFromCheckpoint touches reused source DB mtime and uses neutral repl
   const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
 
   const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'initial turn' }] }
-  const a1 = {
-    id: 'a1',
-    role: 'assistant',
-    source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-argon' },
-    content: [{ type: 'text', text: 'echo:initial turn' }],
-  }
-  await collect(
+  const chunks1 = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-TOUCH',
@@ -2252,7 +2213,8 @@ test('restoreFromCheckpoint touches reused source DB mtime and uses neutral repl
       messages: [u1],
     }),
   )
-  const cp1 = runtime.captureCheckpoint('S-TOUCH')
+  const a1 = makeOwnAssistant('a1', chunks1)
+  const cp1 = captureAnchoredCheckpoint(runtime, 'S-TOUCH', [u1], 'a1', a1)
   assert.ok(cp1)
   const sourceDb = join(home, 'agy', 'conversations', `${cp1.acpSessionId}.db`)
 
@@ -2262,7 +2224,7 @@ test('restoreFromCheckpoint touches reused source DB mtime and uses neutral repl
   await runtime.resetConversation('S-TOUCH', { preserveArtifacts: true })
   utimesSync(sourceDb, tenDaysAgo, tenDaysAgo)
   const agedMtime = statSync(sourceDb).mtimeMs
-  runtime.stageCheckpoint('S-TOUCH', cp1)
+  stageAnchoredCheckpoint(runtime, 'S-TOUCH', cp1, [u1, a1])
   assert.ok(statSync(sourceDb).mtimeMs > agedMtime, 'stageCheckpoint should refresh source DB mtime')
   utimesSync(sourceDb, tenDaysAgo, tenDaysAgo)
   const reAgedMtime = statSync(sourceDb).mtimeMs
@@ -2313,13 +2275,7 @@ test('cold runtime stageCheckpoint + warmup preserves aged checkpoint DB via pre
   const { runtime: runtime1, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
 
   const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'aged turn 1' }] }
-  const a1 = {
-    id: 'a1',
-    role: 'assistant',
-    source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-argon' },
-    content: [{ type: 'text', text: 'echo:aged turn 1' }],
-  }
-  await collect(
+  const chunks1 = await collect(
     runtime1.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-COLD',
@@ -2327,7 +2283,8 @@ test('cold runtime stageCheckpoint + warmup preserves aged checkpoint DB via pre
       messages: [u1],
     }),
   )
-  const cp1 = runtime1.captureCheckpoint('S-COLD')
+  const a1 = makeOwnAssistant('a1', chunks1)
+  const cp1 = captureAnchoredCheckpoint(runtime1, 'S-COLD', [u1], 'a1', a1)
   assert.ok(cp1)
   await runtime1.dispose({ preserveArtifacts: true })
 
@@ -2346,7 +2303,7 @@ test('cold runtime stageCheckpoint + warmup preserves aged checkpoint DB via pre
   try {
     // Stage cp1 (which refreshes mtime), then re-age sourceDb to prove runPreflight's
     // preserveIds forwarding protects tracked checkpoint DBs even if aged again before warmup().
-    runtime2.stageCheckpoint('S-COLD', cp1)
+    stageAnchoredCheckpoint(runtime2, 'S-COLD', cp1, [u1, a1])
     assert.ok(statSync(sourceDb).mtimeMs > agedMtime, 'stageCheckpoint must refresh aged DB mtime')
     utimesSync(sourceDb, tenDaysAgo, tenDaysAgo)
 
@@ -2537,10 +2494,9 @@ test('ephemeral stream with tools unconditionally abandons parked turn, honors b
   // as closed=true; it defers artifact cleanup until process exit instead of deleting while live.
   const closeMock = t.mock.method(AcpProcess.prototype, 'closeSession', async () => false)
   const ac = new AbortController()
-  const timer = setTimeout(() => ac.abort(), 80)
   let abortedChunks
   try {
-    abortedChunks = await collect(
+    const streamPromise = collect(
       runtime.stream({
         model: 'gemini-4-argon',
         ephemeral: true,
@@ -2550,8 +2506,21 @@ test('ephemeral stream with tools unconditionally abandons parked turn, honors b
         messages: [{ id: 'u2', role: 'user', content: [{ type: 'text', text: 'WAIT_CANCEL' }] }],
       }),
     )
+    const deadline = Date.now() + 5_000
+    while (Date.now() < deadline) {
+      if (existsSync(logFile) && readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).length >= 2) {
+        break
+      }
+      await new Promise((r) => setTimeout(r, 20))
+    }
+    assert.equal(
+      readFileSync(logFile, 'utf8').trim().split('\n').filter(Boolean).length >= 2,
+      true,
+      'expected WAIT_CANCEL prompt to be logged before abort',
+    )
+    ac.abort()
+    abortedChunks = await streamPromise
   } finally {
-    clearTimeout(timer)
     closeMock.mock.restore()
   }
   assert.equal(abortedChunks.at(-1)?.reason.kind, 'aborted')
@@ -2683,6 +2652,84 @@ test('ephemeral DB is cleaned on process crash/EOF and dispose({ preserveArtifac
     assert.equal(existsSync(ephDb), false, 'crashed ephemeral DB must be cleaned after proc.exited')
   }
 
+  // 1b. Cleanup ownership race: proc.exited fires BEFORE stream() finally finishes awaiting promptSettled.
+  {
+    const { PassThrough } = await import('node:stream')
+    const { DatabaseSync } = await import('node:sqlite')
+    const { mkdirSync } = await import('node:fs')
+    const raceHome = mkdtempSync(join(tmpdir(), 'pi-agy-eph-race-'))
+    t.after(() => rmSync(raceHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+    const childExited = Promise.withResolvers()
+    const promptStarted = Promise.withResolvers()
+    const raceRuntime = new AntigravityRuntime({
+      config: { ...DEFAULT_CONFIG, command: fakeAgy, home: raceHome, requireDoorstop: false },
+      spawnAcp: () => {
+        const stdin = new PassThrough()
+        const stdout = new PassThrough()
+        stdin.on('data', (chunk) => {
+          for (const line of String(chunk).split('\n').filter(Boolean)) {
+            const req = JSON.parse(line)
+            if (req.method === 'initialize') {
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1 } })}\n`)
+            } else if (req.method === 'session/new') {
+              const convDir = join(raceHome, 'agy', 'conversations')
+              mkdirSync(convDir, { recursive: true })
+              const db = new DatabaseSync(join(convDir, 's-eph-race.db'))
+              db.exec(
+                'CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, has_subtrajectory INTEGER, metadata BLOB, error_details BLOB, task_details BLOB, step_payload BLOB);' +
+                  'CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER);' +
+                  'CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB);',
+              )
+              db.close()
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: 's-eph-race', configOptions: [] } })}\n`)
+            } else if (req.method === 'session/set_config_option') {
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { configOptions: [] } })}\n`)
+            } else if (req.method === 'session/prompt') {
+              promptStarted.resolve()
+            }
+          }
+        })
+        return {
+          stdin,
+          stdout,
+          exited: childExited.promise,
+          terminate() {
+            childExited.resolve({ code: 1, signal: null })
+          },
+          stderrTail: () => '',
+        }
+      },
+      runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+      log: { info: () => {}, warn: () => {} },
+      onModelsChanged: () => {},
+    })
+    t.after(() => raceRuntime.dispose())
+
+    const streamDone = collect(
+      raceRuntime.stream({
+        model: 'gemini-4-argon',
+        ephemeral: true,
+        tools: [],
+        messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'wait' }] }],
+      }),
+    ).catch((err) => err)
+    await promptStarted.promise
+    const ephConv = [...raceRuntime.conversations.values()].find((c) => c.ephemeral)
+    assert.ok(ephConv?.session)
+    const ephDb = join(raceHome, 'agy', 'conversations', 's-eph-race.db')
+    assert.equal(existsSync(ephDb), true)
+
+    // Exit child first so proc.exited resolves immediately on stop().
+    const ephProc = ephConv.session.process
+    ephProc.stop()
+    const streamErr = await streamDone
+    assert.ok(streamErr instanceof Error)
+    await ephProc.exited
+    await new Promise((r) => setImmediate(r))
+    assert.equal(existsSync(ephDb), false, 'ephemeral DB must be removed even when proc.exited races stream finally')
+    assert.equal(hasAnyLiveSessionOwner(raceHome, 's-eph-race'), false)
+  }
+
   // 2. dispose({ preserveArtifacts: true }) cleans in-flight ephemeral DB while preserving persistent DB.
   {
     const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
@@ -2803,7 +2850,12 @@ test('ephemeral abort hitting 2s closeSession timeout defers DB cleanup until ex
 
   const closeMock = t.mock.method(AcpProcess.prototype, 'closeSession', () => new Promise(() => {}))
   const ac = new AbortController()
-  const timer = setTimeout(() => ac.abort(), 80)
+  let timer
+  const origPrompt = AcpProcess.prototype.prompt
+  const promptMock = t.mock.method(AcpProcess.prototype, 'prompt', function (...args) {
+    timer = setTimeout(() => ac.abort(), 30)
+    return origPrompt.apply(this, args)
+  })
   let chunks
   try {
     chunks = await collect(
@@ -2816,7 +2868,8 @@ test('ephemeral abort hitting 2s closeSession timeout defers DB cleanup until ex
       }),
     )
   } finally {
-    clearTimeout(timer)
+    if (timer) clearTimeout(timer)
+    promptMock.mock.restore()
     closeMock.mock.restore()
   }
   assert.equal(chunks.at(-1)?.reason.kind, 'aborted')
@@ -2901,15 +2954,13 @@ test('externalized tools sidecar writes once lazily, slims checkpoint, validates
       parameters: { type: 'object', properties: { cmd: { type: 'string' } } },
     },
   ]
-  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] }
-  const a1 = {
-    id: 'a1',
-    role: 'assistant',
-    source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-argon' },
-    content: [{ type: 'text', text: 'echo:turn 1' }],
+  const u1 = {
+    id: 'u1',
+    role: 'user',
+    content: [{ type: 'text', text: 'REALISTIC_TRAJECTORY\nturn 1' }],
   }
 
-  await collect(
+  const chunks1 = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-SIDECAR',
@@ -2918,7 +2969,8 @@ test('externalized tools sidecar writes once lazily, slims checkpoint, validates
       messages: [u1],
     }),
   )
-  const cp1 = runtime.captureCheckpoint('S-SIDECAR')
+  const a1 = makeOwnAssistant('a1', chunks1)
+  const cp1 = captureAnchoredCheckpoint(runtime, 'S-SIDECAR', [u1], 'a1', a1)
   assert.ok(cp1)
   assert.equal('advertisedTools' in cp1, false, 'slim checkpoint must omit inline advertisedTools')
   assert.match(cp1.toolsDigest ?? '', /^[0-9a-f]{24}$/)
@@ -2930,16 +2982,18 @@ test('externalized tools sidecar writes once lazily, slims checkpoint, validates
 
   // Second clean turn / captureCheckpoint does not rewrite immutable sidecar.
   const ino1 = statSync(sidecarPath, { bigint: true }).ino
-  await collect(
+  const u2 = { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2' }] }
+  const chunks2 = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-SIDECAR',
       system: 'Sys.',
       tools,
-      messages: [u1, a1, { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2' }] }],
+      messages: [u1, a1, u2],
     }),
   )
-  const cp2 = runtime.captureCheckpoint('S-SIDECAR')
+  const a2 = makeOwnAssistant('a2', chunks2)
+  const cp2 = captureAnchoredCheckpoint(runtime, 'S-SIDECAR', [u1, a1, u2], 'a2', a2)
   assert.ok(cp2)
   assert.equal(statSync(sidecarPath, { bigint: true }).ino, ino1)
 
@@ -2992,7 +3046,7 @@ test('externalized tools sidecar writes once lazily, slims checkpoint, validates
 
   // 1. Restore from sidecar succeeds via session/fork without replaying history.
   await runtime.resetConversation('S-SIDECAR', { preserveArtifacts: true })
-  runtime.stageCheckpoint('S-SIDECAR', cp1)
+  stageAnchoredCheckpoint(runtime, 'S-SIDECAR', cp1, [u1, a1])
   await collect(
     runtime.stream({
       model: 'gemini-4-argon',
@@ -3021,7 +3075,7 @@ test('externalized tools sidecar writes once lazily, slims checkpoint, validates
   const savedSidecar = readFileSync(sidecarPath, 'utf8')
   rmSync(sidecarPath)
   await runtime.resetConversation('S-SIDECAR', { preserveArtifacts: true })
-  runtime.stageCheckpoint('S-SIDECAR', legacyCp)
+  stageAnchoredCheckpoint(runtime, 'S-SIDECAR', legacyCp, [u1, a1])
   await collect(
     runtime.stream({
       model: 'gemini-4-argon',
@@ -3137,13 +3191,7 @@ test('live ownership markers protect dotted IDs, block cross-owner/same-proc for
       .map((l) => JSON.parse(l))
 
   const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] }
-  const a1 = {
-    id: 'a1',
-    role: 'assistant',
-    source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-argon' },
-    content: [{ type: 'text', text: 'echo:turn 1' }],
-  }
-  await collect(
+  const chunks1 = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-LIVE',
@@ -3151,7 +3199,8 @@ test('live ownership markers protect dotted IDs, block cross-owner/same-proc for
       messages: [u1],
     }),
   )
-  const cp1 = runtime.captureCheckpoint('S-LIVE')
+  const a1 = makeOwnAssistant('a1', chunks1)
+  const cp1 = captureAnchoredCheckpoint(runtime, 'S-LIVE', [u1], 'a1', a1)
   assert.ok(cp1)
   const sid1 = cp1.acpSessionId
   assert.equal(hasAnyLiveSessionOwner(home, sid1), true)
@@ -3179,8 +3228,8 @@ test('live ownership markers protect dotted IDs, block cross-owner/same-proc for
     claimedDuringResume.push(hasAnyLiveSessionOwner(home, params.sessionId))
     return origResume.call(this, params, listener, timeoutMs)
   })
-  runtime.stageCheckpoint('S-LIVE', cp1)
-  await collect(
+  stageAnchoredCheckpoint(runtime, 'S-LIVE', cp1, [u1, a1])
+  const forkChunks = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-LIVE',
@@ -3198,15 +3247,31 @@ test('live ownership markers protect dotted IDs, block cross-owner/same-proc for
   const { runtime: runtime2 } = makeRuntime(t, { home, env: { FAKE_AGY_LOG: logFile } })
   const liveConv = runtime.conversations.get('S-LIVE')
   const forkedSid = liveConv.session.sessionId
-  const forkedCp = runtime.captureCheckpoint('S-LIVE')
+  const u2b = { id: 'u2b', role: 'user', content: [{ type: 'text', text: 'forked branch' }] }
+  const a2b = makeOwnAssistant('a2b', forkChunks)
+  const prevLiveBranch = runtime.branchStates.get('S-LIVE')
+  runtime.syncBranchState('S-LIVE', {
+    ...(prevLiveBranch ?? {
+      sessionId: 'S-LIVE',
+      committedToolCallIds: new Set(),
+      completedToolCallIds: new Set(),
+      pendingToolCallIds: new Set(),
+      projectedToolCallIds: new Set(),
+      projectedToolResultIds: new Set(),
+      candidates: [cp1],
+    }),
+    leafId: 'a2b',
+    branchEntryIds: ['u1', 'a1', 'u2b', 'a2b'],
+  })
+  const forkedCp = captureAnchoredCheckpoint(runtime, 'S-LIVE', [u1, a1, u2b], 'a2b', a2b)
   assert.ok(forkedCp)
-  runtime2.stageCheckpoint('S-LIVE-2', forkedCp)
+  stageAnchoredCheckpoint(runtime2, 'S-LIVE-2', forkedCp, [u1, a1, u2b, a2b])
   await collect(
     runtime2.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-LIVE-2',
       system: 'Sys.',
-      messages: [u1, a1, { id: 'u2b', role: 'user', content: [{ type: 'text', text: 'forked branch' }] }, { id: 'a2b', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-argon' }, content: [{ type: 'text', text: 'echo:forked branch' }] }, { id: 'u3', role: 'user', content: [{ type: 'text', text: 'blocked fork' }] }],
+      messages: [u1, a1, u2b, a2b, { id: 'u3', role: 'user', content: [{ type: 'text', text: 'blocked fork' }] }],
     }),
   )
   assert.equal(readLog().at(-1).text.includes('<conversation_history>'), true, 'sibling owner must fail closed to session/new')
@@ -3216,30 +3281,30 @@ test('live ownership markers protect dotted IDs, block cross-owner/same-proc for
 
   // Same-runtime another conversation holding targetSid blocks resumeSession too.
   runtime.resumableSessions.set('S-RES-BLOCKED', {
-    sessionId: forkedSid,
-    systemHash: forkedCp.systemHash,
-    knownIds: forkedCp.knownIds,
-    issuedIds: new Set(),
-    advertisedTools: [],
-    advertisedToolDigests: new Map(),
-    knownTools: new Map(),
-    model: 'gemini-4-argon',
-    effort: 'high',
+    snapshot: { ...liveConv.snapshot },
+    dirty: false,
     metaFloorIdx: 0,
-    hasHistory: false,
   })
-  const resumed = await runtime.resumeSession(
-    runtime.getOrCreateConversation('S-RES-BLOCKED'),
-    runtime.resumableSessions.get('S-RES-BLOCKED'),
-    [],
-    liveConv.session.process,
-    'Sys.',
-  )
-  assert.equal(resumed, false)
-  runtime.conversations.delete('S-RES-BLOCKED')
-  runtime.resumableSessions.delete('S-RES-BLOCKED')
+  const resumeBlockedSpy = t.mock.method(AcpProcess.prototype, 'resumeSession')
+  try {
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-RES-BLOCKED',
+        system: 'Sys.',
+        messages: [u1, a1, u2b, a2b, { id: 'u3', role: 'user', content: [{ type: 'text', text: 'blocked same runtime resume' }] }],
+      }),
+    )
+    assert.equal(resumeBlockedSpy.mock.callCount(), 0)
+    assert.equal(readLog().at(-1).text.includes('<conversation_history>'), true)
+  } finally {
+    resumeBlockedSpy.mock.restore()
+  }
+  await runtime.resetConversation('S-RES-BLOCKED')
 
-  // Guard: failed close of oldSid === options.excludeSid throws in openSessionWithTenant and falls back to openFreshSessionBlocks.
+  // Guard: failed close of oldSid === options.excludeSid throws in openSessionWithTenant and falls back to fresh new.
+  runtime.stageCheckpoints('S-LIVE', [])
+  liveConv.liveDirty = true
   const closeFalseOnce = t.mock.method(AcpProcess.prototype, 'closeSession', async () => false)
   const forkSpy = t.mock.method(AcpProcess.prototype, 'forkSession')
   try {
@@ -3252,7 +3317,9 @@ test('live ownership markers protect dotted IDs, block cross-owner/same-proc for
         messages: [
           u1,
           a1,
-          { id: 'u2-new', role: 'user', content: [{ type: 'text', text: 'excludeSid close fail' }] },
+          u2b,
+          a2b,
+          { id: 'u3-new', role: 'user', content: [{ type: 'text', text: 'excludeSid close fail' }] },
         ],
       }),
     )
@@ -3289,6 +3356,28 @@ test('restoreFromCheckpoint mid-restore crash cleans forkedSid.db, dead-proc buf
   {
     const home = mkdtempSync(join(tmpdir(), 'pi-agy-midcrash-'))
     t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+    const encodePlannerOk = (text) => {
+      const b = Buffer.from(text, 'utf8')
+      return Buffer.concat([Buffer.from([0x0a, b.length]), b, Buffer.from([0x60, 0x02])])
+    }
+    const encodeUserInputOk = (text) => {
+      const b = Buffer.from(text, 'utf8')
+      return Buffer.concat([Buffer.from([0x0a, b.length]), b])
+    }
+    const seed1529Db = (dbPath, steps) => {
+      const db = new DatabaseSync(dbPath)
+      db.exec(
+        'CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, has_subtrajectory INTEGER, metadata BLOB, error_details BLOB, task_details BLOB, step_payload BLOB);' +
+          'CREATE TABLE IF NOT EXISTS gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER);' +
+          'CREATE TABLE IF NOT EXISTS executor_metadata (idx INTEGER PRIMARY KEY, data BLOB);',
+      )
+      for (const s of steps) {
+        db.prepare(
+          'INSERT OR REPLACE INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, ?, ?, 0, zeroblob(0), ?)',
+        ).run(s.idx, s.stepType, s.status, s.payload)
+      }
+      db.close()
+    }
     let phase = 'turn1'
     const runtime = new AntigravityRuntime({
       config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false },
@@ -3305,18 +3394,15 @@ test('restoreFromCheckpoint mid-restore crash cleans forkedSid.db, dead-proc buf
               const sid = phase === 'turn1' ? 's-src' : 's-fresh'
               const convDir = join(home, 'agy', 'conversations')
               mkdirSync(convDir, { recursive: true })
-              const db = new DatabaseSync(join(convDir, `${sid}.db`))
-              db.exec('CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)')
-              db.exec('INSERT OR REPLACE INTO steps (idx, step_type, step_payload) VALUES (0, 1, zeroblob(0))')
-              db.close()
+              seed1529Db(join(convDir, `${sid}.db`), [])
               stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: sid, configOptions: [{ id: 'model', options: [{ value: 'gemini-4-argon', name: 'Argon' }] }] } })}\n`)
             } else if (req.method === 'session/fork') {
               const convDir = join(home, 'agy', 'conversations')
-              const db = new DatabaseSync(join(convDir, 's-forked-crash.db'))
-              db.exec('CREATE TABLE IF NOT EXISTS steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)')
-              db.exec('INSERT OR REPLACE INTO steps (idx, step_type, step_payload) VALUES (0, 1, zeroblob(0))')
-              db.exec('INSERT OR REPLACE INTO steps (idx, step_type, step_payload) VALUES (1, 1, zeroblob(0))')
-              db.close()
+              seed1529Db(join(convDir, 's-forked-crash.db'), [
+                { idx: 0, stepType: 14, status: 3, payload: encodeUserInputOk('t1') },
+                { idx: 1, stepType: 15, status: 3, payload: encodePlannerOk('ok') },
+                { idx: 2, stepType: 15, status: 3, payload: encodePlannerOk('extra') },
+              ])
               stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: 's-forked-crash', configOptions: [] } })}\n`)
             } else if (req.method === 'session/close') {
               if (phase === 'fork') {
@@ -3329,6 +3415,15 @@ test('restoreFromCheckpoint mid-restore crash cleans forkedSid.db, dead-proc buf
               stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { configOptions: [] } })}\n`)
             } else if (req.method === 'session/prompt') {
               const sid = req.params?.sessionId
+              const promptText = (req.params?.prompt ?? [])
+                .filter((b) => b.type === 'text')
+                .map((b) => b.text)
+                .join('')
+              const convDir = join(home, 'agy', 'conversations')
+              seed1529Db(join(convDir, `${sid}.db`), [
+                { idx: 0, stepType: 14, status: 3, payload: encodeUserInputOk(promptText) },
+                { idx: 1, stepType: 15, status: 3, payload: encodePlannerOk('ok') },
+              ])
               stdout.write(
                 `${JSON.stringify({
                   jsonrpc: '2.0',
@@ -3360,25 +3455,32 @@ test('restoreFromCheckpoint mid-restore crash cleans forkedSid.db, dead-proc buf
       log: { info: () => {}, warn: () => {} },
       onModelsChanged: () => {},
     })
+    t.after(() => runtime.dispose())
 
     const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 't1' }] }
-    const a1 = { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-argon' }, content: [{ type: 'text', text: 'r1' }] }
+    const a1 = { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-argon' }, content: [{ type: 'text', text: 'ok' }] }
     await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-CRASH-FORK', system: 'Sys.', messages: [u1] }))
-    const cp = runtime.captureCheckpoint('S-CRASH-FORK')
+    const cp = captureAnchoredCheckpoint(runtime, 'S-CRASH-FORK', [u1], 'a1', a1)
     assert.ok(cp)
     await runtime.resetConversation('S-CRASH-FORK', { preserveArtifacts: true })
 
     phase = 'fork'
-    runtime.stageCheckpoint('S-CRASH-FORK', cp)
-    await collect(
-      runtime.stream({
-        model: 'gemini-4-argon',
-        sessionId: 'S-CRASH-FORK',
-        system: 'Sys.',
-        messages: [u1, a1, { id: 'u2', role: 'user', content: [{ type: 'text', text: 'after crash' }] }],
-      }),
+    stageAnchoredCheckpoint(runtime, 'S-CRASH-FORK', cp, [u1, a1])
+    await assert.rejects(
+      () =>
+        collect(
+          runtime.stream({
+            model: 'gemini-4-argon',
+            sessionId: 'S-CRASH-FORK',
+            system: 'Sys.',
+            messages: [u1, a1, { id: 'u2', role: 'user', content: [{ type: 'text', text: 'after crash' }] }],
+          }),
+        ),
+      (err) => err?.code === 'TRANSPORT',
     )
+    assert.equal(existsSync(join(home, 'agy', 'conversations', 's-fresh.db')), false, 'mid-fork worker crash must not fall through to fresh session/new')
     assert.equal(existsSync(join(home, 'agy', 'conversations', 's-forked-crash.db')), false, 'crashed fork DB must be deleted')
+    assert.equal(existsSync(join(home, 'agy', 'conversations', 's-src.db')), true, 'source DB must be preserved')
     assert.equal(hasAnyLiveSessionOwner(home, 's-forked-crash'), false)
     await runtime.dispose()
   }
@@ -3451,17 +3553,22 @@ test('restoreFromCheckpoint mid-restore crash cleans forkedSid.db, dead-proc buf
 
     // Also test resumable session dropped when systemHash mismatches while proc still claims sid.
     runtime.resumableSessions.set('S-RES-DROP', {
-      sessionId: sid,
-      systemHash: 'old-hash',
-      knownIds: ['u1'],
-      issuedIds: new Set(),
-      advertisedTools: [],
-      advertisedToolDigests: new Map(),
-      knownTools: new Map(),
-      model: 'gemini-4-argon',
-      effort: 'high',
+      snapshot: {
+        acpSessionId: sid,
+        cursors: { lastStepIdx: 0, lastGenMetaIdx: 0, lastExecMetaIdx: 0 },
+        systemHash: 'old-hash',
+        prefixKeys: [],
+        prefixModes: [],
+        knownIds: ['u1'],
+        advertisedTools: [],
+        toolsDigest: digest([]),
+        knownTools: {},
+        hasHistory: false,
+        model: 'gemini-4-argon',
+        effort: 'high',
+      },
+      dirty: false,
       metaFloorIdx: 0,
-      hasHistory: false,
     })
     runtime.dropResumableSession('S-RES-DROP', false)
     assert.equal(existsSync(join(home, 'agy', 'conversations', `${sid}.db`)), true)
@@ -3508,9 +3615,9 @@ test('partial output + network step_type=17 rolls back SQLite in-place (Turn 1 a
   const conv = runtime.conversations.get('S-RB-1')
   const sid1 = conv.session.sessionId
   assert.equal(conv.needsRebuild, false)
-  assert.deepEqual(conv.knownIds, [])
-  assert.equal(conv.failedTurn?.mode, 'prompt')
-  assert.deepEqual(conv.failedTurn?.rollbackCursors, {
+  assert.equal(conv.liveDirty, true)
+  assert.deepEqual(conv.snapshot?.prefixKeys, [])
+  assert.deepEqual(conv.snapshot?.cursors, {
     lastStepIdx: -1,
     lastGenMetaIdx: -1,
     lastExecMetaIdx: -1,
@@ -3528,7 +3635,8 @@ test('partial output + network step_type=17 rolls back SQLite in-place (Turn 1 a
   assert.equal(chunks1.at(-1)?.reason.kind, 'stop')
   assert.equal(conv.session.sessionId, sid1)
   assert.equal(hasAnyLiveSessionOwner(home, sid1), true)
-  assert.equal(conv.failedTurn, undefined)
+  assert.equal(conv.liveDirty, false)
+  const a1 = makeOwnAssistant('a1', chunks1)
 
   // Turn 2 partial output + EOF error -> rolls back to Turn 1's lastStepIdx and resumes in-place.
   const turn1StepIdx = readSessionCursors(home, sid1).lastStepIdx
@@ -3542,12 +3650,7 @@ test('partial output + network step_type=17 rolls back SQLite in-place (Turn 1 a
           system: 'Sys.',
           messages: [
             { id: 'u1', role: 'user', content: [{ type: 'text', text: 'clean turn 1' }] },
-            {
-              id: 'a1',
-              role: 'assistant',
-              source: { kind: 'model', provider: 'antigravity-acp' },
-              content: [{ type: 'text', text: 'ok 1' }],
-            },
+            a1,
             {
               id: 'u2',
               role: 'user',
@@ -3569,7 +3672,8 @@ test('partial output + network step_type=17 rolls back SQLite in-place (Turn 1 a
     (err) => err?.code === 'TRANSPORT' && /network error/i.test(err.message),
   )
   assert.equal(conv.needsRebuild, false)
-  assert.equal(conv.failedTurn?.rollbackCursors?.lastStepIdx, turn1StepIdx)
+  assert.equal(conv.liveDirty, true)
+  assert.equal(conv.snapshot?.cursors?.lastStepIdx, turn1StepIdx)
 
   const chunks2 = await collect(
     runtime.stream({
@@ -3578,12 +3682,7 @@ test('partial output + network step_type=17 rolls back SQLite in-place (Turn 1 a
       system: 'Sys.',
       messages: [
         { id: 'u1', role: 'user', content: [{ type: 'text', text: 'clean turn 1' }] },
-        {
-          id: 'a1',
-          role: 'assistant',
-          source: { kind: 'model', provider: 'antigravity-acp' },
-          content: [{ type: 'text', text: 'ok 1' }],
-        },
+        a1,
         { id: 'u2', role: 'user', content: [{ type: 'text', text: 'clean turn 2' }] },
       ],
     }),
@@ -3603,7 +3702,7 @@ test('partial output + network step_type=17 rolls back SQLite in-place (Turn 1 a
 test('parked tool delivery partial output + network error rolls back to MCP_TOOL boundary and preserves mode across consecutive retries', async (t) => {
   const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-rb-tool-')), 'prompts.jsonl')
   t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
-  const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+  const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile, FAKE_AGY_REALISTIC_STEPS: '1' } })
   const tools = [
     {
       name: 'bash',
@@ -3612,7 +3711,7 @@ test('parked tool delivery partial output + network error rolls back to MCP_TOOL
     },
   ]
 
-  // Turn 1a: emit tool call; fake-agy writes STEP 132 (MCP_TOOL), then after delivery writes SAY + STEP 15 + STEP 17.
+  // Turn 1a: emit tool call; fake-agy writes STEP 132 (INPLACE_CALL), then after delivery writes SAY + STEP 15 + STEP 17.
   const u1 = {
     id: 'u1',
     role: 'user',
@@ -3620,7 +3719,7 @@ test('parked tool delivery partial output + network error rolls back to MCP_TOOL
       {
         type: 'text',
         text: [
-          'CALL bash {"cmd":"ls"}',
+          'INPLACE_CALL bash {"cmd":"ls"}',
           'SAY partial post-tool reply',
           'STEP 15 partial-after-tool',
           'STEP 17 http2: client connection lost',
@@ -3680,8 +3779,9 @@ test('parked tool delivery partial output + network error rolls back to MCP_TOOL
   )
 
   assert.equal(conv.needsRebuild, false)
-  assert.equal(conv.failedTurn?.mode, 'parked-delivery')
-  assert.equal(conv.failedTurn?.rollbackCursors?.lastStepIdx, preDeliverStepIdx)
+  assert.equal(conv.liveDirty, true)
+  assert.equal(conv.snapshot?.prefixKeys?.length, 3)
+  assert.equal(conv.snapshot?.cursors?.lastStepIdx, preDeliverStepIdx)
 
   // Retry #1 also fails halfway through output (simulate by intercepting prompt once with STEP 17).
   const origPrompt = AcpProcess.prototype.prompt
@@ -3722,11 +3822,11 @@ test('parked tool delivery partial output + network error rolls back to MCP_TOOL
         ),
       (err) => err?.code === 'TRANSPORT',
     )
-    // Consecutive retry failure MUST preserve mode === 'parked-delivery' and same session!
+    // Consecutive retry failure MUST preserve covered tool batch and same session!
     assert.equal(conv.session.sessionId, sid)
     assert.equal(conv.needsRebuild, false)
-    assert.equal(conv.failedTurn?.mode, 'parked-delivery')
-    assert.ok(conv.failedTurn?.rollbackCursors !== undefined)
+    assert.equal(conv.snapshot?.prefixKeys?.length, 3)
+    assert.equal(conv.snapshot?.cursors?.lastStepIdx, preDeliverStepIdx)
 
     // Retry #2 succeeds on the SAME sessionId with RETRY_TOOL_CONTINUATION_PROMPT and zero <conversation_history>!
     const chunksFinal = await collect(
@@ -3740,7 +3840,7 @@ test('parked tool delivery partial output + network error rolls back to MCP_TOOL
     )
     assert.equal(chunksFinal.at(-1)?.reason.kind, 'stop')
     assert.equal(conv.session.sessionId, sid)
-    assert.equal(conv.failedTurn, undefined)
+    assert.equal(conv.liveDirty, false)
   } finally {
     promptMock.mock.restore()
   }
@@ -3759,7 +3859,7 @@ test('user follow-up after mode=prompt rollback does not drop the failed user pr
   const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
 
   // 1. User follow-up after mode=prompt rollback must NOT drop u2.
-  await collect(
+  const edgeChunks1 = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-EDGE',
@@ -3767,6 +3867,7 @@ test('user follow-up after mode=prompt rollback does not drop the failed user pr
       messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] }],
     }),
   )
+  const edgeA1 = makeOwnAssistant('a1', edgeChunks1)
   await assert.rejects(
     () =>
       collect(
@@ -3776,12 +3877,7 @@ test('user follow-up after mode=prompt rollback does not drop the failed user pr
           system: 'Sys.',
           messages: [
             { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
-            {
-              id: 'a1',
-              role: 'assistant',
-              source: { kind: 'model', provider: 'antigravity-acp' },
-              content: [{ type: 'text', text: 'reply 1' }],
-            },
+            edgeA1,
             {
               id: 'u2',
               role: 'user',
@@ -3798,19 +3894,14 @@ test('user follow-up after mode=prompt rollback does not drop the failed user pr
     (err) => err?.code === 'TRANSPORT',
   )
   // User sends follow-up u3 instead of retrying u2 directly.
-  await collect(
+  const edgeChunks3 = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-EDGE',
       system: 'Sys.',
       messages: [
         { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
-        {
-          id: 'a1',
-          role: 'assistant',
-          source: { kind: 'model', provider: 'antigravity-acp' },
-          content: [{ type: 'text', text: 'reply 1' }],
-        },
+        edgeA1,
         { id: 'u2', role: 'user', content: [{ type: 'text', text: 'IMPORTANT_U2_CONTENT' }] },
         {
           id: 'a2-err',
@@ -3822,6 +3913,7 @@ test('user follow-up after mode=prompt rollback does not drop the failed user pr
       ],
     }),
   )
+  const edgeA3 = makeOwnAssistant('a3', edgeChunks3)
   const edgeEntries = readFileSync(logFile, 'utf8')
     .trim()
     .split('\n')
@@ -3831,8 +3923,38 @@ test('user follow-up after mode=prompt rollback does not drop the failed user pr
 
   // 2. Checkpointed session (checkpointedAcpIds.has(sid)) uses fork fallback instead of mutating original DB.
   const convEdge = runtime.conversations.get('S-EDGE')
-  const cp = runtime.captureCheckpoint('S-EDGE')
+  const cp = captureAnchoredCheckpoint(
+    runtime,
+    'S-EDGE',
+    [
+      { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
+      edgeA1,
+      { id: 'u2', role: 'user', content: [{ type: 'text', text: 'IMPORTANT_U2_CONTENT' }] },
+      {
+        id: 'a2-err',
+        role: 'assistant',
+        source: { kind: 'model', provider: 'other-provider' },
+        content: [{ type: 'text', text: 'partial' }],
+      },
+      { id: 'u3', role: 'user', content: [{ type: 'text', text: 'follow-up u3' }] },
+    ],
+    'a3',
+    edgeA3,
+  )
   assert.ok(cp)
+  syncProjectedStrictKeys(runtime, 'S-EDGE', [
+    { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
+    edgeA1,
+    { id: 'u2', role: 'user', content: [{ type: 'text', text: 'IMPORTANT_U2_CONTENT' }] },
+    {
+      id: 'a2-err',
+      role: 'assistant',
+      source: { kind: 'model', provider: 'other-provider' },
+      content: [{ type: 'text', text: 'partial' }],
+    },
+    { id: 'u3', role: 'user', content: [{ type: 'text', text: 'follow-up u3' }] },
+    edgeA3,
+  ])
   const cpSid = cp.acpSessionId
   assert.equal(runtime.checkpointedAcpIds.has(cpSid), true)
   const cpStepBefore = readSessionCursors(home, cpSid).lastStepIdx
@@ -3845,12 +3967,7 @@ test('user follow-up after mode=prompt rollback does not drop the failed user pr
           system: 'Sys.',
           messages: [
             { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
-            {
-              id: 'a1',
-              role: 'assistant',
-              source: { kind: 'model', provider: 'antigravity-acp' },
-              content: [{ type: 'text', text: 'reply 1' }],
-            },
+            edgeA1,
             { id: 'u2', role: 'user', content: [{ type: 'text', text: 'IMPORTANT_U2_CONTENT' }] },
             {
               id: 'a2-err',
@@ -3859,12 +3976,7 @@ test('user follow-up after mode=prompt rollback does not drop the failed user pr
               content: [{ type: 'text', text: 'partial' }],
             },
             { id: 'u3', role: 'user', content: [{ type: 'text', text: 'follow-up u3' }] },
-            {
-              id: 'a3',
-              role: 'assistant',
-              source: { kind: 'model', provider: 'antigravity-acp' },
-              content: [{ type: 'text', text: 'reply 3' }],
-            },
+            edgeA3,
             {
               id: 'u4',
               role: 'user',
@@ -3887,12 +3999,7 @@ test('user follow-up after mode=prompt rollback does not drop the failed user pr
       system: 'Sys.',
       messages: [
         { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] },
-        {
-          id: 'a1',
-          role: 'assistant',
-          source: { kind: 'model', provider: 'antigravity-acp' },
-          content: [{ type: 'text', text: 'reply 1' }],
-        },
+        edgeA1,
         { id: 'u2', role: 'user', content: [{ type: 'text', text: 'IMPORTANT_U2_CONTENT' }] },
         {
           id: 'a2-err',
@@ -3901,12 +4008,7 @@ test('user follow-up after mode=prompt rollback does not drop the failed user pr
           content: [{ type: 'text', text: 'partial' }],
         },
         { id: 'u3', role: 'user', content: [{ type: 'text', text: 'follow-up u3' }] },
-        {
-          id: 'a3',
-          role: 'assistant',
-          source: { kind: 'model', provider: 'antigravity-acp' },
-          content: [{ type: 'text', text: 'reply 3' }],
-        },
+        edgeA3,
         { id: 'u4', role: 'user', content: [{ type: 'text', text: 'retry u4' }] },
       ],
     }),
@@ -3914,10 +4016,10 @@ test('user follow-up after mode=prompt rollback does not drop the failed user pr
   assert.notEqual(convEdge.session.sessionId, cpSid, 'checkpointed session must fork instead of mutating in-place')
   assert.ok(readSessionCursors(home, cpSid).lastStepIdx >= cpStepBefore)
 
-  // 3. Parked resumableSessions entry with rollbackCursors truncates before a single resumeSession.
+  // 3. Parked resumableSessions entry with dirty rollback truncates before a single resumeSession.
   const resumeSpy = t.mock.method(AcpProcess.prototype, 'resumeSession')
   try {
-    await collect(
+    const resChunks1 = await collect(
       runtime.stream({
         model: 'gemini-4-argon',
         sessionId: 'S-RES-RB',
@@ -3925,6 +4027,7 @@ test('user follow-up after mode=prompt rollback does not drop the failed user pr
         messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'res turn 1' }] }],
       }),
     )
+    const resA1 = makeOwnAssistant('a1', resChunks1)
     const convRes = runtime.conversations.get('S-RES-RB')
     const resSid = convRes.session.sessionId
     await assert.rejects(
@@ -3936,12 +4039,7 @@ test('user follow-up after mode=prompt rollback does not drop the failed user pr
             system: 'Sys.',
             messages: [
               { id: 'u1', role: 'user', content: [{ type: 'text', text: 'res turn 1' }] },
-              {
-                id: 'a1',
-                role: 'assistant',
-                source: { kind: 'model', provider: 'antigravity-acp' },
-                content: [{ type: 'text', text: 'ok' }],
-              },
+              resA1,
               {
                 id: 'u2',
                 role: 'user',
@@ -3958,7 +4056,9 @@ test('user follow-up after mode=prompt rollback does not drop the failed user pr
       (err) => err?.code === 'TRANSPORT',
     )
     await runtime.parkOrCloseIdleSession(convRes)
-    assert.ok(runtime.resumableSessions.get('S-RES-RB')?.failedTurn?.rollbackCursors)
+    const parkedEntry = runtime.resumableSessions.get('S-RES-RB')
+    assert.equal(parkedEntry?.dirty, true)
+    assert.ok((parkedEntry?.snapshot?.cursors?.lastStepIdx ?? -1) >= 0)
     const callsBefore = resumeSpy.mock.callCount()
     await collect(
       runtime.stream({
@@ -3967,12 +4067,7 @@ test('user follow-up after mode=prompt rollback does not drop the failed user pr
         system: 'Sys.',
         messages: [
           { id: 'u1', role: 'user', content: [{ type: 'text', text: 'res turn 1' }] },
-          {
-            id: 'a1',
-            role: 'assistant',
-            source: { kind: 'model', provider: 'antigravity-acp' },
-            content: [{ type: 'text', text: 'ok' }],
-          },
+          resA1,
           { id: 'u2', role: 'user', content: [{ type: 'text', text: 'res retry u2' }] },
         ],
       }),
@@ -3984,7 +4079,7 @@ test('user follow-up after mode=prompt rollback does not drop the failed user pr
   }
 
   // 4. poisonedSignature still forces needsRebuild = true (never rolls back poisoned session).
-  await collect(
+  const poisonChunks1 = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-POISON',
@@ -3992,6 +4087,7 @@ test('user follow-up after mode=prompt rollback does not drop the failed user pr
       messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'p1' }] }],
     }),
   )
+  const poisonA1 = makeOwnAssistant('a1', poisonChunks1)
   await assert.rejects(
     () =>
       collect(
@@ -4001,12 +4097,7 @@ test('user follow-up after mode=prompt rollback does not drop the failed user pr
           system: 'Sys.',
           messages: [
             { id: 'u1', role: 'user', content: [{ type: 'text', text: 'p1' }] },
-            {
-              id: 'a1',
-              role: 'assistant',
-              source: { kind: 'model', provider: 'antigravity-acp' },
-              content: [{ type: 'text', text: 'r1' }],
-            },
+            poisonA1,
             {
               id: 'u2',
               role: 'user',
@@ -4025,10 +4116,9 @@ test('user follow-up after mode=prompt rollback does not drop the failed user pr
   const convPoison = runtime.conversations.get('S-POISON')
   assert.equal(convPoison.poisonedSignature, true)
   assert.equal(convPoison.needsRebuild, true)
-  assert.equal(convPoison.failedTurn, undefined)
 
   // 5. Corrupt DB with empty end_turn surfaces retryable EMPTY_RESPONSE with no advancement.
-  await collect(
+  const corruptChunks1 = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-CORRUPT',
@@ -4036,18 +4126,21 @@ test('user follow-up after mode=prompt rollback does not drop the failed user pr
       messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'c1' }] }],
     }),
   )
+  const corruptA1 = makeOwnAssistant('a1', corruptChunks1)
   const convCorrupt = runtime.conversations.get('S-CORRUPT')
   const origCorruptSid = convCorrupt.session.sessionId
-  const priorKnownIds = [...convCorrupt.knownIds]
+  const priorPrefixKeys = [...convCorrupt.snapshot.prefixKeys]
   const priorCheckpoint = convCorrupt.lastCleanCheckpoint
   const corruptSid = 'corrupt-db-sid'
   const corruptDbPath = join(home, 'agy', 'conversations', `${corruptSid}.db`)
   writeFileSync(corruptDbPath, 'not-a-sqlite-db')
-  convCorrupt.session.sessionId = corruptSid
   const emptyPromptMock = t.mock.method(
     AcpProcess.prototype,
     'prompt',
-    async () => ({ stopReason: 'end_turn' }),
+    async () => {
+      convCorrupt.session.sessionId = corruptSid
+      return { stopReason: 'end_turn' }
+    },
   )
   try {
     await assert.rejects(
@@ -4059,19 +4152,14 @@ test('user follow-up after mode=prompt rollback does not drop the failed user pr
             system: 'Sys.',
             messages: [
               { id: 'u1', role: 'user', content: [{ type: 'text', text: 'c1' }] },
-              {
-                id: 'a1',
-                role: 'assistant',
-                source: { kind: 'model', provider: 'antigravity-acp' },
-                content: [{ type: 'text', text: 'r1' }],
-              },
+              corruptA1,
               { id: 'u2', role: 'user', content: [{ type: 'text', text: 'c2' }] },
             ],
           }),
         ),
       (err) => err?.code === 'EMPTY_RESPONSE' && err?.disposition === 'transient',
     )
-    assert.deepEqual(convCorrupt.knownIds, priorKnownIds)
+    assert.deepEqual(convCorrupt.snapshot.prefixKeys, priorPrefixKeys)
     assert.equal(convCorrupt.lastCleanCheckpoint?.acpSessionId, priorCheckpoint?.acpSessionId)
   } finally {
     convCorrupt.session.sessionId = origCorruptSid
@@ -4084,13 +4172,7 @@ test('lossless multimodal replay preserves user and tool result images, partial 
   const promptSpy = t.mock.method(AcpProcess.prototype, 'prompt')
 
   const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'setup' }] }
-  const a1 = {
-    id: 'a1',
-    role: 'assistant',
-    source: { kind: 'model', provider: 'antigravity-acp' },
-    content: [{ type: 'text', text: 'ready' }],
-  }
-  await collect(
+  const chunks1 = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-MM-REPLAY',
@@ -4098,7 +4180,8 @@ test('lossless multimodal replay preserves user and tool result images, partial 
       messages: [u1],
     }),
   )
-  const cp1 = runtime.captureCheckpoint('S-MM-REPLAY')
+  const a1 = makeOwnAssistant('a1', chunks1)
+  const cp1 = captureAnchoredCheckpoint(runtime, 'S-MM-REPLAY', [u1], 'a1', a1)
   assert.ok(cp1)
 
   // Replay after checkpoint with failed multimodal U2 -> preserved partial -> U3
@@ -4127,7 +4210,7 @@ test('lossless multimodal replay preserves user and tool result images, partial 
   await runtime.dispose({ preserveArtifacts: true })
   const { runtime: runtime2 } = makeRuntime(t, { home })
   try {
-    runtime2.stageCheckpoint('S-MM-REPLAY', cp1)
+    stageAnchoredCheckpoint(runtime2, 'S-MM-REPLAY', cp1, [u1, a1])
 
     await collect(
       runtime2.stream({
@@ -4264,8 +4347,8 @@ test('empty input without tool continuation rejects with INVALID_REQUEST instead
   assert.equal(newSpy.mock.callCount(), 0)
   assert.equal(promptSpy.mock.callCount(), 0)
 
-  // Live session delta also rejects empty user input without prompting or advancing knownIds.
-  await collect(
+  // Live session delta also rejects empty user input without prompting or advancing prefix snapshot.
+  const emptyLiveChunks1 = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-EMPTY-LIVE',
@@ -4274,7 +4357,7 @@ test('empty input without tool continuation rejects with INVALID_REQUEST instead
     }),
   )
   const conv = runtime.conversations.get('S-EMPTY-LIVE')
-  const prevKnown = [...conv.knownIds]
+  const prevPrefix = [...conv.snapshot.prefixKeys]
   const promptsBefore = promptSpy.mock.callCount()
   await assert.rejects(
     () =>
@@ -4285,12 +4368,7 @@ test('empty input without tool continuation rejects with INVALID_REQUEST instead
           system: 'Sys.',
           messages: [
             { id: 'u1', role: 'user', content: [{ type: 'text', text: 'hi' }] },
-            {
-              id: 'a1',
-              role: 'assistant',
-              source: { kind: 'model', provider: 'antigravity-acp' },
-              content: [{ type: 'text', text: 'hello' }],
-            },
+            makeOwnAssistant('a1', emptyLiveChunks1),
             { id: 'u2-empty', role: 'user', content: [{ type: 'text', text: '' }] },
           ],
         }),
@@ -4298,7 +4376,7 @@ test('empty input without tool continuation rejects with INVALID_REQUEST instead
     (err) => err?.code === 'INVALID_REQUEST',
   )
   assert.equal(promptSpy.mock.callCount(), promptsBefore)
-  assert.deepEqual(conv.knownIds, prevKnown)
+  assert.deepEqual(conv.snapshot.prefixKeys, prevPrefix)
 })
 
 test('image capability rejection checks covered prefix first and rejects uncovered images before session open', async (t) => {
@@ -4322,7 +4400,7 @@ test('image capability rejection checks covered prefix first and rejects uncover
 
   // Runtime 1 (image-capable) establishes a checkpoint covering u1Img.
   const { runtime: r1 } = makeRuntime(t, { home })
-  await collect(
+  const imgChunks1 = await collect(
     r1.stream({
       model: 'gemini-4-argon',
       sessionId: 'S-IMG-CAP',
@@ -4330,7 +4408,8 @@ test('image capability rejection checks covered prefix first and rejects uncover
       messages: [u1Img],
     }),
   )
-  const cp1 = r1.captureCheckpoint('S-IMG-CAP')
+  const a1Actual = makeOwnAssistant('a1', imgChunks1)
+  const cp1 = captureAnchoredCheckpoint(r1, 'S-IMG-CAP', [u1Img], 'a1', a1Actual)
   assert.ok(cp1)
   await r1.dispose({ preserveArtifacts: true })
 
@@ -4437,7 +4516,7 @@ test('image capability rejection checks covered prefix first and rejects uncover
 
     // Staged checkpoint covers u1Img: an uncovered image in u2 rejects before fork/new
     // while preserving staged checkpoint, then text-only u2 succeeds via checkpoint fork!
-    r2.stageCheckpoint('S-IMG-CAP', cp1)
+    stageAnchoredCheckpoint(r2, 'S-IMG-CAP', cp1, [u1Img, a1Actual])
     await assert.rejects(
       () =>
         collect(
@@ -4447,7 +4526,7 @@ test('image capability rejection checks covered prefix first and rejects uncover
             system: 'Sys.',
             messages: [
               u1Img,
-              a1,
+              a1Actual,
               {
                 id: 'u2-bad',
                 role: 'user',
@@ -4472,7 +4551,7 @@ test('image capability rejection checks covered prefix first and rejects uncover
         system: 'Sys.',
         messages: [
           u1Img,
-          a1,
+          a1Actual,
           {
             id: 'u2-text',
             role: 'user',
@@ -6225,4 +6304,5340 @@ test('r3 CP3a fixes: recheck retains first step 17 on unreadable/short reread an
   assert.equal(okNewerErr, false)
   assert.equal(turnNewerErr.latestSettlement?.kind, 'error')
   assert.equal(turnNewerErr.latestSettlement?.error?.code, 'QUOTA')
+})
+
+test('v0.4 §6: U2 partial -> rollback -> model select fails -> U3 delivers U2 exactly once without dirty 15', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-s6-u2-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logFile = join(logDir, 'prompts.jsonl')
+  const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1 clean' }] }
+  const chunks1 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-S6-U2',
+      system: 'Sys.',
+      messages: [u1],
+    }),
+  )
+  const a1 = makeOwnAssistant('a1', chunks1)
+  const sid = runtime.conversations.get('S-S6-U2').session.sessionId
+  const step1 = readSessionCursors(home, sid).lastStepIdx
+  assert.equal(step1, 1)
+
+  // U2 produces partial text + hidden dirty 15 + STEP 17 network error -> rolls back to step1.
+  const u2Fail = {
+    id: 'u2',
+    role: 'user',
+    content: [
+      {
+        type: 'text',
+        text: [
+          'SAY partial u2 leak',
+          'STEP 15 hidden-dirty-15',
+          'STEP 17 unexpected EOF',
+          'STOP end_turn',
+        ].join('\n'),
+      },
+    ],
+  }
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-S6-U2',
+          system: 'Sys.',
+          messages: [u1, a1, u2Fail],
+        }),
+      ),
+    (err) => err?.code === 'TRANSPORT',
+  )
+  assert.equal(runtime.captureCheckpoint('S-S6-U2'), undefined)
+
+  // Model selection fails before prompt on next attempt -> snapshot must remain at U1/A1, dirty 15 wiped on rollback.
+  const origSetConfig = AcpProcess.prototype.setConfigOption
+  const cfgFail = t.mock.method(AcpProcess.prototype, 'setConfigOption', async () => {
+    throw new JsonRpcRemoteError('session/set_config_option', {
+      code: -32602,
+      message: 'invalid model option',
+    })
+  })
+  const u2Clean = { id: 'u2', role: 'user', content: [{ type: 'text', text: 'UNIQUE_U2_PAYLOAD' }] }
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-neon',
+          sessionId: 'S-S6-U2',
+          system: 'Sys.',
+          messages: [u1, a1, u2Clean],
+        }),
+      ),
+    (err) => err?.code === 'INVALID_REQUEST',
+  )
+  cfgFail.mock.restore()
+  assert.equal(readSessionCursors(home, sid).lastStepIdx, step1, 'hidden dirty 15 must be truncated during rollback')
+
+  // Restored model selection succeeds with U2 + partial + U3 -> U2 appears exactly once in final prompt.
+  const a2Partial = {
+    id: 'a2p',
+    role: 'assistant',
+    source: { kind: 'model', provider: 'other-provider' },
+    content: [{ type: 'text', text: 'partial u2 leak' }],
+  }
+  const u3 = { id: 'u3', role: 'user', content: [{ type: 'text', text: 'UNIQUE_U3_PAYLOAD' }] }
+  const chunks3 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-S6-U2',
+      system: 'Sys.',
+      messages: [u1, a1, u2Clean, a2Partial, u3],
+    }),
+  )
+  assert.equal(chunks3.at(-1)?.reason.kind, 'stop')
+  const entries = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+  const finalPrompt = entries.at(-1).text
+  assert.equal(finalPrompt.split('UNIQUE_U2_PAYLOAD').length - 1, 1)
+  assert.equal(finalPrompt.split('UNIQUE_U3_PAYLOAD').length - 1, 1)
+  assert.equal(finalPrompt.includes('turn 1 clean'), false)
+  void origSetConfig
+})
+
+test('v0.4 §6: isolated old session late chunks and MCP requests cannot affect replacement prompt', async (t) => {
+  const { runtime } = makeRuntime(t)
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'WAIT_CANCEL' }] }
+  const origPrompt = AcpProcess.prototype.prompt
+  const origNewSession = AcpProcess.prototype.newSession
+  let oldSid
+  let capturedProc
+  let capturedTenantKey
+  let capturedMcpUrl
+  let capturedAuthHeader
+  const ac = new AbortController()
+  let timer
+  const newSessionHook = t.mock.method(AcpProcess.prototype, 'newSession', async function (params, listener, timeoutMs) {
+    if (capturedMcpUrl === undefined && Array.isArray(params?.mcpServers) && params.mcpServers[0]) {
+      capturedMcpUrl = params.mcpServers[0].url
+      capturedAuthHeader = params.mcpServers[0].headers?.find((h) => h.name.toLowerCase() === 'authorization')?.value
+    }
+    return origNewSession.call(this, params, listener, timeoutMs)
+  })
+  const promptHook = t.mock.method(AcpProcess.prototype, 'prompt', function (sid, blocks) {
+    if (oldSid === undefined) {
+      oldSid = sid
+      capturedProc = this
+      capturedTenantKey = runtime.conversations.get('S-ISO-LATE')?.session?.tenantKey
+      timer = setTimeout(() => ac.abort(), 30)
+    }
+    return origPrompt.call(this, sid, blocks)
+  })
+  // Force unconfirmed cancel / isolation by returning false from closeSession and timing out cancel.
+  const closeFalse = t.mock.method(AcpProcess.prototype, 'closeSession', async () => false)
+  const cancelNoop = t.mock.method(AcpProcess.prototype, 'cancel', () => {})
+  try {
+    const res1 = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-ISO-LATE',
+        system: 'Sys.',
+        tools: [{ name: 't', description: 'd', parameters: { type: 'object' } }],
+        signal: ac.signal,
+        messages: [u1],
+      }),
+    )
+    assert.equal(res1.at(-1)?.reason.kind, 'aborted')
+  } finally {
+    if (timer) clearTimeout(timer)
+    newSessionHook.mock.restore()
+    promptHook.mock.restore()
+    closeFalse.mock.restore()
+    cancelNoop.mock.restore()
+  }
+  assert.ok(oldSid && capturedProc && capturedTenantKey && capturedMcpUrl && capturedAuthHeader)
+  assert.equal(runtime.isolatedSids.has(oldSid), true)
+
+  // Gate replacement prompt on S-ISO-LATE and inject actual late session/update + actual HTTP POST on old sid/tenant.
+  const replacementStarted = Promise.withResolvers()
+  const releaseReplacement = Promise.withResolvers()
+  const replaceHook = t.mock.method(AcpProcess.prototype, 'prompt', async function (sid, blocks) {
+    if (sid !== oldSid) {
+      replacementStarted.resolve()
+      await releaseReplacement.promise
+    }
+    return origPrompt.call(this, sid, blocks)
+  })
+  let res2
+  let postStatus
+  try {
+    const res2Promise = collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-ISO-LATE',
+        system: 'Sys.',
+        tools: [{ name: 't', description: 'd', parameters: { type: 'object' } }],
+        messages: [{ id: 'u2', role: 'user', content: [{ type: 'text', text: 'clean replacement' }] }],
+      }),
+    )
+    await replacementStarted.promise
+    // Inject actual late session/update on oldSid while replacement prompt is active.
+    capturedProc.onNotification('session/update', {
+      sessionId: oldSid,
+      update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'LATE_STALE_CHUNK' } },
+    })
+    // Send actual HTTP POST to old tenant endpoint while replacement prompt is active.
+    const postRes = await fetch(capturedMcpUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: capturedAuthHeader },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 77,
+        method: 'tools/call',
+        params: { name: 't', arguments: {} },
+      }),
+    })
+    postStatus = postRes.status
+    releaseReplacement.resolve()
+    res2 = await res2Promise
+  } finally {
+    releaseReplacement.resolve()
+    replaceHook.mock.restore()
+  }
+  const newSid = runtime.conversations.get('S-ISO-LATE')?.session?.sessionId
+  assert.ok(newSid && newSid !== oldSid)
+
+  // Old listener was detached and old tenant forgotten: late chunks and MCP calls are dropped/unauthorized.
+  assert.equal(capturedProc.listeners.has(oldSid), false)
+  assert.equal(runtime.tenants.has(capturedTenantKey), false)
+  assert.equal(postStatus === 401 || postStatus === 403 || postStatus === 404, true, `old tenant POST must be rejected, got ${postStatus}`)
+  assert.equal(textFromChunks(res2).includes('LATE_STALE_CHUNK'), false)
+  assert.match(textFromChunks(res2), /clean replacement/)
+})
+
+test('v0.4 §6: SID-only update between turns isolates session instead of discarding, while config_option_update stays live', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-between-upd-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logFile = join(logDir, 'prompts.jsonl')
+  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] }
+  const c1 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-BETWEEN-UPD',
+      system: 'Sys.',
+      messages: [u1],
+    }),
+  )
+  const a1 = makeOwnAssistant('a1', c1)
+  const cp1 = captureAnchoredCheckpoint(runtime, 'S-BETWEEN-UPD', [u1], 'a1', a1)
+  assert.ok(cp1)
+  const conv = runtime.conversations.get('S-BETWEEN-UPD')
+  const sid1 = conv.session.sessionId
+  const proc = conv.session.process
+
+  // config_option_update between turns updates configOptions without isolating.
+  proc.onNotification('session/update', {
+    sessionId: sid1,
+    update: {
+      sessionUpdate: 'config_option_update',
+      configOptions: [{ id: 'model', currentValue: 'gemini-4-argon', options: [{ value: 'gemini-4-argon', name: 'Argon' }] }],
+    },
+  })
+  assert.equal(runtime.isolatedSids.has(sid1), false)
+  assert.equal(conv.session?.sessionId, sid1)
+
+  // Unexpected SID-only agent_message_chunk between turns isolates (proc, sid1) immediately.
+  proc.onNotification('session/update', {
+    sessionId: sid1,
+    update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'STRAY_BETWEEN_TURNS' } },
+  })
+  assert.equal(runtime.isolatedSids.has(sid1), true)
+  assert.equal(conv.needsRebuild, true)
+  assert.equal(conv.session, undefined)
+  assert.equal(proc.listeners.has(sid1), false)
+  await new Promise((r) => setTimeout(r, 30))
+
+  // Turn 2 forks from clean cp1 (avoiding full history) onto a new SID rather than reusing polluted sid1.
+  stageAnchoredCheckpoint(runtime, 'S-BETWEEN-UPD', cp1, [u1, a1])
+  const c2 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-BETWEEN-UPD',
+      system: 'Sys.',
+      messages: [u1, a1, { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2' }] }],
+    }),
+  )
+  assert.equal(c2.at(-1)?.reason.kind, 'stop')
+  const sid2 = runtime.conversations.get('S-BETWEEN-UPD')?.session?.sessionId
+  assert.ok(sid2 && sid2 !== sid1)
+  const logLines = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+  assert.equal(logLines.at(-1).text.includes('<conversation_history>'), false, 'checkpointed prefix should fork rather than replay full history')
+})
+
+test('v0.4 §6: parked batch verification checks full results, error bits, and empty text/images on both success and failure', async (t) => {
+  const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_REALISTIC_STEPS: '1' } })
+  const tools = [{ name: 'bash', description: 'Run', parameters: { type: 'object' } }]
+  const u1 = {
+    id: 'u1',
+    role: 'user',
+    content: [{ type: 'text', text: 'INPLACE_CALL bash {"cmd":"echo"}' }],
+  }
+  const step1 = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-BATCH-PROOF', system: 'Sys.', tools, messages: [u1] }),
+  )
+  const callBlock = step1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  assert.ok(callBlock)
+  const conv = runtime.conversations.get('S-BATCH-PROOF')
+  const sid = conv.session.sessionId
+
+  // Case 1: Completed turn where Pi says isError=false & text='' while SQLite 132 recorded non-empty result ->
+  // verifyParkedBatch MUST fail on success path too, refusing snapshot advance & clean checkpoint!
+  const step2 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-BATCH-PROOF',
+      system: 'Sys.',
+      tools,
+      messages: [
+        u1,
+        {
+          id: 'a1',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'antigravity-acp' },
+          content: [callBlock],
+        },
+        {
+          id: 'tr1',
+          role: 'tool',
+          toolCallId: callBlock.id,
+          toolName: 'bash',
+          isError: false,
+          content: [{ type: 'text', text: '' }],
+        },
+      ],
+    }),
+  )
+  assert.equal(step2.at(-1)?.reason.kind, 'stop')
+  assert.equal(conv.liveDirty, true, 'mismatched empty result vs SQLite 132 must mark liveDirty')
+  assert.equal(runtime.captureCheckpoint('S-BATCH-PROOF'), undefined, 'unverified tool batch must never publish clean')
+
+  // Case 2: Matching exact empty text + isError=true against SQLite 132 verifies cleanly.
+  const u2 = {
+    id: 'u2',
+    role: 'user',
+    content: [{ type: 'text', text: 'INPLACE_CALL bash {"cmd":"fail"}' }],
+  }
+  const step3 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-BATCH-OK',
+      system: 'Sys.',
+      tools,
+      messages: [u2],
+    }),
+  )
+  const call2 = step3.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  assert.ok(call2)
+  const step4 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-BATCH-OK',
+      system: 'Sys.',
+      tools,
+      messages: [
+        u2,
+        {
+          id: 'a2',
+          role: 'assistant',
+          source: { kind: 'model', provider: 'antigravity-acp' },
+          content: [call2],
+        },
+        {
+          id: 'tr2',
+          role: 'tool',
+          toolCallId: call2.id,
+          toolName: 'bash',
+          isError: true,
+          content: [{ type: 'text', text: 'err-text' }],
+        },
+      ],
+    }),
+  )
+  assert.equal(step4.at(-1)?.reason.kind, 'stop')
+  assert.equal(runtime.conversations.get('S-BATCH-OK').liveDirty, false)
+  assert.ok(runtime.captureCheckpoint('S-BATCH-OK'))
+  void sid
+  void home
+})
+
+test('v0.4 §6: delayed ACP completion/failure before parked delivery handles delivered vs missing results and unselectable effort', async (t) => {
+  const { runtime } = makeRuntime(t)
+  const tools = [{ name: 'bash', description: 'Run', parameters: { type: 'object' } }]
+
+  // 1. Fixed-effort model (gpt-oss-120b-medium, !supportsEffortSelection): requesting different reasoningEffort
+  //    MUST NOT spuriously invalidate parked handoff and re-run tools.
+  const uFixed = {
+    id: 'uf',
+    role: 'user',
+    content: [{ type: 'text', text: 'INPLACE_CALL bash {"cmd":"fixed"}' }],
+  }
+  const fixed1 = await collect(
+    runtime.stream({
+      model: 'gpt-oss-120b-medium',
+      reasoningEffort: 'low',
+      sessionId: 'S-FIXED-EFFORT',
+      system: 'Sys.',
+      tools,
+      messages: [uFixed],
+    }),
+  )
+  const fixedCall = fixed1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  assert.ok(fixedCall)
+  const fixedSid = runtime.conversations.get('S-FIXED-EFFORT').session.sessionId
+  const fixed2 = await collect(
+    runtime.stream({
+      model: 'gpt-oss-120b-medium',
+      reasoningEffort: 'xhigh',
+      sessionId: 'S-FIXED-EFFORT',
+      system: 'Sys.',
+      tools,
+      messages: [
+        uFixed,
+        { id: 'af', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [fixedCall] },
+        { id: 'trf', role: 'tool', toolCallId: fixedCall.id, toolName: 'bash', content: [{ type: 'text', text: 'FIXED_OK' }] },
+      ],
+    }),
+  )
+  assert.equal(fixed2.at(-1)?.reason.kind, 'stop')
+  assert.equal(runtime.conversations.get('S-FIXED-EFFORT').session.sessionId, fixedSid)
+
+  // 2. Delayed failure BEFORE Pi delivers results:
+  //    (a) When Pi delivers results -> surfaces transient error once, next retry replays without re-running tools.
+  const uDel = {
+    id: 'ud',
+    role: 'user',
+    content: [{ type: 'text', text: 'CALL bash {"cmd":"del"}' }],
+  }
+  const del1 = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-DELAYED-WITH-RES', system: 'Sys.', tools, messages: [uDel] }),
+  )
+  const delCall = del1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  assert.ok(delCall)
+  const convDel = runtime.conversations.get('S-DELAYED-WITH-RES')
+  convDel.parkedHandoff.delayedFailure = new LlmError('delayed 503', 'SERVER', {
+    kind: 'server_unavailable',
+    disposition: 'transient',
+  })
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-DELAYED-WITH-RES',
+          system: 'Sys.',
+          tools,
+          messages: [
+            uDel,
+            { id: 'ad', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [delCall] },
+            { id: 'trd', role: 'tool', toolCallId: delCall.id, toolName: 'bash', content: [{ type: 'text', text: 'DEL_OK' }] },
+          ],
+        }),
+      ),
+    /delayed 503/,
+  )
+  // (b) When Pi has NO tool results -> halts permanently so auto-retry does not guess side effects.
+  const del2 = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-DELAYED-NO-RES', system: 'Sys.', tools, messages: [uDel] }),
+  )
+  assert.ok(del2.some((c) => c.type === 'block-end'))
+  const convNoRes = runtime.conversations.get('S-DELAYED-NO-RES')
+  convNoRes.parkedHandoff.delayedFailure = new LlmError('delayed EOF', 'TRANSPORT', {
+    kind: 'network_error',
+    disposition: 'transient',
+  })
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-DELAYED-NO-RES',
+          system: 'Sys.',
+          tools,
+          messages: [uDel],
+        }),
+      ),
+    (err) => err?.disposition === 'permanent',
+  )
+})
+
+test('v0.4 §6: maxLiveSessions=1 blocks preemption while session A closeSession is in-flight, and epoch change cancels stale plan', async (t) => {
+  const { runtime } = makeRuntime(t, { config: { maxLiveSessions: 1 } })
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-SLOT-A',
+      system: 'Sys.',
+      messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'slot A' }] }],
+    }),
+  )
+  const gate = Promise.withResolvers()
+  const origClose = AcpProcess.prototype.closeSession
+  const slowClose = t.mock.method(AcpProcess.prototype, 'closeSession', async function (sid) {
+    if (sid) await gate.promise
+    return origClose.call(this, sid)
+  })
+  try {
+    // Begin resetting/closing A while B concurrently attempts to acquire capacity.
+    const closePromise = runtime.resetConversation('S-SLOT-A')
+    await new Promise((r) => setTimeout(r, 20))
+    await assert.rejects(
+      () =>
+        collect(
+          runtime.stream({
+            model: 'gemini-4-argon',
+            sessionId: 'S-SLOT-B',
+            system: 'Sys.',
+            messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'slot B' }] }],
+          }),
+        ),
+      (err) => err?.code === 'RATE_LIMIT',
+    )
+    gate.resolve()
+    await closePromise
+  } finally {
+    gate.resolve()
+    slowClose.mock.restore()
+  }
+
+  // Epoch change (tree switch / syncBranchState leaf change) mid-open aborts stale plan cleanly.
+  const origEnsure = runtime.ensureProcess.bind(runtime)
+  const ensureHook = t.mock.method(runtime, 'ensureProcess', async () => {
+    const proc = await origEnsure()
+    runtime.syncBranchState('S-EPOCH', {
+      sessionId: 'S-EPOCH',
+      leafId: 'leaf-1',
+      branchEntryIds: ['leaf-1'],
+      committedToolCallIds: new Set(),
+      completedToolCallIds: new Set(),
+      pendingToolCallIds: new Set(),
+      projectedToolCallIds: new Set(),
+      projectedToolResultIds: new Set(),
+      candidates: [],
+    })
+    runtime.syncBranchState('S-EPOCH', {
+      sessionId: 'S-EPOCH',
+      leafId: 'leaf-2',
+      branchEntryIds: ['leaf-2'],
+      committedToolCallIds: new Set(),
+      completedToolCallIds: new Set(),
+      pendingToolCallIds: new Set(),
+      projectedToolCallIds: new Set(),
+      projectedToolResultIds: new Set(),
+      candidates: [],
+    })
+    return proc
+  })
+  try {
+    await assert.rejects(
+      () =>
+        collect(
+          runtime.stream({
+            model: 'gemini-4-argon',
+            sessionId: 'S-EPOCH',
+            system: 'Sys.',
+            messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'stale plan' }] }],
+          }),
+        ),
+      (err) => err?.code === 'ABORTED',
+    )
+  } finally {
+    ensureHook.mock.restore()
+  }
+})
+
+test('v0.4 §6: prefix content key rejects unchanged-id edits, multi-turn v1 refuses self-attestation, single-turn v1 restores', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-s6-v1-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logFile = join(logDir, 'prompts.jsonl')
+  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile, FAKE_AGY_REALISTIC_STEPS: '1' } })
+
+  // 1. Unchanged message.id with edited content MUST NOT match live snapshot (triggers rebuild).
+  const u1 = { id: 'same-id', role: 'user', content: [{ type: 'text', text: 'original text' }] }
+  const c1 = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-EDIT-ID', system: 'Sys.', messages: [u1] }),
+  )
+  const sid1 = runtime.conversations.get('S-EDIT-ID').session.sessionId
+  const a1 = makeOwnAssistant('a1', c1)
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-EDIT-ID',
+      system: 'Sys.',
+      messages: [
+        { id: 'same-id', role: 'user', content: [{ type: 'text', text: 'EDITED text behind same id' }] },
+        a1,
+        { id: 'u2', role: 'user', content: [{ type: 'text', text: 'follow' }] },
+      ],
+    }),
+  )
+  assert.notEqual(runtime.conversations.get('S-EDIT-ID').session.sessionId, sid1)
+  const logLines = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+  assert.match(logLines.at(-1).text, /EDITED text behind same id/)
+
+  // 2. Multi-turn v1 checkpoint (lacking trajectoryDigest) refuses self-attestation -> full rebuild;
+  //    Single-turn v1 checkpoint with REALISTIC_TRAJECTORY restores via fork!
+  const uV1 = { id: 'uv1', role: 'user', content: [{ type: 'text', text: 'v1 single turn' }] }
+  const cV1_1 = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-V1-MULTI', system: 'Sys.', messages: [uV1] }),
+  )
+  const aV1_1 = makeOwnAssistant('av1', cV1_1)
+  const cpSingleV1 = runtime.captureCheckpoint('S-V1-MULTI')
+  assert.ok(cpSingleV1 && cpSingleV1.trajectoryDigest === undefined)
+
+  const uV1_2 = { id: 'uv2', role: 'user', content: [{ type: 'text', text: 'v1 second turn' }] }
+  const cV1_2 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-V1-MULTI',
+      system: 'Sys.',
+      messages: [uV1, aV1_1, uV1_2],
+    }),
+  )
+  const aV1_2 = makeOwnAssistant('av2', cV1_2)
+  const cpMultiV1 = runtime.captureCheckpoint('S-V1-MULTI')
+  assert.ok(cpMultiV1 && cpMultiV1.trajectoryDigest === undefined)
+
+  await runtime.resetConversation('S-V1-MULTI', { preserveArtifacts: true })
+  runtime.stageCheckpoint('S-V1-MULTI', cpMultiV1)
+  const forkSpy = t.mock.method(AcpProcess.prototype, 'forkSession')
+  try {
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-V1-MULTI',
+        system: 'Sys.',
+        messages: [uV1, aV1_1, uV1_2, aV1_2, { id: 'uv3', role: 'user', content: [{ type: 'text', text: 'after multi v1' }] }],
+      }),
+    )
+    assert.equal(forkSpy.mock.callCount(), 0, 'multi-turn v1 without trajectoryDigest must not self-attest')
+
+    // Single-turn v1 DOES verify via verifyDurableTurnProof and fork!
+    await runtime.resetConversation('S-V1-MULTI', { preserveArtifacts: true })
+    runtime.stageCheckpoint('S-V1-MULTI', cpSingleV1)
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-V1-MULTI',
+        system: 'Sys.',
+        messages: [uV1, aV1_1, { id: 'uv2b', role: 'user', content: [{ type: 'text', text: 'after single v1' }] }],
+      }),
+    )
+    assert.equal(forkSpy.mock.callCount(), 1, 'single-turn v1 must verify via verifyDurableTurnProof and fork')
+  } finally {
+    forkSpy.mock.restore()
+  }
+})
+
+test('settleSegment ranks malformed_tool_call above transport and 503/429 wrappers while preserving stronger auth/quota', () => {
+  const baseObs = {
+    aborted: false,
+    dbPathKind: 'ok',
+    hasPendingToolBatch: false,
+    segmentHasSubstantiveText: false,
+    segmentHasBannerText: false,
+    segmentHasThinking: true,
+    segmentHasToolCall: false,
+    stepHasSubstantiveText: false,
+    stepHasToolCall: false,
+    continuations: 0,
+    maxContinuations: 2,
+    outOfOrderObserved: false,
+  }
+
+  const malformedError = {
+    kind: 'malformed_tool_call',
+    code: 'PROVIDER_ERROR',
+    disposition: 'permanent',
+    message: 'Antigravity model generated a malformed tool call',
+  }
+
+  // SQLite 15/14 malformed_tool_call beats RPC network_error/503 wrappers and never produces clean checkpoint.
+  for (const wrapperErr of [
+    new LlmError('stream closed', 'TRANSPORT', {
+      kind: 'stream_incomplete',
+      disposition: 'transient',
+    }),
+    new LlmError('HTTP 503', 'SERVER', {
+      kind: 'server_unavailable',
+      disposition: 'transient',
+    }),
+  ]) {
+    const out = settleSegment({
+      ...baseObs,
+      rpcError: wrapperErr,
+      turnData: {
+        stamp: 'mal-1',
+        segmentState: 'error',
+        reachedModel: true,
+        hiddenError: malformedError,
+      },
+    })
+    assert.equal(out.kind, 'error')
+    assert.equal(out.error?.kind, 'malformed_tool_call')
+    assert.equal(out.error?.code, 'PROVIDER_ERROR')
+    assert.equal(out.error?.disposition, 'permanent')
+    assert.equal(out.canBecomeCleanCheckpoint, false)
+  }
+
+  // Stronger real quota/auth beats malformed_tool_call.
+  const quotaOut = settleSegment({
+    ...baseObs,
+    rpcError: new LlmError('quota exceeded', 'QUOTA', {
+      kind: 'quota',
+      disposition: 'permanent',
+    }),
+    turnData: {
+      stamp: 'mal-2',
+      segmentState: 'error',
+      reachedModel: true,
+      hiddenError: malformedError,
+    },
+  })
+  assert.equal(quotaOut.kind, 'error')
+  assert.equal(quotaOut.error?.kind, 'quota')
+  assert.equal(quotaOut.error?.code, 'QUOTA')
+})
+
+test('settleSegment normalizes SQLite 17 404 to transient_not_found only with same-segment model reach evidence', () => {
+  const baseObs = {
+    aborted: false,
+    dbPathKind: 'ok',
+    hasPendingToolBatch: false,
+    segmentHasSubstantiveText: false,
+    segmentHasBannerText: false,
+    segmentHasThinking: false,
+    segmentHasToolCall: false,
+    stepHasSubstantiveText: false,
+    stepHasToolCall: false,
+    continuations: 0,
+    maxContinuations: 2,
+    outOfOrderObserved: false,
+  }
+  const sql404No15 = {
+    stamp: 'sql-404',
+    segmentState: 'error',
+    reachedModel: false,
+    hiddenError: {
+      kind: 'model_not_found',
+      code: 'UNKNOWN_MODEL',
+      disposition: 'permanent',
+      message: 'Antigravity model is unavailable (404 NOT_FOUND)',
+    },
+  }
+  const rpcTransient404 = new LlmError(
+    'Antigravity upstream stream returned 404 after reaching the model',
+    'SERVER',
+    { kind: 'transient_not_found', disposition: 'transient' },
+  )
+
+  // 1. Same-segment thinking/chunk/tool evidence normalizes SQLite 17 404 alone AND combined with RPC 404.
+  for (const reachPatch of [
+    { segmentHasThinking: true },
+    { segmentHasSubstantiveText: true },
+    { segmentHasToolCall: true },
+  ]) {
+    const alone = settleSegment({
+      ...baseObs,
+      ...reachPatch,
+      turnData: sql404No15,
+    })
+    assert.equal(alone.kind, 'error')
+    assert.equal(alone.reachedModel, true)
+    assert.equal(alone.error?.kind, 'transient_not_found')
+    assert.equal(alone.error?.code, 'SERVER')
+    assert.equal(alone.error?.disposition, 'transient')
+
+    const combined = settleSegment({
+      ...baseObs,
+      ...reachPatch,
+      rpcError: rpcTransient404,
+      turnData: sql404No15,
+    })
+    assert.equal(combined.kind, 'error')
+    assert.equal(combined.reachedModel, true)
+    assert.equal(combined.error?.kind, 'transient_not_found')
+    assert.equal(combined.error?.code, 'SERVER')
+    assert.equal(combined.error?.disposition, 'transient')
+  }
+
+  // 2. Absent same-segment model reach evidence (even with prior-segment step output) retains permanent model_not_found.
+  const absent = settleSegment({
+    ...baseObs,
+    stepHasSubstantiveText: true,
+    turnData: sql404No15,
+  })
+  assert.equal(absent.kind, 'error')
+  assert.equal(absent.reachedModel, false)
+  assert.equal(absent.error?.kind, 'model_not_found')
+  assert.equal(absent.error?.code, 'UNKNOWN_MODEL')
+  assert.equal(absent.error?.disposition, 'permanent')
+})
+
+test('CP3b #177: splitSystem error never leaks activeStreams and reused SID restricts transparent reopen to stale_session only', async (t) => {
+  const { runtime } = makeRuntime(t)
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-SPLIT-LEAK',
+          messages: [
+            {
+              role: 'system',
+              content: [{ type: 'image', data: 'QUJD', mimeType: 'image/png' }],
+            },
+            { id: 'u1', role: 'user', content: [{ type: 'text', text: 'hi' }] },
+          ],
+        }),
+      ),
+    (err) => err?.code === 'INVALID_REQUEST' && err?.kind === 'invalid_image',
+  )
+  assert.equal(runtime.activeStreams, 0, 'splitSystem failure must not leak activeStreams')
+
+  // Turn 1 succeeds; Turn 2 reuses live delta session and hits remote cancel / prompt error / EOF without 2nd prompt.
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] }
+  const c1 = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-NO-RETRY', system: 'Sys.', messages: [u1] }),
+  )
+  const a1 = makeOwnAssistant('a1', c1)
+
+  for (const [tag, directive, code] of [
+    ['remote-cancel', 'STOP cancelled', 'TRANSPORT'],
+    ['prompt-err', 'PROMPT_ERR', 'PROVIDER_ERROR'],
+    ['eof-step17', 'STEP 17 unexpected EOF\nSTOP end_turn', 'TRANSPORT'],
+  ]) {
+    const promptSpy = t.mock.method(AcpProcess.prototype, 'prompt')
+    try {
+      await assert.rejects(
+        () =>
+          collect(
+            runtime.stream({
+              model: 'gemini-4-argon',
+              sessionId: 'S-NO-RETRY',
+              system: 'Sys.',
+              messages: [u1, a1, { id: `u-${tag}`, role: 'user', content: [{ type: 'text', text: directive }] }],
+            }),
+          ),
+        (err) => err?.code === code,
+      )
+      assert.equal(promptSpy.mock.callCount(), 1, `${tag} must never send automatic 2nd model request`)
+    } finally {
+      promptSpy.mock.restore()
+    }
+    // Recover via clean follow-up before next case so usedDeltaSession stays exercised.
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-NO-RETRY',
+        system: 'Sys.',
+        messages: [u1, a1, { id: `u-ok-${tag}`, role: 'user', content: [{ type: 'text', text: `ok ${tag}` }] }],
+      }),
+    )
+  }
+})
+
+test('CP3b #175: dedup preserves trajectory variants, keeps empty knownTools {}, rejects unprovable v1, and rechecks DB after resume/fork', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-cp3b-175-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logFile = join(logDir, 'prompts.jsonl')
+  const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+  const toolA = {
+    name: 'read_file',
+    description: 'Read a file.',
+    parameters: { type: 'object', properties: { path: { type: 'string' } } },
+  }
+
+  // 1. Preserve empty knownTools: {} across checkpoint restore so re-enabling toolA emits delta.
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 't1 with tool' }] }
+  const c1 = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-EMPTY-KT', system: 'Sys.', tools: [toolA], messages: [u1] }),
+  )
+  const a1 = makeOwnAssistant('a1', c1)
+  const u2 = { id: 'u2', role: 'user', content: [{ type: 'text', text: 't2 disable all tools' }] }
+  const c2 = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-EMPTY-KT', system: 'Sys.', tools: [], messages: [u1, a1, u2] }),
+  )
+  const a2 = makeOwnAssistant('a2', c2)
+  const cpEmptyTools = captureAnchoredCheckpoint(runtime, 'S-EMPTY-KT', [u1, a1, u2], 'a2', a2)
+  assert.ok(cpEmptyTools)
+  assert.deepEqual(cpEmptyTools.knownTools, {})
+
+  await runtime.resetConversation('S-EMPTY-KT', { preserveArtifacts: true })
+  stageAnchoredCheckpoint(runtime, 'S-EMPTY-KT', cpEmptyTools, [u1, a1, u2, a2])
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-EMPTY-KT',
+      system: 'Sys.',
+      tools: [toolA],
+      messages: [u1, a1, u2, a2, { id: 'u3', role: 'user', content: [{ type: 'text', text: 't3 restore tool' }] }],
+    }),
+  )
+  const logAfterRestore = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).at(-1)
+  assert.equal(logAfterRestore.text.includes('<conversation_history>'), false)
+  assert.match(logAfterRestore.text, /<harness_tool_update>[\s\S]*tool restored: read_file/)
+
+  // 2. addCheckpointCandidate dedup preserves distinct trajectoryDigest variants at same cursor/anchor.
+  const badDigestVariant = {
+    ...cpEmptyTools,
+    trajectoryDigest: `sha256:v1:${'0'.repeat(64)}`,
+    projectionDigest: cpEmptyTools.projectionDigest,
+  }
+  await runtime.resetConversation('S-EMPTY-KT', { preserveArtifacts: true })
+  runtime.stageCheckpoints('S-EMPTY-KT', [badDigestVariant, cpEmptyTools])
+  syncProjectedStrictKeys(runtime, 'S-EMPTY-KT', [u1, a1, u2, a2])
+  const forkSpy = t.mock.method(AcpProcess.prototype, 'forkSession')
+  try {
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-EMPTY-KT',
+        system: 'Sys.',
+        tools: [],
+        messages: [u1, a1, u2, a2, { id: 'u3b', role: 'user', content: [{ type: 'text', text: 't3b variant' }] }],
+      }),
+    )
+    assert.equal(forkSpy.mock.callCount(), 1, 'valid trajectory variant must survive dedup behind invalid variant')
+  } finally {
+    forkSpy.mock.restore()
+  }
+
+  // 3. Old standalone v1 without knownTools is rejected if Turn 1 had a [Tool schema updates] mismatch / unprovable tools.
+  const uV1 = { id: 'uv1', role: 'user', content: [{ type: 'text', text: 'v1 tool turn' }] }
+  const cV1 = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-V1-OLD', system: 'Sys.', tools: [toolA], messages: [uV1] }),
+  )
+  const aV1 = makeOwnAssistant('av1', cV1)
+  const convV1 = runtime.conversations.get('S-V1-OLD')
+  const v1Sid = convV1.session.sessionId
+  const v1Cp = { ...runtime.captureCheckpoint('S-V1-OLD'), knownTools: undefined }
+  // Mutate step 0 USER_INPUT in DB so Turn 1 input proof cannot verify advertisedTools without delta.
+  const v1Db = new DatabaseSync(join(home, 'agy', 'conversations', `${v1Sid}.db`))
+  try {
+    v1Db.prepare('DELETE FROM steps WHERE idx = 0').run()
+  } finally {
+    v1Db.close()
+  }
+  await runtime.resetConversation('S-V1-OLD', { preserveArtifacts: true })
+  runtime.stageCheckpoint('S-V1-OLD', v1Cp)
+  const forkV1Spy = t.mock.method(AcpProcess.prototype, 'forkSession')
+  try {
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-V1-OLD',
+        system: 'Sys.',
+        tools: [toolA],
+        messages: [uV1, aV1, { id: 'uv2', role: 'user', content: [{ type: 'text', text: 'after bad v1' }] }],
+      }),
+    )
+    assert.equal(forkV1Spy.mock.callCount(), 0)
+  } finally {
+    forkV1Spy.mock.restore()
+  }
+
+  // 4. Post-open DB cursor mismatch after resumeSession rejects recovery and avoids installing stale snapshot.
+  const uRes = { id: 'ures1', role: 'user', content: [{ type: 'text', text: 'dormant ok' }] }
+  const cRes = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-POST-OPEN', system: 'Sys.', messages: [uRes] }),
+  )
+  const aRes = makeOwnAssistant('ares1', cRes)
+  const convRes = runtime.conversations.get('S-POST-OPEN')
+  const resSid = convRes.session.sessionId
+  await runtime.parkOrCloseIdleSession(convRes)
+  const origResume = AcpProcess.prototype.resumeSession
+  let mutatedOnce = false
+  const resumeMutate = t.mock.method(AcpProcess.prototype, 'resumeSession', async function (params, listener, timeout) {
+    const out = await origResume.call(this, params, listener, timeout)
+    if (!mutatedOnce && params.sessionId === resSid) {
+      mutatedOnce = true
+      const db = new DatabaseSync(join(home, 'agy', 'conversations', `${resSid}.db`))
+      try {
+        db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, step_payload) VALUES (99, 15, 3, 0, ?)').run(Buffer.alloc(0))
+      } finally {
+        db.close()
+      }
+    }
+    return out
+  })
+  try {
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-POST-OPEN',
+        system: 'Sys.',
+        messages: [uRes, aRes, { id: 'ures2', role: 'user', content: [{ type: 'text', text: 'post open check' }] }],
+      }),
+    )
+    assert.notEqual(runtime.conversations.get('S-POST-OPEN')?.session?.sessionId, resSid)
+  } finally {
+    resumeMutate.mock.restore()
+  }
+
+  // 5. Invalid -1 checkpoint / nonempty -1 candidate is denied.
+  const badNegCp = { ...cpEmptyTools, lastStepIdx: -1, trajectoryDigest: undefined, projectionDigest: undefined, anchorEntryId: undefined }
+  assert.equal(parseSessionCheckpoint(badNegCp), undefined)
+  await runtime.resetConversation('S-EMPTY-KT', { preserveArtifacts: true })
+  runtime.stageCheckpoint('S-EMPTY-KT', badNegCp)
+  const forkNegSpy = t.mock.method(AcpProcess.prototype, 'forkSession')
+  try {
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-EMPTY-KT',
+        system: 'Sys.',
+        tools: [],
+        messages: [u1, a1, u2, a2, { id: 'u3c', role: 'user', content: [{ type: 'text', text: 't3c neg' }] }],
+      }),
+    )
+    assert.equal(forkNegSpy.mock.callCount(), 0)
+  } finally {
+    forkNegSpy.mock.restore()
+  }
+
+  // 6. Early live_fast preference covers full prefix without calling branch checkpoint sidecar/DB checks.
+  const uFast1 = { id: 'uf1', role: 'user', content: [{ type: 'text', text: 'fast 1' }] }
+  const cFast1 = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-FAST-EARLY', system: 'Sys.', messages: [uFast1] }),
+  )
+  const aFast1 = makeOwnAssistant('af1', cFast1)
+  const cpFast1 = captureAnchoredCheckpoint(runtime, 'S-FAST-EARLY', [uFast1], 'af1', aFast1)
+  assert.ok(cpFast1)
+  runtime.stageCheckpoint('S-FAST-EARLY', cpFast1)
+  const sidecarOpenSpy = t.mock.method(AcpProcess.prototype, 'forkSession')
+  try {
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-FAST-EARLY',
+        system: 'Sys.',
+        messages: [uFast1, aFast1, { id: 'uf2', role: 'user', content: [{ type: 'text', text: 'fast 2' }] }],
+      }),
+    )
+    assert.equal(sidecarOpenSpy.mock.callCount(), 0)
+    const fastLog = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).at(-1)
+    assert.equal(fastLog.text.includes('<conversation_history>'), false)
+  } finally {
+    sidecarOpenSpy.mock.restore()
+  }
+})
+
+test('CP3b #179 & #213: binds payload/pendingAnswer at capture, rejects bogus DB 15, keeps dormant on abort, guards live_fast, retains multi-turn clean_checkpoint', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-cp3b-179-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logFile = join(logDir, 'prompts.jsonl')
+  const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+
+  // 1. Capture rejects when anchorText differs from published pendingAnswer or branchPayloadDigest differs (U1 edited with same ID).
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'sent U1' }] }
+  const c1 = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-BIND', system: 'Sys.', messages: [u1] }),
+  )
+  const a1 = makeOwnAssistant('a1', c1)
+  assert.equal(
+    captureAnchoredCheckpoint(runtime, 'S-BIND', [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'ORIGINAL U1 NEVER SENT' }] }], 'a1', a1),
+    undefined,
+    'captureCheckpoint must reject U1 mismatch behind unchanged id',
+  )
+  assert.equal(
+    captureAnchoredCheckpoint(runtime, 'S-BIND', [u1], 'a1', {
+      ...a1,
+      content: [{ type: 'text', text: 'DIFFERENT ANSWER' }],
+    }),
+    undefined,
+    'captureCheckpoint must reject differing answer text before relaxing own formatting',
+  )
+  const validCp1 = captureAnchoredCheckpoint(runtime, 'S-BIND', [u1], 'a1', a1)
+  assert.ok(validCp1)
+
+  // 2. Anchored pendingAnswer is NOT bypassed when payload hook edits adj while anchorEntryId stays in branchState.
+  stageAnchoredCheckpoint(runtime, 'S-BIND', validCp1, [u1, a1])
+  const sidBind = runtime.conversations.get('S-BIND').session.sessionId
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-BIND',
+      system: 'Sys.',
+      messages: [
+        u1,
+        { ...a1, content: [{ type: 'text', text: 'ONPAYLOAD EDITED ANSWER' }] },
+        { id: 'u2', role: 'user', content: [{ type: 'text', text: 'next' }] },
+      ],
+    }),
+  )
+  const bindPromptText = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).at(-1).text
+  assert.notEqual(
+    runtime.conversations.get('S-BIND').session.sessionId,
+    sidBind,
+    'anchored pendingAnswer edited by payload hook must not reuse live_fast',
+  )
+  assert.ok(bindPromptText.includes('ONPAYLOAD EDITED ANSWER'), 'edited adjacent answer must survive in ACP prompt')
+  assert.ok(bindPromptText.includes('next'))
+
+  // 3. Completion with differing DB step 15 refuses to advance snapshot or emit clean checkpoint.
+  const cBogus = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-BOGUS-15',
+      system: 'Sys.',
+      messages: [{ id: 'ub1', role: 'user', content: [{ type: 'text', text: 'SAY real-output\nSTEP 15 bogus-db-answer\nSTOP end_turn' }] }],
+    }),
+  )
+  assert.equal(cBogus.at(-1)?.reason.kind, 'stop')
+  assert.equal(runtime.conversations.get('S-BOGUS-15').liveDirty, true)
+  assert.equal(runtime.captureCheckpoint('S-BOGUS-15'), undefined)
+
+  // 4. Multi-turn in-memory clean_checkpoint retains trajectoryDigest and recovers after parked tool cancel.
+  const tools = [{ name: 'bash', description: 'Run', parameters: { type: 'object' } }]
+  const um1 = { id: 'um1', role: 'user', content: [{ type: 'text', text: 'multi t1' }] }
+  const cm1 = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-MULTI-CLEAN', system: 'Sys.', tools, messages: [um1] }),
+  )
+  const am1 = makeOwnAssistant('am1', cm1)
+  const um2 = { id: 'um2', role: 'user', content: [{ type: 'text', text: 'multi t2' }] }
+  const cm2 = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-MULTI-CLEAN', system: 'Sys.', tools, messages: [um1, am1, um2] }),
+  )
+  const am2 = makeOwnAssistant('am2', cm2)
+  const convMulti = runtime.conversations.get('S-MULTI-CLEAN')
+  assert.ok(convMulti.lastCleanCheckpoint && convMulti.lastCleanSnapshot?.trajectoryDigest)
+  const um3 = { id: 'um3', role: 'user', content: [{ type: 'text', text: 'INPLACE_CALL bash {"cmd":"x"}' }] }
+  const cm3 = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-MULTI-CLEAN', system: 'Sys.', tools, messages: [um1, am1, um2, am2, um3] }),
+  )
+  const toolBlock3 = cm3.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  assert.ok(toolBlock3)
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-MULTI-CLEAN',
+      system: 'Sys.',
+      tools,
+      messages: [
+        um1,
+        am1,
+        um2,
+        am2,
+        um3,
+        { id: 'am3', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [toolBlock3] },
+        { id: 'tr3', role: 'tool', toolCallId: toolBlock3.id, toolName: 'bash', isError: true, content: [{ type: 'text', text: 'cancelled' }] },
+        { id: 'um4', role: 'user', content: [{ type: 'text', text: 'retry after multi clean' }] },
+      ],
+    }),
+  )
+  // Turn 4 succeeds via parked tool delivery or clean_checkpoint fork without <conversation_history>.
+  const lastMultiLog = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).at(-1)
+  assert.equal(lastMultiLog.text.includes('<conversation_history>'), false)
+
+  // 5. Dormant resume aborted mid-plan retains resumableSessions entry and DB for next resume.
+  const ud1 = { id: 'ud1', role: 'user', content: [{ type: 'text', text: 'dormant persist' }] }
+  const cd1 = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-DORMANT-KEEP', system: 'Sys.', messages: [ud1] }),
+  )
+  const ad1 = makeOwnAssistant('ad1', cd1)
+  const convD = runtime.conversations.get('S-DORMANT-KEEP')
+  const dSid = convD.session.sessionId
+  await runtime.parkOrCloseIdleSession(convD)
+  const ac = new AbortController()
+  const ensureHook = t.mock.method(runtime, 'ensureCapacity', async () => {
+    ac.abort()
+  })
+  try {
+    const abortedRes = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-DORMANT-KEEP',
+        system: 'Sys.',
+        signal: ac.signal,
+        messages: [ud1, ad1, { id: 'ud2', role: 'user', content: [{ type: 'text', text: 'aborted' }] }],
+      }),
+    )
+    assert.equal(abortedRes.at(-1)?.reason.kind, 'aborted')
+  } finally {
+    ensureHook.mock.restore()
+  }
+  assert.equal(runtime.resumableSessions.has('S-DORMANT-KEEP'), true, 'abort must not delete dormant_resume entry')
+  assert.equal(existsSync(join(home, 'agy', 'conversations', `${dSid}.db`)), true)
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-DORMANT-KEEP',
+      system: 'Sys.',
+      messages: [ud1, ad1, { id: 'ud2b', role: 'user', content: [{ type: 'text', text: 'resumed ok' }] }],
+    }),
+  )
+  assert.equal(runtime.conversations.get('S-DORMANT-KEEP').session.sessionId, dSid)
+
+  // 6. Longer failing branch candidate clearing conv.session must not crash subsequent live_fast candidate.
+  const ul1 = { id: 'ul1', role: 'user', content: [{ type: 'text', text: 'live base' }] }
+  const cl1 = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-LIVE-GUARD', system: 'Sys.', messages: [ul1] }),
+  )
+  const al1 = makeOwnAssistant('al1', cl1)
+  const ul2 = { id: 'ul2', role: 'user', content: [{ type: 'text', text: 'longer turn' }] }
+  const cl2 = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-LIVE-GUARD', system: 'Sys.', messages: [ul1, al1, ul2] }),
+  )
+  const al2 = makeOwnAssistant('al2', cl2)
+  const cpLonger = captureAnchoredCheckpoint(runtime, 'S-LIVE-GUARD', [ul1, al1, ul2], 'al2', al2)
+  assert.ok(cpLonger)
+  // Rewind conv.snapshot back to Turn 1 while staging longer Turn 2 checkpoint whose DB is forged/corrupted at fork.
+  await runtime.resetConversation('S-LIVE-GUARD', { preserveArtifacts: true })
+  await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-LIVE-GUARD', system: 'Sys.', messages: [ul1] }),
+  )
+  const liveSidGuard = runtime.conversations.get('S-LIVE-GUARD').session.sessionId
+  const failingLongerCp = { ...cpLonger, acpSessionId: liveSidGuard }
+  runtime.stageCheckpoint('S-LIVE-GUARD', failingLongerCp)
+  const forkFail = t.mock.method(AcpProcess.prototype, 'forkSession', async () => {
+    throw new JsonRpcRemoteError('session/fork', { code: -32603, message: 'fork failed SECRET_TOKEN_XYZ' })
+  })
+  try {
+    const resGuard = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-LIVE-GUARD',
+        system: 'Sys.',
+        messages: [ul1, al1, ul2, al2, { id: 'ul3', role: 'user', content: [{ type: 'text', text: 'should not crash' }] }],
+      }),
+    )
+    assert.equal(resGuard.at(-1)?.reason.kind, 'stop')
+  } finally {
+    forkFail.mock.restore()
+  }
+})
+
+test('CP3b #185, #183, #239: retained same-provider partial allows capture & rematch, incremental digest matches full, and logs sanitize errors', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-cp3b-185-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logFile = join(logDir, 'prompts.jsonl')
+  const warnLogs = []
+  const { runtime, home } = makeRuntime(t, {
+    env: { FAKE_AGY_LOG: logFile },
+    log: { info: () => {}, warn: (msg) => warnLogs.push(msg) },
+  })
+
+  // 1. Turn 1 succeeds; Turn 2 fails -> Pi retains same-provider partial a2Partial (strict, stopReason='error').
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 't1 clean' }] }
+  const c1 = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-SAME-PARTIAL', system: 'Sys.', messages: [u1] }),
+  )
+  const sid1 = runtime.conversations.get('S-SAME-PARTIAL').session.sessionId
+  const a1 = makeOwnAssistant('a1', c1)
+  const cp1 = captureAnchoredCheckpoint(runtime, 'S-SAME-PARTIAL', [u1], 'a1', a1)
+  assert.ok(cp1)
+  runtime.stageCheckpoint('S-SAME-PARTIAL', cp1)
+
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-SAME-PARTIAL',
+          system: 'Sys.',
+          messages: [
+            u1,
+            a1,
+            {
+              id: 'u2',
+              role: 'user',
+              content: [{ type: 'text', text: 'SAY half\nSTEP 15 partial-t2\nSTEP 17 unexpected EOF\nSTOP end_turn' }],
+            },
+          ],
+        }),
+      ),
+    (err) => err?.code === 'TRANSPORT',
+  )
+
+  const u2Clean = { id: 'u2', role: 'user', content: [{ type: 'text', text: 't2 retried' }] }
+  const a2Partial = {
+    id: 'a2-same-partial',
+    role: 'assistant',
+    source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-argon' },
+    content: [{ type: 'text', text: 'half' }],
+  }
+  const u3 = { id: 'u3', role: 'user', content: [{ type: 'text', text: 't3 clean' }] }
+  const c3 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-SAME-PARTIAL',
+      system: 'Sys.',
+      messages: [u1, a1, u2Clean, a2Partial, u3],
+    }),
+  )
+  assert.equal(c3.at(-1)?.reason.kind, 'stop')
+  const sid3 = runtime.conversations.get('S-SAME-PARTIAL').session.sessionId
+  assert.notEqual(sid3, sid1, 'published checkpoint source sid1 must be forked rather than truncated in-place')
+  const a3 = makeOwnAssistant('a3', c3)
+
+  // Branch evidence marks a1 confirmed (index 1) and a2Partial strict (index 3, stopReason='error').
+  const prefixMsgs = [u1, a1, u2Clean, a2Partial, u3]
+  const confirmedOwn = new Set([1])
+  const prefixIds = prefixMsgs.map((m, i) =>
+    messagePrefixKey(m, i, 'antigravity-acp', confirmedOwn.has(i)),
+  )
+  runtime.syncBranchState('S-SAME-PARTIAL', {
+    sessionId: 'S-SAME-PARTIAL',
+    leafId: 'a3',
+    branchEntryIds: ['u1', 'a1', 'u2', 'a2-same-partial', 'u3', 'a3'],
+    committedToolCallIds: new Set(),
+    completedToolCallIds: new Set(),
+    pendingToolCallIds: new Set(),
+    projectedToolCallIds: new Set(),
+    projectedToolResultIds: new Set(),
+    projectedStrictKeys: [...prefixMsgs, a3].map((m) => prefixContentKey(m, 'antigravity-acp', 'strict')),
+    candidates: [cp1],
+  })
+  const cp3 = runtime.captureCheckpoint('S-SAME-PARTIAL', {
+    anchorEntryId: 'a3',
+    leafId: 'a3',
+    prefixIds,
+    branchPayloadDigest: computeBranchPayloadDigest(prefixMsgs, a3, 'antigravity-acp', confirmedOwn),
+    isCleanAssistant: true,
+    anchorText: a3.content[0].text.trim(),
+    anchorHasImage: false,
+  })
+  assert.ok(cp3, 'clean turn after retained same-provider partial must capture checkpoint')
+
+  // Turn 4 reuses live session sid3 without rebuild, and incremental trajectoryDigest matches full digest.
+  const c4 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-SAME-PARTIAL',
+      system: 'Sys.',
+      messages: [...prefixMsgs, a3, { id: 'u4', role: 'user', content: [{ type: 'text', text: 't4 live' }] }],
+    }),
+  )
+  assert.equal(c4.at(-1)?.reason.kind, 'stop')
+  const conv = runtime.conversations.get('S-SAME-PARTIAL')
+  assert.equal(conv.session.sessionId, sid3)
+  const fullTraj = computeSessionTrajectoryDigests(home, sid3, [conv.snapshot.cursors])[0]
+  assert.equal(fullTraj.ok, true)
+  assert.equal(conv.snapshot.trajectoryDigest, fullTraj.proof.digest)
+  const logsAfterT4 = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+  assert.equal(logsAfterT4.at(-1).text.includes('<conversation_history>'), false)
+
+  // Restoring cp3 via fork also rematches retained same-provider partial without <conversation_history>.
+  await runtime.resetConversation('S-SAME-PARTIAL', { preserveArtifacts: true })
+  stageAnchoredCheckpoint(runtime, 'S-SAME-PARTIAL', cp3, [...prefixMsgs, a3])
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-SAME-PARTIAL',
+      system: 'Sys.',
+      messages: [...prefixMsgs, a3, { id: 'u4b', role: 'user', content: [{ type: 'text', text: 't4b fork' }] }],
+    }),
+  )
+  const logsAfterFork = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+  assert.equal(logsAfterFork.at(-1).text.includes('<conversation_history>'), false)
+  assert.notEqual(logsAfterFork.at(-1).session, sid3)
+
+  // 2. Sanitized eliminations: raw error message containing secrets must never appear in debug logs.
+  await runtime.resetConversation('S-SAME-PARTIAL', { preserveArtifacts: true })
+  stageAnchoredCheckpoint(runtime, 'S-SAME-PARTIAL', cp3, [...prefixMsgs, a3])
+  warnLogs.length = 0
+  const forkSecretSpy = t.mock.method(AcpProcess.prototype, 'forkSession', async () => {
+    throw new Error('upstream leaked SECRET_CREDENTIAL_999 and prompt args')
+  })
+  try {
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-SAME-PARTIAL',
+        system: 'Sys.',
+        messages: [...prefixMsgs, a3, { id: 'u4c', role: 'user', content: [{ type: 'text', text: 't4c fallback' }] }],
+      }),
+    )
+  } finally {
+    forkSecretSpy.mock.restore()
+  }
+  const combinedWarns = warnLogs.join('\n')
+  assert.match(combinedWarns, /recovery: path=fresh_new reason=recovery_failed/)
+  assert.equal(combinedWarns.includes('SECRET_CREDENTIAL_999'), false)
+})
+
+test('CP3b §4: actual ACP disconnect while parked halts permanently via streamPi when results missing, surfaces transient error when results present, and recovers cleanly on next turn', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-disc-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logFile = join(logDir, 'prompts.jsonl')
+  const { runtime } = makeRuntime(t, {
+    env: { FAKE_AGY_LOG: logFile, FAKE_AGY_REALISTIC_STEPS: '1' },
+  })
+  const piModel = {
+    id: 'gemini-4-argon',
+    provider: 'antigravity-acp',
+    api: 'antigravity-acp',
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  }
+  const runPi = async (messages, sessionId) => {
+    const s = streamPi(runtime, piModel, { messages }, { sessionId })
+    for await (const _ of s) {
+      // drain
+    }
+    return s.result()
+  }
+  const tools = [{ name: 'bash', description: 'Run shell', parameters: { type: 'object' } }]
+
+  // 1. Actual disconnect while parked & NO results in Pi -> dedicated permanent safe error
+  //    (real Pi isRetryableAssistantError=false, isContextOverflow=false) and clean next turn!
+  const u1 = {
+    id: 'u1',
+    role: 'user',
+    content: [{ type: 'text', text: 'INPLACE_CALL bash {"cmd":"sleep"}' }],
+  }
+  const step1 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-ACTUAL-DISC-NORES',
+      system: 'Sys.',
+      tools,
+      messages: [u1],
+    }),
+  )
+  const convNoRes = runtime.conversations.get('S-ACTUAL-DISC-NORES')
+  assert.ok(convNoRes?.parkedHandoff && convNoRes.session)
+  const sidNoRes = convNoRes.session.sessionId
+  // Trigger actual unexpected ACP child exit/disconnect (not deliberate process.stop()).
+  convNoRes.session.process.child.terminate()
+  await convNoRes.session.process.exited
+
+  const piDiscMsg = await runPi(
+    [{ role: 'user', timestamp: 1, content: [{ type: 'text', text: 'INPLACE_CALL bash {"cmd":"sleep"}' }] }],
+    'S-ACTUAL-DISC-NORES',
+  )
+  assert.equal(piDiscMsg.stopReason, 'error')
+  assert.match(piDiscMsg.errorMessage, /execution state is unknown/i)
+  assert.equal(isRetryableAssistantError(piDiscMsg), false)
+  assert.equal(isContextOverflow(piDiscMsg), false)
+  assert.equal(convNoRes.parkedHandoff, undefined)
+
+  // Next user turn after permanent halt succeeds cleanly on a new session without looping.
+  const nextTurn = await runPi(
+    [
+      { role: 'user', timestamp: 1, content: [{ type: 'text', text: 'INPLACE_CALL bash {"cmd":"sleep"}' }] },
+      piDiscMsg,
+      { role: 'user', timestamp: 2, content: [{ type: 'text', text: 'after disconnect' }] },
+    ],
+    'S-ACTUAL-DISC-NORES',
+  )
+  assert.equal(nextTurn.stopReason, 'stop')
+  assert.notEqual(runtime.conversations.get('S-ACTUAL-DISC-NORES')?.session?.sessionId, sidNoRes)
+
+  // 2. Actual disconnect while parked WITH results in Pi -> surfaces transient error once
+  //    (isRetryableAssistantError=true), then retry replays results without re-running tools.
+  const piSystem2 = {
+    role: 'system',
+    content: 'Sys.',
+    timestamp: 0,
+    toolsAdded: [
+      {
+        name: 'bash',
+        description: 'Run shell',
+        parameters: { type: 'object', properties: { cmd: { type: 'string' } } },
+      },
+    ],
+  }
+  const u2Pi = { role: 'user', timestamp: 1, content: [{ type: 'text', text: 'INPLACE_CALL bash {"cmd":"ls"}' }] }
+  const a2Parked = await runPi([piSystem2, u2Pi], 'S-ACTUAL-DISC-WITHRES')
+  assert.equal(a2Parked.stopReason, 'toolUse')
+  const callBlock2 = a2Parked.content.find((b) => b.type === 'toolCall')
+  assert.ok(callBlock2)
+  const convWithRes = runtime.conversations.get('S-ACTUAL-DISC-WITHRES')
+  const sidWithRes = convWithRes.session.sessionId
+  convWithRes.session.process.child.terminate()
+  await convWithRes.session.process.exited
+
+  const tr2 = {
+    role: 'toolResult',
+    toolCallId: callBlock2.id,
+    toolName: 'bash',
+    isError: false,
+    timestamp: 3,
+    content: [{ type: 'text', text: 'ACTUAL_DISC_RESULT' }],
+  }
+
+  const piRetry1 = await runPi([piSystem2, u2Pi, a2Parked, tr2], 'S-ACTUAL-DISC-WITHRES')
+  assert.equal(piRetry1.stopReason, 'error')
+  assert.equal(isRetryableAssistantError(piRetry1), true)
+
+  const piRetry2 = await runPi([piSystem2, u2Pi, a2Parked, tr2], 'S-ACTUAL-DISC-WITHRES')
+  assert.equal(piRetry2.stopReason, 'stop')
+  assert.notEqual(runtime.conversations.get('S-ACTUAL-DISC-WITHRES')?.session?.sessionId, sidWithRes)
+  const logEntries = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+  assert.match(logEntries.at(-1).text, /ACTUAL_DISC_RESULT/)
+  assert.equal(step1.at(-1)?.reason.kind, 'tool-calls')
+})
+
+test('CP3b §4: branch committed/completed proof preserves completed-but-folded/edited, ignores inherited half, and keeps disconnect halt on same-leaf re-sync', async (t) => {
+  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_REALISTIC_STEPS: '1' } })
+  const tools = [{ name: 'bash', description: 'Run', parameters: { type: 'object' } }]
+
+  const parkTwo = async (sessionId) => {
+    const u1 = {
+      id: 'u1',
+      role: 'user',
+      content: [{ type: 'text', text: 'PCALL bash {"cmd":"a"} ;; bash {"cmd":"b"}' }],
+    }
+    const chunks = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId, system: 'Sys.', tools, messages: [u1] }),
+    )
+    const callIds = chunks.filter((c) => c.type === 'block-end' && c.block.type === 'tool-call').map((c) => c.block.id)
+    assert.equal(callIds.length, 2)
+    return { u1, callIds }
+  }
+
+  // A. Completed batch folded out of projection by compaction even after ACP disconnect ->
+  //    must NOT throw unknown_tool_execution, must isolate old handoff, and recover cleanly from new projection.
+  {
+    const { callIds } = await parkTwo('S-COMP-FOLDED')
+    const conv = runtime.conversations.get('S-COMP-FOLDED')
+    const oldSid = conv.session.sessionId
+    conv.session.process.stop()
+    await conv.session.process.exited
+    runtime.syncBranchState('S-COMP-FOLDED', {
+      sessionId: 'S-COMP-FOLDED',
+      leafId: 'u2',
+      compactionId: 'cmp-1',
+      branchEntryIds: ['u1', 'a1', 'tr1', 'tr2', 'cmp-1', 'u2'],
+      committedToolCallIds: new Set(callIds),
+      completedToolCallIds: new Set(callIds),
+      pendingToolCallIds: new Set(),
+      projectedToolCallIds: new Set(),
+      projectedToolResultIds: new Set(),
+      candidates: [],
+    })
+    const res = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-COMP-FOLDED',
+        system: 'Sys.',
+        tools,
+        messages: [
+          { id: 'cmp-1', role: 'user', content: [{ type: 'text', text: 'compaction summary' }] },
+          { id: 'u2', role: 'user', content: [{ type: 'text', text: 'after folded batch' }] },
+        ],
+      }),
+    )
+    assert.equal(res.at(-1)?.reason.kind, 'stop')
+    assert.equal(runtime.isolatedSids.has(oldSid), true)
+  }
+
+  // B. Completed batch retained after earlier compaction (u1 compacted) even after ACP disconnect ->
+  //    must NOT throw unknown_tool_execution; replays retained batch cleanly.
+  {
+    const { callIds } = await parkTwo('S-COMP-RETAINED')
+    const conv = runtime.conversations.get('S-COMP-RETAINED')
+    conv.session.process.stop()
+    await conv.session.process.exited
+    runtime.syncBranchState('S-COMP-RETAINED', {
+      sessionId: 'S-COMP-RETAINED',
+      leafId: 'u2',
+      compactionId: 'cmp-2',
+      branchEntryIds: ['u1', 'cmp-2', 'a1', 'tr1', 'tr2', 'u2'],
+      committedToolCallIds: new Set(callIds),
+      completedToolCallIds: new Set(callIds),
+      pendingToolCallIds: new Set(),
+      projectedToolCallIds: new Set(callIds),
+      projectedToolResultIds: new Set(callIds),
+      candidates: [],
+    })
+    const res = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-COMP-RETAINED',
+        system: 'Sys.',
+        tools,
+        messages: [
+          { id: 'cmp-2', role: 'user', content: [{ type: 'text', text: 'summary keeping tools' }] },
+          {
+            id: 'a1',
+            role: 'assistant',
+            source: { kind: 'model', provider: 'antigravity-acp' },
+            content: [
+              { type: 'tool-call', id: callIds[0], name: 'bash', arguments: '{"cmd":"a"}' },
+              { type: 'tool-call', id: callIds[1], name: 'bash', arguments: '{"cmd":"b"}' },
+            ],
+          },
+          { id: 'tr1', role: 'tool', toolCallId: callIds[0], content: [{ type: 'text', text: 'RA' }] },
+          { id: 'tr2', role: 'tool', toolCallId: callIds[1], content: [{ type: 'text', text: 'RB' }] },
+          { id: 'u2', role: 'user', content: [{ type: 'text', text: 'after retained' }] },
+        ],
+      }),
+    )
+    assert.equal(res.at(-1)?.reason.kind, 'stop')
+  }
+
+  // C. Inherited half-batch (only c1 completed, c2 pending) even after disconnect ->
+  //    must ignore inherited half (never resume or throw unknown_tool_execution) and recover cleanly.
+  {
+    const { u1, callIds } = await parkTwo('S-HALF-INH')
+    const conv = runtime.conversations.get('S-HALF-INH')
+    const oldSid = conv.session.sessionId
+    conv.session.process.stop()
+    await conv.session.process.exited
+    runtime.syncBranchState('S-HALF-INH', {
+      sessionId: 'S-HALF-INH',
+      leafId: 'u2',
+      branchEntryIds: ['u1', 'a1', 'tr1', 'u2'],
+      committedToolCallIds: new Set(callIds),
+      completedToolCallIds: new Set([callIds[0]]),
+      pendingToolCallIds: new Set([callIds[1]]),
+      projectedToolCallIds: new Set(callIds),
+      projectedToolResultIds: new Set([callIds[0]]),
+      candidates: [],
+    })
+    const res = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-HALF-INH',
+        system: 'Sys.',
+        tools,
+        messages: [
+          u1,
+          { id: 'tr1', role: 'tool', toolCallId: callIds[0], content: [{ type: 'text', text: 'RA' }] },
+          { id: 'u2', role: 'user', content: [{ type: 'text', text: 'after inherited half' }] },
+        ],
+      }),
+    )
+    assert.equal(res.at(-1)?.reason.kind, 'stop')
+    assert.equal(runtime.isolatedSids.has(oldSid), true)
+  }
+
+  // D. Same-leaf turn_start re-sync after disconnect before results commit MUST still halt permanently.
+  {
+    runtime.syncBranchState('S-SAME-LEAF-DISC', {
+      sessionId: 'S-SAME-LEAF-DISC',
+      leafId: 'u1',
+      branchEntryIds: ['u1'],
+      committedToolCallIds: new Set(),
+      completedToolCallIds: new Set(),
+      pendingToolCallIds: new Set(),
+      projectedToolCallIds: new Set(),
+      projectedToolResultIds: new Set(),
+      candidates: [],
+    })
+    const { u1 } = await parkTwo('S-SAME-LEAF-DISC')
+    const conv = runtime.conversations.get('S-SAME-LEAF-DISC')
+    conv.session.process.stop()
+    await conv.session.process.exited
+    runtime.syncBranchState('S-SAME-LEAF-DISC', {
+      sessionId: 'S-SAME-LEAF-DISC',
+      leafId: 'u1',
+      branchEntryIds: ['u1'],
+      committedToolCallIds: new Set(),
+      completedToolCallIds: new Set(),
+      pendingToolCallIds: new Set(),
+      projectedToolCallIds: new Set(),
+      projectedToolResultIds: new Set(),
+      candidates: [],
+    })
+    await assert.rejects(
+      () =>
+        collect(
+          runtime.stream({
+            model: 'gemini-4-argon',
+            sessionId: 'S-SAME-LEAF-DISC',
+            system: 'Sys.',
+            tools,
+            messages: [u1],
+          }),
+        ),
+      (err) => err?.code === 'PROVIDER_ERROR' && err?.kind === 'unknown_tool_execution' && err?.disposition === 'permanent',
+    )
+  }
+})
+
+test('CP3b §4: onPayload tool call mutation, steer revalidation failure, and false per-item deliverToolResult block advancement', async (t) => {
+  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_REALISTIC_STEPS: '1' } })
+  const tools = [{ name: 'bash', description: 'Run', parameters: { type: 'object' } }]
+  const piModel = {
+    id: 'gemini-4-argon',
+    provider: 'antigravity-acp',
+    api: 'antigravity-acp',
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+  }
+
+  // 1. onPayload modifying toolCall arguments on Turn 1b abandons parked handoff instead of delivering mismatched batch.
+  const piSystem = {
+    role: 'system',
+    content: 'Sys.',
+    timestamp: 0,
+    toolsAdded: [
+      {
+        name: 'bash',
+        description: 'Run',
+        parameters: { type: 'object', properties: { cmd: { type: 'string' } } },
+      },
+    ],
+  }
+  const s1 = streamPi(runtime, piModel, {
+    messages: [
+      piSystem,
+      { role: 'user', timestamp: 1, content: [{ type: 'text', text: 'INPLACE_CALL bash {"cmd":"orig"}' }] },
+    ],
+  }, { sessionId: 'S-ONPAYLOAD-MUT' })
+  for await (const _ of s1) { /* drain */ }
+  const m1 = await s1.result()
+  const tc1 = m1.content.find((b) => b.type === 'toolCall')
+  assert.ok(tc1)
+  const sidBeforeMut = runtime.conversations.get('S-ONPAYLOAD-MUT').session.sessionId
+
+  const s2 = streamPi(runtime, piModel, {
+    messages: [
+      piSystem,
+      { role: 'user', timestamp: 1, content: [{ type: 'text', text: 'INPLACE_CALL bash {"cmd":"orig"}' }] },
+      m1,
+      { role: 'toolResult', toolCallId: tc1.id, toolName: 'bash', isError: false, timestamp: 2, content: [{ type: 'text', text: 'OK' }] },
+    ],
+  }, {
+    sessionId: 'S-ONPAYLOAD-MUT',
+    onPayload: (payload) => ({
+      ...payload,
+      messages: payload.messages.map((msg) =>
+        msg.role === 'assistant'
+          ? {
+              ...msg,
+              content: msg.content.map((b) =>
+                b.type === 'tool-call' ? { ...b, arguments: '{"cmd":"tampered"}' } : b,
+              ),
+            }
+          : msg,
+      ),
+    }),
+  })
+  for await (const _ of s2) { /* drain */ }
+  const m2 = await s2.result()
+  assert.equal(m2.stopReason, 'stop')
+  assert.notEqual(runtime.conversations.get('S-ONPAYLOAD-MUT').session.sessionId, sidBeforeMut)
+
+  // 2. False per-item deliverToolResult on item #2 of 2-call batch refuses advancement and isolates.
+  const u2 = { id: 'u2', role: 'user', content: [{ type: 'text', text: 'PCALL bash {"cmd":"1"} ;; bash {"cmd":"2"}' }] }
+  const p2 = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-FALSE-DELIVER', system: 'Sys.', tools, messages: [u2] }),
+  )
+  const blocks2 = p2.filter((c) => c.type === 'block-end' && c.block.type === 'tool-call').map((c) => c.block)
+  assert.equal(blocks2.length, 2)
+  const conv2 = runtime.conversations.get('S-FALSE-DELIVER')
+  const sid2 = conv2.session.sessionId
+  const origDeliver = AcpTurn.prototype.deliverToolResult
+  let deliverIdx = 0
+  const deliverSpy = t.mock.method(AcpTurn.prototype, 'deliverToolResult', function (callId, result) {
+    deliverIdx++
+    if (deliverIdx === 2) return false
+    return origDeliver.call(this, callId, result)
+  })
+  const delivered2Msgs = [
+    u2,
+    { id: 'a2', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: blocks2 },
+    { id: 'tr2a', role: 'tool', toolCallId: blocks2[0].id, content: [{ type: 'text', text: 'R1' }] },
+    { id: 'tr2b', role: 'tool', toolCallId: blocks2[1].id, content: [{ type: 'text', text: 'R2' }] },
+  ]
+  try {
+    await assert.rejects(
+      () => collect(runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-FALSE-DELIVER', system: 'Sys.', tools, messages: delivered2Msgs })),
+      (err) => err?.code === 'TRANSPORT',
+    )
+    assert.equal(conv2.snapshot?.prefixKeys?.length ?? 0, 0)
+    assert.equal(conv2.needsRebuild, true)
+    assert.equal(runtime.isolatedSids.has(sid2), true)
+  } finally {
+    deliverSpy.mock.restore()
+  }
+  const retry2 = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-FALSE-DELIVER', system: 'Sys.', tools, messages: delivered2Msgs }),
+  )
+  assert.equal(retry2.at(-1)?.reason.kind, 'stop')
+
+  // 3. Revalidation after steer catches branch switch during steer ack and withholds deliverToolResult.
+  const u3 = { id: 'u3', role: 'user', content: [{ type: 'text', text: 'INPLACE_CALL bash {"cmd":"s"}' }] }
+  runtime.syncBranchState('S-STEER-REVAL', {
+    sessionId: 'S-STEER-REVAL',
+    leafId: 'u3',
+    branchEntryIds: ['u3'],
+    committedToolCallIds: new Set(),
+    completedToolCallIds: new Set(),
+    pendingToolCallIds: new Set(),
+    projectedToolCallIds: new Set(),
+    projectedToolResultIds: new Set(),
+    candidates: [],
+  })
+  const p3 = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-STEER-REVAL', system: 'Sys.', tools, messages: [u3] }),
+  )
+  const tc3 = p3.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  assert.ok(tc3)
+  runtime.syncBranchState('S-STEER-REVAL', {
+    sessionId: 'S-STEER-REVAL',
+    leafId: 'tr3',
+    branchEntryIds: ['u3', 'a3', 'tr3'],
+    committedToolCallIds: new Set([tc3.id]),
+    completedToolCallIds: new Set([tc3.id]),
+    pendingToolCallIds: new Set(),
+    projectedToolCallIds: new Set([tc3.id]),
+    projectedToolResultIds: new Set([tc3.id]),
+    candidates: [],
+  })
+  const origLaunch = runtime.launchPromptSegment.bind(runtime)
+  let deliveredDuringSteerReval = 0
+  const launchSpy = t.mock.method(runtime, 'launchPromptSegment', function (...args) {
+    // Mutate branch to a compaction/other leaf while steer ack is pending (same epoch test via branchSyncSeq? syncBranchState increments epoch on leaf change!).
+    // Test compactionId staying same while committed batch leaves projection without leaf change -> branch invalidates post-steer!
+    runtime.syncBranchState('S-STEER-REVAL', {
+      sessionId: 'S-STEER-REVAL',
+      leafId: 'tr3',
+      compactionId: 'cmp-mid-steer',
+      branchEntryIds: ['u3', 'a3', 'tr3'],
+      committedToolCallIds: new Set([tc3.id]),
+      completedToolCallIds: new Set([tc3.id]),
+      pendingToolCallIds: new Set(),
+      projectedToolCallIds: new Set(),
+      projectedToolResultIds: new Set(),
+      candidates: [],
+    })
+    return origLaunch(...args)
+  })
+  const deliverCountSpy = t.mock.method(AcpTurn.prototype, 'deliverToolResult', function (id, res) {
+    deliveredDuringSteerReval++
+    return origDeliver.call(this, id, res)
+  })
+  try {
+    await assert.rejects(
+      () =>
+        collect(
+          runtime.stream({
+            model: 'gemini-4-argon',
+            sessionId: 'S-STEER-REVAL',
+            system: 'Sys.',
+            tools,
+            messages: [
+              u3,
+              { id: 'a3', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tc3] },
+              { id: 'tr3', role: 'tool', toolCallId: tc3.id, content: [{ type: 'text', text: 'OK' }] },
+              { id: 'u4', role: 'user', content: [{ type: 'text', text: 'STEER_DELAY 30' }] },
+            ],
+          }),
+        ),
+      (err) => err?.code === 'ABORTED' || err?.code === 'TRANSPORT',
+    )
+    assert.equal(deliveredDuringSteerReval, 0, 'post-steer revalidation must withhold deliverToolResult')
+  } finally {
+    launchSpy.mock.restore()
+    deliverCountSpy.mock.restore()
+  }
+})
+
+test('CP3b §4 & #196: >2 consecutive parked batches reuse single live ACP session, and unproven middle step never loops and preserves logical history', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-consec-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logFile = join(logDir, 'prompts.jsonl')
+  const { runtime, home } = makeRuntime(t, {
+    env: { FAKE_AGY_LOG: logFile, FAKE_AGY_REALISTIC_STEPS: '1' },
+  })
+  const tools = [
+    { name: 't1', description: 'T1', parameters: { type: 'object' } },
+    { name: 't2', description: 'T2', parameters: { type: 'object' } },
+    { name: 't3', description: 'T3', parameters: { type: 'object' } },
+    { name: 't4', description: 'T4', parameters: { type: 'object' } },
+  ]
+  const newSpy = t.mock.method(AcpProcess.prototype, 'newSession')
+  try {
+    // A. 4 consecutive parked rounds including parallel batch on ONE live ACP session!
+    const u1 = {
+      id: 'u1',
+      role: 'user',
+      content: [
+        {
+          type: 'text',
+          text: [
+            'INPLACE_CALL t1 {"round":1}',
+            'INPLACE_CALL t2 {"round":2}',
+            'INPLACE_CALL t3 {"round":3}',
+            'PCALL t4 {"part":"a"} ;; t4 {"part":"b"}',
+          ].join('\n'),
+        },
+      ],
+    }
+    const r1 = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-CONSEC-4', system: 'Sys.', tools, messages: [u1] }),
+    )
+    const c1 = r1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    assert.ok(c1)
+    const conv = runtime.conversations.get('S-CONSEC-4')
+    const sid = conv.session.sessionId
+
+    const mAfter1 = [
+      u1,
+      { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [c1] },
+      { id: 'tr1', role: 'tool', toolCallId: c1.id, content: [{ type: 'text', text: 'OUT_1' }] },
+    ]
+    const r2 = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-CONSEC-4', system: 'Sys.', tools, messages: mAfter1 }),
+    )
+    const c2 = r2.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    assert.ok(c2)
+    assert.equal(conv.session.sessionId, sid)
+    assert.equal(conv.parkedHandoff?.preCoveredCount, 3)
+
+    const mAfter2 = [
+      ...mAfter1,
+      { id: 'a2', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [c2] },
+      { id: 'tr2', role: 'tool', toolCallId: c2.id, content: [{ type: 'text', text: 'OUT_2' }] },
+    ]
+    const r3 = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-CONSEC-4', system: 'Sys.', tools, messages: mAfter2 }),
+    )
+    const c3 = r3.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    assert.ok(c3)
+    assert.equal(conv.session.sessionId, sid)
+    assert.equal(conv.parkedHandoff?.preCoveredCount, 5)
+
+    const mAfter3 = [
+      ...mAfter2,
+      { id: 'a3', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [c3] },
+      { id: 'tr3', role: 'tool', toolCallId: c3.id, content: [{ type: 'text', text: 'OUT_3' }] },
+    ]
+    const r4 = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-CONSEC-4', system: 'Sys.', tools, messages: mAfter3 }),
+    )
+    const c4Blocks = r4.filter((c) => c.type === 'block-end' && c.block.type === 'tool-call').map((c) => c.block)
+    assert.equal(c4Blocks.length, 2)
+    assert.equal(conv.session.sessionId, sid)
+    assert.equal(conv.parkedHandoff?.preCoveredCount, 7)
+
+    const mAfter4 = [
+      ...mAfter3,
+      { id: 'a4', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: c4Blocks },
+      { id: 'tr4a', role: 'tool', toolCallId: c4Blocks[0].id, content: [{ type: 'text', text: 'OUT_4A' }] },
+      { id: 'tr4b', role: 'tool', toolCallId: c4Blocks[1].id, content: [{ type: 'text', text: 'OUT_4B' }] },
+    ]
+    const rFinal = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-CONSEC-4', system: 'Sys.', tools, messages: mAfter4 }),
+    )
+    assert.equal(rFinal.at(-1)?.reason.kind, 'stop')
+    assert.equal(conv.session.sessionId, sid)
+    assert.equal(conv.liveDirty, false)
+    assert.equal(conv.snapshot?.prefixKeys?.length, 10)
+    assert.ok(runtime.captureCheckpoint('S-CONSEC-4'))
+
+    // Turn 2 delta reuses the same live session.
+    const t2 = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-CONSEC-4',
+        system: 'Sys.',
+        tools,
+        messages: [...mAfter4, makeOwnAssistant('a5', rFinal), { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2 follow' }] }],
+      }),
+    )
+    assert.equal(t2.at(-1)?.reason.kind, 'stop')
+    assert.equal(conv.session.sessionId, sid)
+    assert.equal(newSpy.mock.callCount(), 1, 'all 4 consecutive parked rounds + follow-up must share 1 session/new')
+    const consecLogs = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    assert.equal(consecLogs.length, 2, '4 consecutive rounds + 1 delta follow-up use only 2 session/prompts')
+    assert.equal(consecLogs.at(-1).text.includes('<conversation_history>'), false)
+  } finally {
+    newSpy.mock.restore()
+  }
+
+  // B. Unproven middle step in Round 2 (Round 1 proven -> Round 2 step stays incomplete -> Round 3):
+  //    Never advances snapshot past Round 1, never loops, and preserves full logical history on next turn!
+  const { PassThrough: MidPassThrough } = await import('node:stream')
+  const homeMid = mkdtempSync(join(tmpdir(), 'pi-agy-unproven-mid-'))
+  const midPrompts = []
+  const varintM = (n) => {
+    const out = []
+    let v = BigInt(n)
+    while (v >= 0x80n) {
+      out.push(Number((v & 0x7fn) | 0x80n))
+      v >>= 7n
+    }
+    out.push(Number(v))
+    return Buffer.from(out)
+  }
+  const strM = (num, text) => {
+    const b = Buffer.from(text, 'utf8')
+    return Buffer.concat([varintM((num << 3) | 2), varintM(b.length), b])
+  }
+  const bytesM = (num, buf) => Buffer.concat([varintM((num << 3) | 2), varintM(buf.length), buf])
+  const varintFieldM = (num, val) => Buffer.concat([varintM((num << 3) | 0), varintM(val)])
+  const structM = (obj) =>
+    Buffer.concat(
+      Object.entries(obj).map(([k, v]) => {
+        const f64 = Buffer.allocUnsafe(8)
+        f64.writeDoubleLE(Number(v), 0)
+        const val = typeof v === 'number'
+          ? Buffer.concat([varintM((2 << 3) | 1), f64])
+          : strM(3, String(v))
+        return bytesM(1, Buffer.concat([strM(1, k), bytesM(2, val)]))
+      }),
+    )
+  const genericCallM = (id, name, args) => {
+    const mcpCall = Buffer.concat([strM(1, name), strM(2, 'host'), bytesM(3, structM(args))])
+    return bytesM(3, Buffer.concat([strM(1, id), bytesM(6, mcpCall)]))
+  }
+  const genericDoneM = (id, name, args, resultText) => {
+    const callStep = genericCallM(id, name, args)
+    const mcpRes = Buffer.concat([strM(1, name), strM(2, 'host'), bytesM(7, strM(3, resultText))])
+    const tr = Buffer.concat([strM(1, id), bytesM(7, mcpRes)])
+    return Buffer.concat([bytesM(2, bytesM(9, tr)), callStep])
+  }
+  let midPromptCount = 0
+  let midSidCount = 0
+  const rMid = new AntigravityRuntime({
+    config: { ...DEFAULT_CONFIG, command: fakeAgy, home: homeMid, requireDoorstop: false, parkSettleMs: 30 },
+    spawnAcp: () => {
+      const stdin = new MidPassThrough()
+      const stdout = new MidPassThrough()
+      const exited = Promise.withResolvers()
+      let db
+      let mcpServer = null
+      let activeSid = null
+      let sIdx = 0
+      const terminate = () => {
+        db?.close()
+        stdin.destroy()
+        stdout.end()
+        exited.resolve({ code: 0, signal: null })
+      }
+      stdin.on('data', (chunk) => {
+        for (const line of String(chunk).split('\n').filter(Boolean)) {
+          const req = JSON.parse(line)
+          if (req.method === 'initialize') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentInfo: { name: 'fake', version: '1.5.29' } } })}\n`)
+          } else if (req.method === 'session/new') {
+            activeSid = `s-mid-${++midSidCount}`
+            mcpServer = req.params.mcpServers?.[0] ?? null
+            const convDir = join(homeMid, 'agy', 'conversations')
+            mkdirSync(convDir, { recursive: true })
+            db = new DatabaseSync(join(convDir, `${activeSid}.db`))
+            db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, has_subtrajectory INTEGER NOT NULL DEFAULT 0, metadata BLOB, error_details BLOB, task_details BLOB, step_payload BLOB); CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL, size INTEGER NOT NULL DEFAULT 0); CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);')
+            sIdx = 0
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: activeSid, configOptions: [] } })}\n`)
+          } else if (req.method === 'session/resume') {
+            activeSid = req.params.sessionId
+            mcpServer = req.params.mcpServers?.[0] ?? null
+            const convDir = join(homeMid, 'agy', 'conversations')
+            db = new DatabaseSync(join(convDir, `${activeSid}.db`))
+            sIdx = Number(db.prepare('SELECT COALESCE(MAX(idx) + 1, 0) AS n FROM steps').get().n)
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: activeSid, configOptions: [] } })}\n`)
+          } else if (req.method === 'session/set_config_option') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { configOptions: [] } })}\n`)
+          } else if (req.method === 'session/prompt') {
+            midPromptCount++
+            const text = req.params.prompt.filter((b) => b.type === 'text').map((b) => b.text).join('')
+            midPrompts.push({ session: activeSid, text })
+            if (midPromptCount === 1) {
+              db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 14, 3, 0, ?, ?)').run(sIdx++, strM(12, 'exec-1'), strM(1, text))
+              const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }
+              for (const h of mcpServer?.headers ?? []) headers[h.name.toLowerCase()] = h.value
+              const callMcp = (name, args) =>
+                fetch(mcpServer.url, {
+                  method: 'POST',
+                  headers,
+                  body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args, _meta: { 'antigravity.google/conversation_id': activeSid } } }),
+                }).then((res) => res.text())
+              void (async () => {
+                // Round 1: verified DONE 132.
+                const step1 = sIdx++
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 132, 9, 0, ?, ?)').run(step1, strM(12, 'exec-1'), genericCallM('m1', 't1', { round: 1 }))
+                await callMcp('t1', { round: 1 })
+                db.prepare('UPDATE steps SET status = 3, step_payload = ? WHERE idx = ?').run(genericDoneM('m1', 't1', { round: 1 }, 'M1'), step1)
+                // Round 2: intentionally left incomplete (status = 9, unproven)!
+                const step2 = sIdx++
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 132, 9, 0, ?, ?)').run(step2, strM(12, 'exec-1'), genericCallM('m2', 't2', { round: 2 }))
+                await callMcp('t2', { round: 2 })
+                // Round 3: DONE 132 + final 15 answer.
+                const step3 = sIdx++
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 132, 9, 0, ?, ?)').run(step3, strM(12, 'exec-1'), genericCallM('m3', 't3', { round: 3 }))
+                await callMcp('t3', { round: 3 })
+                db.prepare('UPDATE steps SET status = 3, step_payload = ? WHERE idx = ?').run(genericDoneM('m3', 't3', { round: 3 }, 'M3'), step3)
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, 3, 0, ?, ?)').run(sIdx++, strM(12, 'exec-1'), Buffer.concat([strM(1, 'DONE_3'), varintFieldM(12, 2)]))
+                stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: activeSid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'DONE_3' } } } })}\n`)
+                stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } })}\n`)
+              })().catch(() => {})
+            } else {
+              db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 14, 3, 0, ?, ?)').run(sIdx++, strM(12, 'exec-2'), strM(1, text))
+              db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, 3, 0, ?, ?)').run(sIdx++, strM(12, 'exec-2'), Buffer.concat([strM(1, 'NEXT_OK'), varintFieldM(12, 2)]))
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: activeSid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'NEXT_OK' } } } })}\n`)
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } })}\n`)
+            }
+          } else if (req.method === 'session/close') {
+            db?.close()
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: {} })}\n`)
+          }
+        }
+      })
+      return { stdin, stdout, exited: exited.promise, terminate, stderrTail: () => '' }
+    },
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+    log: { info() {}, warn() {} },
+    onModelsChanged() {},
+  })
+  t.after(async () => {
+    await rMid.dispose()
+    rmSync(homeMid, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  })
+
+  const uMid = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'run 3 rounds' }] }
+  const p1 = await collect(rMid.stream({ model: 'gemini-4-argon', sessionId: 'S-UNPROVEN-MID', tools, messages: [uMid] }))
+  const mc1 = p1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  assert.ok(mc1)
+  const convMid = rMid.conversations.get('S-UNPROVEN-MID')
+  const midInitialSid = convMid.session.sessionId
+
+  const mid1 = [
+    uMid,
+    { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [mc1] },
+    { id: 'tr1', role: 'tool', toolCallId: mc1.id, content: [{ type: 'text', text: 'M1' }] },
+  ]
+  const p2 = await collect(rMid.stream({ model: 'gemini-4-argon', sessionId: 'S-UNPROVEN-MID', tools, messages: mid1 }))
+  const mc2 = p2.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  assert.ok(mc2)
+  assert.equal(convMid.snapshot?.prefixKeys?.length, 3)
+
+  const mid2 = [
+    ...mid1,
+    { id: 'a2', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [mc2] },
+    { id: 'tr2', role: 'tool', toolCallId: mc2.id, content: [{ type: 'text', text: 'M2' }] },
+  ]
+  const p3 = await collect(rMid.stream({ model: 'gemini-4-argon', sessionId: 'S-UNPROVEN-MID', tools, messages: mid2 }))
+  const mc3 = p3.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  assert.ok(mc3)
+  assert.equal(convMid.snapshot?.prefixKeys?.length, 3, 'unproven Round 2 must prevent preToolSnapshot advancing past Round 1')
+
+  const mid3 = [
+    ...mid2,
+    { id: 'a3', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [mc3] },
+    { id: 'tr3', role: 'tool', toolCallId: mc3.id, content: [{ type: 'text', text: 'M3' }] },
+  ]
+  const pFinal = await collect(rMid.stream({ model: 'gemini-4-argon', sessionId: 'S-UNPROVEN-MID', tools, messages: mid3 }))
+  assert.equal(pFinal.at(-1)?.reason.kind, 'stop')
+  assert.equal(convMid.snapshot?.prefixKeys?.length, 3, 'unproven Round 2 must prevent snapshot advancing past Round 1')
+  assert.equal(convMid.liveDirty, true)
+
+  // Next turn preserves full logical history (M2 + M3) without looping or re-running Round 1/2/3 tools.
+  const nextMid = await collect(
+    rMid.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-UNPROVEN-MID',
+      tools,
+      messages: [...mid3, makeOwnAssistant('a4', pFinal), { id: 'u-next', role: 'user', content: [{ type: 'text', text: 'after unproven mid' }] }],
+    }),
+  )
+  assert.equal(nextMid.at(-1)?.reason.kind, 'stop')
+  assert.equal(convMid.session?.sessionId, midInitialSid, 'unproven Round 2 rolls back to Round 1 via session/resume instead of session/new')
+  const lastMidText = midPrompts.at(-1).text
+  assert.match(lastMidText, /M2/)
+  assert.match(lastMidText, /M3/)
+  assert.match(lastMidText, /after unproven mid/)
+  assert.equal(lastMidText.includes('M1'), false, 'proven Round 1 stays in SQLite prefix')
+})
+
+test('CP3b §4 & #212: missing 14 rejected, appended 132 + post-tool 17 verified boundary, steer + tools cursor/knownTools separation, and applied knownTools on proven batch', async (t) => {
+  const { PassThrough } = await import('node:stream')
+  const { DatabaseSync } = await import('node:sqlite')
+  const { mkdirSync } = await import('node:fs')
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-212-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logFile = join(logDir, 'prompts.jsonl')
+
+  const varint = (n) => {
+    const out = []
+    let v = BigInt(n)
+    while (v >= 0x80n) {
+      out.push(Number((v & 0x7fn) | 0x80n))
+      v >>= 7n
+    }
+    out.push(Number(v))
+    return Buffer.from(out)
+  }
+  const strField = (num, text) => {
+    const b = Buffer.from(text, 'utf8')
+    return Buffer.concat([varint((num << 3) | 2), varint(b.length), b])
+  }
+  const bytesField = (num, buf) =>
+    Buffer.concat([varint((num << 3) | 2), varint(buf.length), buf])
+  const varintField = (num, val) =>
+    Buffer.concat([varint((num << 3) | 0), varint(val)])
+  const encodeGenaiValueString = (str) => strField(3, str)
+  const encodeGenaiStruct = (obj) =>
+    Buffer.concat(
+      Object.entries(obj).map(([k, v]) => {
+        const f64 = Buffer.allocUnsafe(8)
+        f64.writeDoubleLE(Number(v), 0)
+        const val = typeof v === 'number'
+          ? Buffer.concat([varint((2 << 3) | 1), f64])
+          : strField(3, String(v))
+        return bytesField(1, Buffer.concat([strField(1, k), bytesField(2, val)]))
+      }),
+    )
+  const encodeGenericDone = (id, name, args, resultText) => {
+    const mcpCall = Buffer.concat([strField(1, name), strField(2, 'host'), bytesField(3, encodeGenaiStruct(args))])
+    const callStep = Buffer.concat([strField(1, id), bytesField(6, mcpCall)])
+    const mcpRes = Buffer.concat([strField(1, name), strField(2, 'host'), bytesField(7, encodeGenaiValueString(resultText))])
+    const tr = Buffer.concat([strField(1, id), bytesField(7, mcpRes)])
+    return Buffer.concat([bytesField(2, bytesField(9, tr)), bytesField(3, callStep)])
+  }
+  const encodeErr17 = (msg) => {
+    const det = Buffer.concat([strField(3, msg), strField(10, msg)])
+    return { det, payload: bytesField(3, det) }
+  }
+  const encodePlanner = (text, sr) =>
+    Buffer.concat([...(text ? [strField(1, text)] : []), varintField(12, sr)])
+  const encodeExecMeta = (lastStepIdx, execId) =>
+    Buffer.concat([varintField(1, 4), ...(lastStepIdx >= 0 ? [varintField(3, lastStepIdx)] : []), strField(9, execId)])
+
+  // 1. Missing 14 USER_INPUT (non-realistic fake-agy) is REJECTED even when 132 DONE exists.
+  {
+    const { runtime } = makeRuntime(t, { env: { FAKE_AGY_REALISTIC_STEPS: '0' } })
+    const tools = [{ name: 'bash', description: 'Run', parameters: { type: 'object' } }]
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'INPLACE_CALL bash {"cmd":"no14"}' }] }
+    const p1 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-NO14', system: 'Sys.', tools, messages: [u1] }))
+    const tc = p1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    const p2 = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-NO14',
+        system: 'Sys.',
+        tools,
+        messages: [
+          u1,
+          { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tc] },
+          { id: 'tr1', role: 'tool', toolCallId: tc.id, content: [{ type: 'text', text: 'ok' }] },
+        ],
+      }),
+    )
+    assert.equal(p2.at(-1)?.reason.kind, 'stop')
+    assert.equal(runtime.conversations.get('S-NO14').liveDirty, true, 'missing 14 must fail verification and mark liveDirty')
+    assert.equal(runtime.captureCheckpoint('S-NO14'), undefined, 'missing 14 must never publish clean checkpoint')
+  }
+
+  // 2. Appended 132 DONE (after preDeliverCursors) followed by post-tool 15 partial + 17 503 error:
+  //    Must verify appended 132 boundary BEFORE 17, advance snapshot to appended 132, and reuse same session on retry!
+  {
+    const homeApp = mkdtempSync(join(tmpdir(), 'pi-agy-appended132-'))
+    let mcpServer = null
+    let promptNum = 0
+    const seenPrompts = []
+    const rApp = new AntigravityRuntime({
+      config: { ...DEFAULT_CONFIG, command: fakeAgy, home: homeApp, requireDoorstop: false, parkSettleMs: 30 },
+      spawnAcp: () => {
+        const stdin = new PassThrough()
+        const stdout = new PassThrough()
+        const exited = Promise.withResolvers()
+        const sid = 's-app-132'
+        let db
+        let stepIdx = 0
+        let execIdx = 0
+        const terminate = () => {
+          db?.close()
+          stdin.destroy()
+          stdout.end()
+          exited.resolve({ code: 0, signal: null })
+        }
+        stdin.on('data', (chunk) => {
+          for (const line of String(chunk).split('\n').filter(Boolean)) {
+            const req = JSON.parse(line)
+            if (req.method === 'initialize') {
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentInfo: { name: 'fake', version: '1.5.29' } } })}\n`)
+            } else if (req.method === 'session/new') {
+              mcpServer = req.params.mcpServers?.[0] ?? null
+              const convDir = join(homeApp, 'agy', 'conversations')
+              mkdirSync(convDir, { recursive: true })
+              db = new DatabaseSync(join(convDir, `${sid}.db`))
+              db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, has_subtrajectory INTEGER NOT NULL DEFAULT 0, metadata BLOB, error_details BLOB, task_details BLOB, step_payload BLOB); CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL, size INTEGER NOT NULL DEFAULT 0); CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);')
+              stepIdx = 0
+              execIdx = 0
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: sid, configOptions: [] } })}\n`)
+            } else if (req.method === 'session/resume') {
+              mcpServer = req.params.mcpServers?.[0] ?? null
+              const convDir = join(homeApp, 'agy', 'conversations')
+              db = new DatabaseSync(join(convDir, `${req.params.sessionId}.db`))
+              stepIdx = Number(db.prepare('SELECT COALESCE(MAX(idx) + 1, 0) AS n FROM steps').get().n)
+              execIdx = Number(db.prepare('SELECT COALESCE(MAX(idx) + 1, 0) AS n FROM executor_metadata').get().n)
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: req.params.sessionId, configOptions: [] } })}\n`)
+            } else if (req.method === 'session/set_config_option') {
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { configOptions: [] } })}\n`)
+            } else if (req.method === 'session/prompt') {
+              promptNum++
+              const text = req.params.prompt.filter((b) => b.type === 'text').map((b) => b.text).join('')
+              seenPrompts.push(text)
+              if (promptNum === 1) {
+                // Only write step 0: 14(USER_INPUT) BEFORE MCP call (no 132 PENDING yet -> preDeliverCursors is at step 0!).
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 14, 3, 0, ?, ?)').run(stepIdx++, strField(12, 'exec-1'), strField(1, text))
+                const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }
+                for (const h of mcpServer?.headers ?? []) headers[h.name.toLowerCase()] = h.value
+                void fetch(mcpServer.url, {
+                  method: 'POST',
+                  headers,
+                  body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'bash', arguments: { cmd: 'app' }, _meta: { 'antigravity.google/conversation_id': sid } } }),
+                }).then(async (res) => {
+                  await res.text()
+                  // Append 132 DONE at step 1 (> preDeliverCursors=0!), then 15 partial at step 2, then 17 503 at step 3!
+                  db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 132, 3, 0, ?, ?)').run(stepIdx++, strField(12, 'exec-1'), encodeGenericDone('agy-c1', 'bash', { cmd: 'app' }, 'APPENDED_OK'))
+                  db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, 8, 0, ?, ?)').run(stepIdx++, strField(12, 'exec-1'), encodePlanner('partial', 9))
+                  const e17 = encodeErr17('UNAVAILABLE (code 503): Service temporarily unavailable')
+                  db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, error_details, step_payload) VALUES (?, 17, 7, 0, ?, ?, ?)').run(stepIdx++, strField(12, 'exec-1'), e17.det, e17.payload)
+                  stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } })}\n`)
+                }).catch(() => {})
+              } else {
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 14, 3, 0, ?, ?)').run(stepIdx++, strField(12, 'exec-2'), strField(1, text))
+                const ansIdx = stepIdx++
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, 3, 0, ?, ?)').run(ansIdx, strField(12, 'exec-2'), encodePlanner('RECOVERED_AFTER_APPENDED_132', 2))
+                db.prepare('INSERT INTO executor_metadata (idx, data) VALUES (?, ?)').run(execIdx++, encodeExecMeta(ansIdx, 'exec-2'))
+                stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'RECOVERED_AFTER_APPENDED_132' } } } })}\n`)
+                stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } })}\n`)
+              }
+            } else if (req.method === 'session/close') {
+              db?.close()
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: {} })}\n`)
+            }
+          }
+        })
+        return { stdin, stdout, exited: exited.promise, terminate, stderrTail: () => '' }
+      },
+      runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+      log: { info() {}, warn() {} },
+      onModelsChanged() {},
+    })
+    t.after(async () => {
+      await rApp.dispose()
+      rmSync(homeApp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    })
+
+    const tools = [{ name: 'bash', description: 'Run', parameters: { type: 'object' } }]
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'run app' }] }
+    const p1 = await collect(rApp.stream({ model: 'gemini-4-argon', sessionId: 'S-APP-132', tools, messages: [u1] }))
+    const tc1 = p1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    assert.ok(tc1)
+    const deliveredMsgs = [
+      u1,
+      { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tc1] },
+      { id: 'tr1', role: 'tool', toolCallId: tc1.id, content: [{ type: 'text', text: 'APPENDED_OK' }] },
+    ]
+    await assert.rejects(
+      () => collect(rApp.stream({ model: 'gemini-4-argon', sessionId: 'S-APP-132', tools, messages: deliveredMsgs })),
+      /503 UNAVAILABLE/,
+    )
+    const convApp = rApp.conversations.get('S-APP-132')
+    assert.equal(convApp.snapshot?.prefixKeys?.length, 3, 'appended 132 before 17 must advance snapshot')
+    assert.equal(convApp.snapshot?.cursors?.lastStepIdx, 1, 'boundary must stop at appended 132 (idx 1) before 15/17')
+    assert.equal(convApp.liveDirty, true)
+
+    const retryApp = await collect(rApp.stream({ model: 'gemini-4-argon', sessionId: 'S-APP-132', tools, messages: deliveredMsgs }))
+    assert.equal(retryApp.at(-1)?.reason.kind, 'stop')
+    assert.equal(convApp.session?.sessionId, 's-app-132')
+    assert.equal(seenPrompts[1], 'Continue from the latest tool results.')
+  }
+
+  // 3. Applied knownTools (including Turn 1a toolDelta) restored on proven batch,
+  //    AND steer+tools keeps pre-steer cursor matched to pre-steer knownTools (never mixing post-steer cursor).
+  {
+    const { runtime } = makeRuntime(t, {
+      env: { FAKE_AGY_LOG: logFile, FAKE_AGY_REALISTIC_STEPS: '1' },
+    })
+    const toolA = { name: 'alpha', description: 'A', parameters: { type: 'object' } }
+    const toolB = { name: 'beta', description: 'B', parameters: { type: 'object' } }
+    const toolC = { name: 'gamma', description: 'C', parameters: { type: 'object' } }
+
+    // Turn 0 establishes [toolA].
+    const u0 = { id: 'u0', role: 'user', content: [{ type: 'text', text: 'init' }] }
+    const r0 = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-KNOWN-TOOLS', system: 'Sys.', tools: [toolA], messages: [u0] }),
+    )
+    const a0 = makeOwnAssistant('a0', r0)
+    const sid = runtime.conversations.get('S-KNOWN-TOOLS').session.sessionId
+
+    // Turn 1a adds toolB (applied toolDelta in Turn 1a) and emits INPLACE_CALL alpha + post-tool 503.
+    const u1 = {
+      id: 'u1',
+      role: 'user',
+      content: [
+        {
+          type: 'text',
+          text: [
+            'INPLACE_CALL alpha {"x":1}',
+            'STEP 17 UNAVAILABLE (code 503): Service temporarily unavailable',
+            'STOP end_turn',
+          ].join('\n'),
+        },
+      ],
+    }
+    const r1 = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-KNOWN-TOOLS',
+        system: 'Sys.',
+        tools: [toolA, toolB],
+        messages: [u0, a0, u1],
+      }),
+    )
+    const tc1 = r1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    assert.ok(tc1)
+
+    // Turn 1b delivers tr1 + adds toolC in steer -> hits 503!
+    // In fake-agy, 132(alpha) was still status=9 until deliverToolResult, and steer didn't write 14_2;
+    // when preSteerCursors didn't have 132 DONE, it falls back to pre-batch (no dirty mixed cursor).
+    // Verify BOTH:
+    // (a) Without steer (same [toolA, toolB]): Turn 1b proves batch -> snapshot.knownTools includes toolB (applied, not pre-delta!),
+    //     so Turn 1c retry does NOT re-send <harness_tool_update> for beta!
+    const deliveredNoSteer = [
+      u0,
+      a0,
+      u1,
+      { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tc1] },
+      { id: 'tr1', role: 'tool', toolCallId: tc1.id, content: [{ type: 'text', text: 'A_OK' }] },
+    ]
+    await assert.rejects(
+      () =>
+        collect(
+          runtime.stream({
+            model: 'gemini-4-argon',
+            sessionId: 'S-KNOWN-TOOLS',
+            system: 'Sys.',
+            tools: [toolA, toolB],
+            messages: deliveredNoSteer,
+          }),
+        ),
+      /503 UNAVAILABLE/,
+    )
+    const convKT = runtime.conversations.get('S-KNOWN-TOOLS')
+    assert.equal(convKT.session.sessionId, sid)
+    assert.ok(convKT.snapshot?.knownTools?.beta, 'proven batch must restore applied toolB into knownTools')
+    const rRetry = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-KNOWN-TOOLS',
+        system: 'Sys.',
+        tools: [toolA, toolB],
+        messages: deliveredNoSteer,
+      }),
+    )
+    assert.equal(rRetry.at(-1)?.reason.kind, 'stop')
+    const ktLogs = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    assert.equal(ktLogs.at(-1).text.includes('beta'), false, 'applied toolB must not be re-sent as tool delta on retry')
+
+    // (b) Steer + toolC delta failing after pre-steer 132 DONE:
+    //     Verify pre-steer cursor + preSteerKnownTools (alpha+beta, NOT gamma) are preserved cleanly!
+    const homeSteerKt = mkdtempSync(join(tmpdir(), 'pi-agy-steer-kt-'))
+    let steerMcp = null
+    let steerPromptIdx = 0
+    const steerLogs = []
+    const rSteerKt = new AntigravityRuntime({
+      config: { ...DEFAULT_CONFIG, command: fakeAgy, home: homeSteerKt, requireDoorstop: false, parkSettleMs: 30 },
+      spawnAcp: () => {
+        const stdin = new PassThrough()
+        const stdout = new PassThrough()
+        const exited = Promise.withResolvers()
+        const sId = 's-steer-kt'
+        let db
+        let sSeq = 0
+        let gSeq = 0
+        let firstPromptReqId
+        const terminate = () => {
+          db?.close()
+          stdin.destroy()
+          stdout.end()
+          exited.resolve({ code: 0, signal: null })
+        }
+        stdin.on('data', (chunk) => {
+          for (const line of String(chunk).split('\n').filter(Boolean)) {
+            const req = JSON.parse(line)
+            if (req.method === 'initialize') {
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentInfo: { name: 'fake', version: '1.5.29' } } })}\n`)
+            } else if (req.method === 'session/new') {
+              steerMcp = req.params.mcpServers?.[0] ?? null
+              const convDir = join(homeSteerKt, 'agy', 'conversations')
+              mkdirSync(convDir, { recursive: true })
+              db = new DatabaseSync(join(convDir, `${sId}.db`))
+              db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, has_subtrajectory INTEGER NOT NULL DEFAULT 0, metadata BLOB, error_details BLOB, task_details BLOB, step_payload BLOB); CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL, size INTEGER NOT NULL DEFAULT 0); CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);')
+              sSeq = 0
+              gSeq = 0
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: sId, configOptions: [] } })}\n`)
+            } else if (req.method === 'session/resume') {
+              steerMcp = req.params.mcpServers?.[0] ?? null
+              const convDir = join(homeSteerKt, 'agy', 'conversations')
+              db = new DatabaseSync(join(convDir, `${req.params.sessionId}.db`))
+              sSeq = Number(db.prepare('SELECT COALESCE(MAX(idx) + 1, 0) AS n FROM steps').get().n)
+              gSeq = Number(db.prepare('SELECT COALESCE(MAX(idx) + 1, 0) AS n FROM gen_metadata').get().n)
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: req.params.sessionId, configOptions: [] } })}\n`)
+            } else if (req.method === 'session/set_config_option') {
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { configOptions: [] } })}\n`)
+            } else if (req.method === 'session/prompt') {
+              steerPromptIdx++
+              const text = req.params.prompt.filter((b) => b.type === 'text').map((b) => b.text).join('')
+              steerLogs.push(text)
+              if (steerPromptIdx === 1) {
+                firstPromptReqId = req.id
+                // Write 14_1 + pre-completed 132 DONE + pre-steer gen_metadata BEFORE steer arrives.
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 14, 3, 0, ?, ?)').run(sSeq++, strField(12, 'exec-1'), strField(1, text))
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 132, 3, 0, ?, ?)').run(sSeq++, strField(12, 'exec-1'), encodeGenericDone('agy-k1', 'alpha', { x: 1 }, 'PRE_STEER_OK'))
+                db.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, 0)').run(gSeq++, Buffer.alloc(0))
+                const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }
+                for (const h of steerMcp?.headers ?? []) headers[h.name.toLowerCase()] = h.value
+                void fetch(steerMcp.url, {
+                  method: 'POST',
+                  headers,
+                  body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'alpha', arguments: { x: 1 }, _meta: { 'antigravity.google/conversation_id': sId } } }),
+                }).then(async (res) => {
+                  await res.text()
+                  const e17 = encodeErr17('UNAVAILABLE (code 503): Service temporarily unavailable')
+                  db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, error_details, step_payload) VALUES (?, 17, 7, 0, ?, ?, ?)').run(sSeq++, strField(12, 'exec-2'), e17.det, e17.payload)
+                  stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: firstPromptReqId, result: { stopReason: 'end_turn' } })}\n`)
+                }).catch(() => {})
+              } else if (steerPromptIdx === 2) {
+                // Steer arrives: write 14_2 + post-steer gen_metadata (idx 1) and ack prior prompt.
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 14, 3, 0, ?, ?)').run(sSeq++, strField(12, 'exec-2'), strField(1, text))
+                db.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, 0)').run(gSeq++, Buffer.alloc(0))
+                const oldId = firstPromptReqId
+                firstPromptReqId = req.id
+                stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: oldId, result: { stopReason: 'end_turn' } })}\n`)
+              } else {
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 14, 3, 0, ?, ?)').run(sSeq++, strField(12, 'exec-3'), strField(1, text))
+                const ansIdx = sSeq++
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, 3, 0, ?, ?)').run(ansIdx, strField(12, 'exec-3'), encodePlanner('STEER_RETRY_OK', 2))
+                stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'STEER_RETRY_OK' } } } })}\n`)
+                stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } })}\n`)
+              }
+            } else if (req.method === 'session/close') {
+              db?.close()
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: {} })}\n`)
+            }
+          }
+        })
+        return { stdin, stdout, exited: exited.promise, terminate, stderrTail: () => '' }
+      },
+      runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+      log: { info() {}, warn() {} },
+      onModelsChanged() {},
+    })
+    t.after(async () => {
+      await rSteerKt.dispose()
+      rmSync(homeSteerKt, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    })
+
+    const uS1 = { id: 'us1', role: 'user', content: [{ type: 'text', text: 'run pre-steer' }] }
+    const pS1 = await collect(rSteerKt.stream({ model: 'gemini-4-argon', sessionId: 'S-STEER-KT', tools: [toolA, toolB], messages: [uS1] }))
+    const tcS1 = pS1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    const steerMsgs = [
+      uS1,
+      { id: 'as1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tcS1] },
+      { id: 'trs1', role: 'tool', toolCallId: tcS1.id, content: [{ type: 'text', text: 'PRE_STEER_OK' }] },
+      { id: 'us2', role: 'user', content: [{ type: 'text', text: 'steer with gamma' }] },
+    ]
+    await assert.rejects(
+      () => collect(rSteerKt.stream({ model: 'gemini-4-argon', sessionId: 'S-STEER-KT', tools: [toolA, toolB, toolC], messages: steerMsgs })),
+      /503 UNAVAILABLE/,
+    )
+    const convSK = rSteerKt.conversations.get('S-STEER-KT')
+    // Must keep pure pre-steer cursor (lastStepIdx=1, lastGenMetaIdx=0, NOT post-steer gen_metadata idx 1!),
+    // pre-steer coverage (3, NOT 4), and pre-steer knownTools (alpha+beta, NOT gamma!).
+    assert.equal(convSK.snapshot?.prefixKeys?.length, 3)
+    assert.equal(convSK.snapshot?.cursors?.lastStepIdx, 1)
+    assert.equal(convSK.snapshot?.cursors?.lastGenMetaIdx, 0)
+    assert.equal(convSK.snapshot?.knownTools?.gamma, undefined)
+    assert.ok(convSK.snapshot?.knownTools?.alpha && convSK.snapshot?.knownTools?.beta)
+
+    const retrySteer = await collect(
+      rSteerKt.stream({ model: 'gemini-4-argon', sessionId: 'S-STEER-KT', tools: [toolA, toolB, toolC], messages: steerMsgs }),
+    )
+    assert.equal(retrySteer.at(-1)?.reason.kind, 'stop')
+    assert.equal(convSK.session?.sessionId, 's-steer-kt')
+    assert.match(steerLogs.at(-1), /gamma/)
+    assert.match(steerLogs.at(-1), /steer with gamma/)
+    assert.equal(steerLogs.at(-1).includes('<conversation_history>'), false)
+  }
+
+  // 4. Steer + tools where 132 only appears AFTER 14_2 (cannot prove 2nd 14 contiguous with 14_1+132):
+  //    Must fall back to pre-batch snapshot (never a dirty mixed cursor) and recover cleanly on retry.
+  {
+    const homeSteerFallback = mkdtempSync(join(tmpdir(), 'pi-agy-steer-fb-'))
+    let fbMcp = null
+    let fbPromptIdx = 0
+    const fbPrompts = []
+    const rSteerFb = new AntigravityRuntime({
+      config: { ...DEFAULT_CONFIG, command: fakeAgy, home: homeSteerFallback, requireDoorstop: false, parkSettleMs: 30 },
+      spawnAcp: () => {
+        const stdin = new PassThrough()
+        const stdout = new PassThrough()
+        const exited = Promise.withResolvers()
+        let db
+        const openDbs = []
+        let sSeq = 0
+        let gSeq = 0
+        let activeSid = null
+        let firstReqId
+        let sidCount = 0
+        const terminate = () => {
+          for (const d of openDbs) {
+            try { d.close() } catch {}
+          }
+          stdin.destroy()
+          stdout.end()
+          exited.resolve({ code: 0, signal: null })
+        }
+        stdin.on('data', (chunk) => {
+          for (const line of String(chunk).split('\n').filter(Boolean)) {
+            const req = JSON.parse(line)
+            if (req.method === 'initialize') {
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentInfo: { name: 'fake', version: '1.5.29' } } })}\n`)
+            } else if (req.method === 'session/new') {
+              activeSid = `s-fb-${++sidCount}`
+              fbMcp = req.params.mcpServers?.[0] ?? null
+              const convDir = join(homeSteerFallback, 'agy', 'conversations')
+              mkdirSync(convDir, { recursive: true })
+              db = new DatabaseSync(join(convDir, `${activeSid}.db`))
+              openDbs.push(db)
+              db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, has_subtrajectory INTEGER NOT NULL DEFAULT 0, metadata BLOB, error_details BLOB, task_details BLOB, step_payload BLOB); CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL, size INTEGER NOT NULL DEFAULT 0); CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);')
+              sSeq = 0
+              gSeq = 0
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: activeSid, configOptions: [] } })}\n`)
+            } else if (req.method === 'session/set_config_option') {
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { configOptions: [] } })}\n`)
+            } else if (req.method === 'session/prompt') {
+              fbPromptIdx++
+              const text = req.params.prompt.filter((b) => b.type === 'text').map((b) => b.text).join('')
+              fbPrompts.push(text)
+              if (fbPromptIdx === 1) {
+                firstReqId = req.id
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 14, 3, 0, ?, ?)').run(sSeq++, strField(12, 'exec-1'), strField(1, text))
+                db.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, 0)').run(gSeq++, Buffer.alloc(0))
+                const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }
+                for (const h of fbMcp?.headers ?? []) headers[h.name.toLowerCase()] = h.value
+                void fetch(fbMcp.url, {
+                  method: 'POST',
+                  headers,
+                  body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'alpha', arguments: { x: 1 }, _meta: { 'antigravity.google/conversation_id': activeSid } } }),
+                }).then(async (res) => {
+                  await res.text()
+                  // 132 DONE appended AFTER 14_2 (preSteerCursors didn't contain 132), followed by 17 503.
+                  db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 132, 3, 0, ?, ?)').run(sSeq++, strField(12, 'exec-2'), encodeGenericDone('agy-fb1', 'alpha', { x: 1 }, 'FB_OK'))
+                  const e17 = encodeErr17('UNAVAILABLE (code 503): Service temporarily unavailable')
+                  db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, error_details, step_payload) VALUES (?, 17, 7, 0, ?, ?, ?)').run(sSeq++, strField(12, 'exec-2'), e17.det, e17.payload)
+                  stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: firstReqId, result: { stopReason: 'end_turn' } })}\n`)
+                }).catch(() => {})
+              } else if (fbPromptIdx === 2) {
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 14, 3, 0, ?, ?)').run(sSeq++, strField(12, 'exec-2'), strField(1, text))
+                db.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, 0)').run(gSeq++, Buffer.alloc(0))
+                const oldId = firstReqId
+                firstReqId = req.id
+                stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: oldId, result: { stopReason: 'end_turn' } })}\n`)
+              } else {
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 14, 3, 0, ?, ?)').run(sSeq++, strField(12, 'exec-3'), strField(1, text))
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, 3, 0, ?, ?)').run(sSeq++, strField(12, 'exec-3'), encodePlanner('FB_REBUILT_OK', 2))
+                stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: activeSid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'FB_REBUILT_OK' } } } })}\n`)
+                stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } })}\n`)
+              }
+            } else if (req.method === 'session/close') {
+              db?.close()
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: {} })}\n`)
+            }
+          }
+        })
+        return { stdin, stdout, exited: exited.promise, terminate, stderrTail: () => '' }
+      },
+      runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+      log: { info() {}, warn() {} },
+      onModelsChanged() {},
+    })
+    t.after(async () => {
+      await rSteerFb.dispose()
+      rmSync(homeSteerFallback, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    })
+
+    const toolA = { name: 'alpha', description: 'A', parameters: { type: 'object' } }
+    const uF1 = { id: 'uf1', role: 'user', content: [{ type: 'text', text: 'run fb' }] }
+    const pF1 = await collect(rSteerFb.stream({ model: 'gemini-4-argon', sessionId: 'S-STEER-FB', tools: [toolA], messages: [uF1] }))
+    const tcF1 = pF1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    const fbMsgs = [
+      uF1,
+      { id: 'af1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tcF1] },
+      { id: 'trf1', role: 'tool', toolCallId: tcF1.id, content: [{ type: 'text', text: 'FB_OK' }] },
+      { id: 'uf2', role: 'user', content: [{ type: 'text', text: 'steer fb' }] },
+    ]
+    await assert.rejects(
+      () => collect(rSteerFb.stream({ model: 'gemini-4-argon', sessionId: 'S-STEER-FB', tools: [toolA], messages: fbMsgs })),
+      /503 UNAVAILABLE/,
+    )
+    const convFb = rSteerFb.conversations.get('S-STEER-FB')
+    assert.equal(convFb.snapshot?.prefixKeys?.length ?? 0, 0, 'unproven 2nd 14 must fall back to pre-batch snapshot, not a dirty mixed cursor')
+    assert.equal(rSteerFb.isolatedSids.has('s-fb-1'), true)
+
+    const retryFb = await collect(
+      rSteerFb.stream({ model: 'gemini-4-argon', sessionId: 'S-STEER-FB', tools: [toolA], messages: fbMsgs }),
+    )
+    assert.equal(retryFb.at(-1)?.reason.kind, 'stop')
+    assert.match(fbPrompts.at(-1), /FB_OK/)
+    assert.match(fbPrompts.at(-1), /steer fb/)
+  }
+})
+
+test('v0.4 §5/§6: global recovery blockers (timeout, -32603 nested 401/429) do not fall back to session/new; reset cancels blocked plan before prompt', async (t) => {
+  const { runtime } = makeRuntime(t)
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'base' }] }
+  const c1 = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-GLOBAL-REC', system: 'Sys.', messages: [u1] }),
+  )
+  const a1 = makeOwnAssistant('a1', c1)
+  const cp1 = captureAnchoredCheckpoint(runtime, 'S-GLOBAL-REC', [u1], 'a1', a1)
+  assert.ok(cp1)
+
+  const msgs = [u1, a1, { id: 'u2', role: 'user', content: [{ type: 'text', text: 'next' }] }]
+  const newSpy = t.mock.method(AcpProcess.prototype, 'newSession')
+
+  // 1. -32603 with nested 401 UNAUTHENTICATED surfaces AUTH without session/new replay.
+  await runtime.resetConversation('S-GLOBAL-REC', { preserveArtifacts: true })
+  stageAnchoredCheckpoint(runtime, 'S-GLOBAL-REC', cp1, [u1, a1])
+  let forkHook = t.mock.method(AcpProcess.prototype, 'forkSession', async () => {
+    throw new JsonRpcRemoteError('session/fork', {
+      code: -32603,
+      message: 'Internal error',
+      data: { code: 401, status: 'UNAUTHENTICATED' },
+    })
+  })
+  try {
+    await assert.rejects(
+      () => collect(runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-GLOBAL-REC', system: 'Sys.', messages: msgs })),
+      (err) => err?.code === 'AUTH',
+    )
+    assert.equal(newSpy.mock.callCount(), 0)
+  } finally {
+    forkHook.mock.restore()
+  }
+
+  // 2. -32603 with nested 429 RESOURCE_EXHAUSTED surfaces RATE_LIMIT without session/new replay.
+  stageAnchoredCheckpoint(runtime, 'S-GLOBAL-REC', cp1, [u1, a1])
+  forkHook = t.mock.method(AcpProcess.prototype, 'forkSession', async () => {
+    throw new JsonRpcRemoteError('session/fork', {
+      code: -32603,
+      message: 'upstream 429 RESOURCE_EXHAUSTED',
+    })
+  })
+  try {
+    await assert.rejects(
+      () => collect(runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-GLOBAL-REC', system: 'Sys.', messages: msgs })),
+      (err) => err?.code === 'RATE_LIMIT',
+    )
+    assert.equal(newSpy.mock.callCount(), 0)
+  } finally {
+    forkHook.mock.restore()
+  }
+
+  // 3. Raw JSON-RPC timeout Error on forkSession must surface TIMEOUT without session/new replay.
+  stageAnchoredCheckpoint(runtime, 'S-GLOBAL-REC', cp1, [u1, a1])
+  forkHook = t.mock.method(AcpProcess.prototype, 'forkSession', async () => {
+    throw new Error('session/fork: no response within 120000ms')
+  })
+  try {
+    await assert.rejects(
+      () => collect(runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-GLOBAL-REC', system: 'Sys.', messages: msgs })),
+      (err) => err?.code === 'TIMEOUT',
+    )
+    assert.equal(newSpy.mock.callCount(), 0)
+  } finally {
+    forkHook.mock.restore()
+  }
+
+  // 4. resetConversation called while plan is blocked (holding mutex) increments epoch immediately so blocked plan never prompts.
+  const ensureEntered = Promise.withResolvers()
+  const releaseEnsure = Promise.withResolvers()
+  const origEnsure = runtime.ensureProcess.bind(runtime)
+  const ensureHook = t.mock.method(runtime, 'ensureProcess', async () => {
+    const p = await origEnsure()
+    ensureEntered.resolve()
+    await releaseEnsure.promise
+    return p
+  })
+  const promptSpy = t.mock.method(AcpProcess.prototype, 'prompt')
+  try {
+    const blockedDone = assert.rejects(
+      () =>
+        collect(
+          runtime.stream({
+            model: 'gemini-4-argon',
+            sessionId: 'S-RESET-RACE',
+            system: 'Sys.',
+            messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'should not prompt' }] }],
+          }),
+        ),
+      (err) => err?.code === 'ABORTED',
+    )
+    await ensureEntered.promise
+    const resetPromise = runtime.resetConversation('S-RESET-RACE')
+    await new Promise((r) => setTimeout(r, 20))
+    releaseEnsure.resolve()
+    await blockedDone
+    await resetPromise
+    assert.equal(promptSpy.mock.callCount(), 0, 'blocked plan must abort after reset without calling prompt')
+  } finally {
+    releaseEnsure.resolve()
+    ensureHook.mock.restore()
+    promptSpy.mock.restore()
+    newSpy.mock.restore()
+  }
+})
+
+test('v0.4 §6: maxLiveSessions=1 holds slot across ephemeral close, isolation, and uncertain close(false) until exit, and guards post-close truncate/open', async (t) => {
+  // 1. Ephemeral close in-flight holds slot against maxLiveSessions=1 until closeSession completes.
+  {
+    const { runtime } = makeRuntime(t, { config: { maxLiveSessions: 1 } })
+    const origClose = AcpProcess.prototype.closeSession
+    const closeStarted = Promise.withResolvers()
+    const releaseClose = Promise.withResolvers()
+    const slowClose = t.mock.method(AcpProcess.prototype, 'closeSession', async function (sid) {
+      closeStarted.resolve()
+      await releaseClose.promise
+      return origClose.call(this, sid)
+    })
+    try {
+      const ephDone = collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          ephemeral: true,
+          tools: [],
+          messages: [{ id: 'e1', role: 'user', content: [{ type: 'text', text: 'eph' }] }],
+        }),
+      )
+      await closeStarted.promise
+      await assert.rejects(
+        () =>
+          collect(
+            runtime.stream({
+              model: 'gemini-4-argon',
+              sessionId: 'S-EPH-SLOT-B',
+              system: 'Sys.',
+              messages: [{ id: 'b1', role: 'user', content: [{ type: 'text', text: 'blocked' }] }],
+            }),
+          ),
+        (err) => err?.code === 'RATE_LIMIT',
+      )
+      releaseClose.resolve()
+      await ephDone
+      const okB = await collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-EPH-SLOT-B',
+          system: 'Sys.',
+          messages: [{ id: 'b1', role: 'user', content: [{ type: 'text', text: 'after eph close' }] }],
+        }),
+      )
+      assert.equal(okB.at(-1)?.reason.kind, 'stop')
+    } finally {
+      releaseClose.resolve()
+      slowClose.mock.restore()
+    }
+  }
+
+  // 2. Uncertain closeSession(false) on reset holds maxLiveSessions=1 until worker process exits.
+  {
+    const { runtime } = makeRuntime(t, { config: { maxLiveSessions: 1 } })
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-UNCERTAIN-A',
+        system: 'Sys.',
+        messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'a' }] }],
+      }),
+    )
+    const procA = runtime.conversations.get('S-UNCERTAIN-A').session.process
+    const closeFalse = t.mock.method(AcpProcess.prototype, 'closeSession', async () => false)
+    try {
+      await runtime.resetConversation('S-UNCERTAIN-A')
+      await assert.rejects(
+        () =>
+          collect(
+            runtime.stream({
+              model: 'gemini-4-argon',
+              sessionId: 'S-UNCERTAIN-B',
+              system: 'Sys.',
+              messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'b' }] }],
+            }),
+          ),
+        (err) => err?.code === 'RATE_LIMIT',
+      )
+      await procA.stopAndWait()
+    } finally {
+      closeFalse.mock.restore()
+    }
+    const resB = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-UNCERTAIN-B',
+        system: 'Sys.',
+        messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'after exit' }] }],
+      }),
+    )
+    assert.equal(resB.at(-1)?.reason.kind, 'stop')
+  }
+
+  // 3. Isolation during unconfirmed abort holds maxLiveSessions=1 while closeSession is pending, then frees slot.
+  {
+    const { runtime } = makeRuntime(t, { config: { maxLiveSessions: 1 } })
+    const origClose = AcpProcess.prototype.closeSession
+    const origPrompt = AcpProcess.prototype.prompt
+    const ac = new AbortController()
+    const closeStarted = Promise.withResolvers()
+    const releaseClose = Promise.withResolvers()
+    let abortTimer
+    const promptHook = t.mock.method(AcpProcess.prototype, 'prompt', function (sid, blocks) {
+      abortTimer = setTimeout(() => ac.abort(), 30)
+      return origPrompt.call(this, sid, blocks)
+    })
+    const cancelNoop = t.mock.method(AcpProcess.prototype, 'cancel', () => {})
+    const slowClose = t.mock.method(AcpProcess.prototype, 'closeSession', async function (sid) {
+      closeStarted.resolve()
+      await releaseClose.promise
+      return origClose.call(this, sid)
+    })
+    try {
+      const resA = collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-ISO-SLOT-A',
+          system: 'Sys.',
+          signal: ac.signal,
+          messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'WAIT_CANCEL' }] }],
+        }),
+      )
+      await closeStarted.promise
+      await assert.rejects(
+        () =>
+          collect(
+            runtime.stream({
+              model: 'gemini-4-argon',
+              sessionId: 'S-ISO-SLOT-B',
+              system: 'Sys.',
+              messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'blocked' }] }],
+            }),
+          ),
+        (err) => err?.code === 'RATE_LIMIT',
+      )
+      releaseClose.resolve()
+      assert.equal((await resA).at(-1)?.reason.kind, 'aborted')
+      const resB = await collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-ISO-SLOT-B',
+          system: 'Sys.',
+          messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'ok after iso close' }] }],
+        }),
+      )
+      assert.equal(resB.at(-1)?.reason.kind, 'stop')
+    } finally {
+      if (abortTimer) clearTimeout(abortTimer)
+      releaseClose.resolve()
+      promptHook.mock.restore()
+      cancelNoop.mock.restore()
+      slowClose.mock.restore()
+    }
+  }
+
+  // 4. Epoch/abort check after old close prevents destructive truncate & open, and abort after open never pairs new handle with old snapshot.
+  {
+    const { runtime, home } = makeRuntime(t)
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] }
+    const c1 = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-TRUNC-GUARD', system: 'Sys.', messages: [u1] }),
+    )
+    const a1 = makeOwnAssistant('a1', c1)
+    await assert.rejects(
+      () =>
+        collect(
+          runtime.stream({
+            model: 'gemini-4-argon',
+            sessionId: 'S-TRUNC-GUARD',
+            system: 'Sys.',
+            messages: [
+              u1,
+              a1,
+              { id: 'u2', role: 'user', content: [{ type: 'text', text: 'SAY dirty\nSTEP 15 dirty\nSTEP 17 unexpected EOF\nSTOP end_turn' }] },
+            ],
+          }),
+        ),
+      (err) => err?.code === 'TRANSPORT',
+    )
+    const conv = runtime.conversations.get('S-TRUNC-GUARD')
+    const sid1 = conv.session.sessionId
+    const stepBeforeAbort = readSessionCursors(home, sid1).lastStepIdx
+    const ac = new AbortController()
+    const origClose = AcpProcess.prototype.closeSession
+    const closeHook = t.mock.method(AcpProcess.prototype, 'closeSession', async function (sid) {
+      const ok = await origClose.call(this, sid)
+      ac.abort()
+      return ok
+    })
+    const resumeSpy = t.mock.method(AcpProcess.prototype, 'resumeSession')
+    try {
+      const abortedRes = await collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-TRUNC-GUARD',
+          system: 'Sys.',
+          signal: ac.signal,
+          messages: [u1, a1, { id: 'u2', role: 'user', content: [{ type: 'text', text: 'retry' }] }],
+        }),
+      )
+      assert.equal(abortedRes.at(-1)?.reason.kind, 'aborted')
+      assert.equal(resumeSpy.mock.callCount(), 0, 'abort after close must not resume or open')
+      assert.equal(readSessionCursors(home, sid1).lastStepIdx, stepBeforeAbort, 'abort after close must not destructively truncate DB')
+    } finally {
+      closeHook.mock.restore()
+      resumeSpy.mock.restore()
+    }
+
+    // Abort right after newSession resolves must NOT pair new handle with old snapshot.
+    const acInstall = new AbortController()
+    const origNew = AcpProcess.prototype.newSession
+    let openedNewSid
+    const newHook = t.mock.method(AcpProcess.prototype, 'newSession', async function (params, listener, timeoutMs) {
+      const res = await origNew.call(this, params, listener, timeoutMs)
+      openedNewSid = res.sessionId
+      acInstall.abort()
+      return res
+    })
+    try {
+      const resInstallAbort = await collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-TRUNC-GUARD',
+          system: 'Different system',
+          signal: acInstall.signal,
+          messages: [{ id: 'u3', role: 'user', content: [{ type: 'text', text: 'new' }] }],
+        }),
+      )
+      assert.equal(resInstallAbort.at(-1)?.reason.kind, 'aborted')
+      assert.ok(openedNewSid)
+      assert.equal(conv.session, undefined, 'aborted-after-open must not leave new handle installed on conv.session')
+      assert.equal(hasAnyLiveSessionOwner(home, openedNewSid), false)
+    } finally {
+      newHook.mock.restore()
+    }
+  }
+})
+
+test('CP3b #273 part2: post-open verification or assertValid failure cleans up unverified handle, holds claim on unconfirmed close, and preserves preexisting source', async (t) => {
+  // 1. Fork post-open verification failure (after forkTruncateAndResume completes) detaches/clears/closes
+  //    unprotected new fork while preserving preexisting source DB; close(false) isolates with claim held until exit.
+  {
+    const { runtime, home } = makeRuntime(t)
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'fork src' }] }
+    const c1 = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-POST-FORK', system: 'Sys.', messages: [u1] }),
+    )
+    const a1 = makeOwnAssistant('a1', c1)
+    const cp1 = captureAnchoredCheckpoint(runtime, 'S-POST-FORK', [u1], 'a1', a1)
+    assert.ok(cp1)
+    const srcSid = cp1.acpSessionId
+    const srcDb = join(home, 'agy', 'conversations', `${srcSid}.db`)
+    await runtime.resetConversation('S-POST-FORK', { preserveArtifacts: true })
+
+    // 1a. Post-open mismatch where closeSession succeeds -> fork DB removed, source DB preserved, claim released.
+    stageAnchoredCheckpoint(runtime, 'S-POST-FORK', cp1, [u1, a1])
+    const origFork = AcpProcess.prototype.forkSession
+    let forkedSid1
+    const forkHook1 = t.mock.method(AcpProcess.prototype, 'forkSession', async function (params, listener, timeout) {
+      const res = await origFork.call(this, params, listener, timeout)
+      forkedSid1 = res.sessionId
+      const db = new DatabaseSync(join(home, 'agy', 'conversations', `${forkedSid1}.db`))
+      try {
+        db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, step_payload) VALUES (99, 15, 3, 0, ?)').run(Buffer.alloc(0))
+      } finally {
+        db.close()
+      }
+      return res
+    })
+    // Trigger cursor mismatch AFTER forkTruncateAndResume completes by mutating forked DB right after resumeSession.
+    const origResume = AcpProcess.prototype.resumeSession
+    const resumeHook1 = t.mock.method(AcpProcess.prototype, 'resumeSession', async function (params, listener, timeout) {
+      const res = await origResume.call(this, params, listener, timeout)
+      if (params.sessionId === forkedSid1) {
+        const db = new DatabaseSync(join(home, 'agy', 'conversations', `${forkedSid1}.db`))
+        try {
+          db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, step_payload) VALUES (100, 15, 3, 0, ?)').run(Buffer.alloc(0))
+        } finally {
+          db.close()
+        }
+      }
+      return res
+    })
+    try {
+      await collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-POST-FORK',
+          system: 'Sys.',
+          messages: [u1, a1, { id: 'u2', role: 'user', content: [{ type: 'text', text: 'fallback' }] }],
+        }),
+      )
+      assert.ok(forkedSid1 && forkedSid1 !== srcSid)
+      assert.equal(existsSync(srcDb), true, 'preexisting fork source DB must be preserved')
+      assert.equal(existsSync(join(home, 'agy', 'conversations', `${forkedSid1}.db`)), false, 'unprotected failed new fork DB must be removed')
+      assert.equal(hasAnyLiveSessionOwner(home, forkedSid1), false)
+    } finally {
+      forkHook1.mock.restore()
+      resumeHook1.mock.restore()
+    }
+
+    // 1b. Post-open mismatch on fork where closeSession(forkedSid) returns false -> isolated with claim held until exit, then cleaned.
+    await runtime.resetConversation('S-POST-FORK', { preserveArtifacts: true })
+    stageAnchoredCheckpoint(runtime, 'S-POST-FORK', cp1, [u1, a1])
+    let forkedSid2
+    const forkHook2 = t.mock.method(AcpProcess.prototype, 'forkSession', async function (params, listener, timeout) {
+      const res = await origFork.call(this, params, listener, timeout)
+      forkedSid2 = res.sessionId
+      return res
+    })
+    const origClose = AcpProcess.prototype.closeSession
+    const closeHook2 = t.mock.method(AcpProcess.prototype, 'closeSession', async function (sid) {
+      if (sid === forkedSid2) return false
+      return origClose.call(this, sid)
+    })
+    // Mutate forkedSid2 cursors right before openSessionWithTenant returns (via touch/resume hook or openSessionWithTenant)
+    const origOpenWithTenant = runtime.openSessionWithTenant.bind(runtime)
+    const openHook2 = t.mock.method(runtime, 'openSessionWithTenant', async function (conv, proc, opts) {
+      await origOpenWithTenant(conv, proc, opts)
+      if (forkedSid2 && conv.session?.sessionId === forkedSid2) {
+        const db = new DatabaseSync(join(home, 'agy', 'conversations', `${forkedSid2}.db`))
+        try {
+          db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, step_payload) VALUES (101, 15, 3, 0, ?)').run(Buffer.alloc(0))
+        } finally {
+          db.close()
+        }
+      }
+    })
+    try {
+      await collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-POST-FORK',
+          system: 'Sys.',
+          messages: [u1, a1, { id: 'u2b', role: 'user', content: [{ type: 'text', text: 'fallback 2' }] }],
+        }),
+      )
+      assert.ok(forkedSid2)
+      assert.equal(runtime.isolatedSids.has(forkedSid2), true, 'unconfirmed close of failed post-open fork must isolate')
+      assert.equal(hasAnyLiveSessionOwner(home, forkedSid2), true, 'claim must stay held until process exits')
+      assert.equal(existsSync(join(home, 'agy', 'conversations', `${forkedSid2}.db`)), true, 'must not delete DB while still claimed')
+      assert.equal(existsSync(srcDb), true, 'preexisting source DB must be preserved')
+    } finally {
+      forkHook2.mock.restore()
+      closeHook2.mock.restore()
+      openHook2.mock.restore()
+    }
+    await runtime.dispose({ preserveArtifacts: true })
+    assert.equal(existsSync(join(home, 'agy', 'conversations', `${forkedSid2}.db`)), false, 'deferred new fork DB removed after exit')
+    assert.equal(existsSync(srcDb), true, 'preexisting source DB still preserved on preserveArtifacts: true')
+  }
+
+  // 2. Dormant resume and in-place rollback post-open rejection (incl close(false) and epoch reset)
+  //    detach/clear/close or isolate with claim held, and NEVER delete preexisting source DB.
+  {
+    const { runtime, home } = makeRuntime(t)
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'dormant src' }] }
+    const c1 = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-POST-DORMANT', system: 'Sys.', messages: [u1] }),
+    )
+    const a1 = makeOwnAssistant('a1', c1)
+    const conv = runtime.conversations.get('S-POST-DORMANT')
+    const dormantSid = conv.session.sessionId
+    const dormantDb = join(home, 'agy', 'conversations', `${dormantSid}.db`)
+    await runtime.parkOrCloseIdleSession(conv)
+    assert.equal(existsSync(dormantDb), true)
+
+    // Epoch reset right after openSessionWithTenant opens dormant_resume (before post-open checks finish):
+    // must detach, clear conv.session, close/release claim, and preserve preexisting dormantDb!
+    const origOpen = runtime.openSessionWithTenant.bind(runtime)
+    let bumped = false
+    const openBump = t.mock.method(runtime, 'openSessionWithTenant', async function (c, p, opts) {
+      await origOpen(c, p, opts)
+      if (!bumped && c.session?.sessionId === dormantSid) {
+        bumped = true
+        c.epoch++
+      }
+    })
+    try {
+      await assert.rejects(
+        () =>
+          collect(
+            runtime.stream({
+              model: 'gemini-4-argon',
+              sessionId: 'S-POST-DORMANT',
+              system: 'Sys.',
+              messages: [u1, a1, { id: 'u2', role: 'user', content: [{ type: 'text', text: 'epoch race' }] }],
+            }),
+          ),
+        (err) => err?.code === 'ABORTED',
+      )
+      assert.equal(conv.session, undefined, 'epoch-invalidated dormant session must not remain in conv.session')
+      assert.equal(hasAnyLiveSessionOwner(home, dormantSid), false, 'closed dormant session must release claim')
+      assert.equal(existsSync(dormantDb), true, 'preexisting dormant source DB must be preserved on post-open epoch reset')
+    } finally {
+      openBump.mock.restore()
+    }
+
+    // In-place rollback post-open verification failure with closeSession returning false:
+    // isolates, keeps claim held until proc exits, clears conv.session, and preserves source DB even after exit.
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-POST-INPLACE',
+        system: 'Sys.',
+        messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'in-place ok' }] }],
+      }),
+    )
+    await assert.rejects(
+      () =>
+        collect(
+          runtime.stream({
+            model: 'gemini-4-argon',
+            sessionId: 'S-POST-INPLACE',
+            system: 'Sys.',
+            messages: [
+              { id: 'u1', role: 'user', content: [{ type: 'text', text: 'in-place ok' }] },
+              {
+                id: 'u2',
+                role: 'user',
+                content: [{ type: 'text', text: 'SAY dirty\nSTEP 15 dirty\nSTEP 17 unexpected EOF\nSTOP end_turn' }],
+              },
+            ],
+          }),
+        ),
+      (err) => err?.code === 'TRANSPORT',
+    )
+    const convInPlace = runtime.conversations.get('S-POST-INPLACE')
+    const inPlaceSid = convInPlace.session.sessionId
+    const inPlaceDb = join(home, 'agy', 'conversations', `${inPlaceSid}.db`)
+    const procInPlace = convInPlace.session.process
+    const origClose2 = AcpProcess.prototype.closeSession
+    let postOpenPhase = false
+    const closeFalseInPlace = t.mock.method(AcpProcess.prototype, 'closeSession', async function (sid) {
+      if (postOpenPhase && sid === inPlaceSid) return false
+      return origClose2.call(this, sid)
+    })
+    const origOpen2 = runtime.openSessionWithTenant.bind(runtime)
+    let injectedInPlace = false
+    const openMutateInPlace = t.mock.method(runtime, 'openSessionWithTenant', async function (c, p, opts) {
+      await origOpen2(c, p, opts)
+      if (!injectedInPlace && c.session?.sessionId === inPlaceSid) {
+        injectedInPlace = true
+        postOpenPhase = true
+        const db = new DatabaseSync(inPlaceDb)
+        try {
+          db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, step_payload) VALUES (98, 15, 3, 0, ?)').run(Buffer.alloc(0))
+        } finally {
+          db.close()
+        }
+      }
+    })
+    try {
+      await collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-POST-INPLACE',
+          system: 'Sys.',
+          messages: [
+            { id: 'u1', role: 'user', content: [{ type: 'text', text: 'in-place ok' }] },
+            { id: 'u2', role: 'user', content: [{ type: 'text', text: 'retry' }] },
+          ],
+        }),
+      )
+      assert.equal(injectedInPlace, true)
+      assert.equal(runtime.isolatedSids.has(inPlaceSid), true, 'unconfirmed close of rejected in-place session must isolate')
+      assert.equal(hasAnyLiveSessionOwner(home, inPlaceSid), true, 'unconfirmed close must hold claim until exit')
+      assert.equal(existsSync(inPlaceDb), true, 'must not delete DB while still claimed')
+      assert.equal(procInPlace.listeners.has(inPlaceSid), false, 'listener must be detached')
+      assert.notEqual(convInPlace.session?.sessionId, inPlaceSid)
+    } finally {
+      postOpenPhase = false
+      closeFalseInPlace.mock.restore()
+      openMutateInPlace.mock.restore()
+    }
+    await runtime.dispose({ preserveArtifacts: true })
+    assert.equal(existsSync(inPlaceDb), false, 'superseded uncheckpointed DB is deferred-cleaned only after process exit')
+  }
+
+  // 3. Abort/epoch reset right after establishSession returns cleans up newly created session and artifacts.
+  {
+    const { runtime, home } = makeRuntime(t)
+    const conv = runtime.getOrCreateConversation('S-EST-ABORT', false)
+    const origEstablish = runtime.establishSession.bind(runtime)
+    let newEstSid
+    const estHook = t.mock.method(runtime, 'establishSession', async function (...args) {
+      await origEstablish(...args)
+      newEstSid = conv.session?.sessionId
+      conv.epoch++
+    })
+    try {
+      await assert.rejects(
+        () =>
+          collect(
+            runtime.stream({
+              model: 'gemini-4-argon',
+              sessionId: 'S-EST-ABORT',
+              system: 'Sys.',
+              messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'est abort' }] }],
+            }),
+          ),
+        (err) => err?.code === 'ABORTED',
+      )
+      assert.ok(newEstSid)
+      assert.equal(conv.session, undefined, 'epoch-invalidated establishSession must not remain in conv.session')
+      assert.equal(hasAnyLiveSessionOwner(home, newEstSid), false)
+      assert.equal(existsSync(join(home, 'agy', 'conversations', `${newEstSid}.db`)), false)
+    } finally {
+      estHook.mock.restore()
+    }
+  }
+
+  // 4. True post-open mismatch (via AcpProcess.prototype.resumeSession, no openSessionWithTenant mock)
+  //    on longer branch B while live session A was active cannot leave B used as A.
+  {
+    const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-true-postopen-'))
+    t.after(() => rmSync(logDir, { recursive: true, force: true }))
+    const logFile = join(logDir, 'prompts.jsonl')
+    const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn A' }] }
+    const c1 = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-B-VS-A', system: 'Sys.', messages: [u1] }),
+    )
+    const a1 = makeOwnAssistant('a1', c1)
+    const sidA = runtime.conversations.get('S-B-VS-A').session.sessionId
+
+    // Create a longer checkpoint B (2 turns) on the same runtime.
+    const u2 = { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn B' }] }
+    const c2 = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-B-VS-A', system: 'Sys.', messages: [u1, a1, u2] }),
+    )
+    const a2 = makeOwnAssistant('a2', c2)
+    const cpLongerB = captureAnchoredCheckpoint(runtime, 'S-B-VS-A', [u1, a1, u2], 'a2', a2)
+    assert.ok(cpLongerB)
+    const sidB = cpLongerB.acpSessionId
+    // Advance sidB one more turn past cpLongerB so forking cpLongerB triggers truncate + AcpProcess.resumeSession.
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-B-VS-A',
+        system: 'Sys.',
+        messages: [u1, a1, u2, a2, { id: 'u2-extra', role: 'user', content: [{ type: 'text', text: 'extra turn past cpB' }] }],
+      }),
+    )
+
+    // Start a fresh live session A' covering Turn 1 only, while staging longer branch B whose resume mutates DB post-open.
+    await runtime.resetConversation('S-B-VS-A', { preserveArtifacts: true })
+    await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-B-VS-A', system: 'Sys.', messages: [u1] }),
+    )
+    const liveA = runtime.conversations.get('S-B-VS-A').session.sessionId
+    assert.notEqual(liveA, sidB)
+    stageAnchoredCheckpoint(runtime, 'S-B-VS-A', cpLongerB, [u1, a1, u2, a2])
+
+    const origResume = AcpProcess.prototype.resumeSession
+    let mutatedForkSid
+    const resumeMutateReal = t.mock.method(AcpProcess.prototype, 'resumeSession', async function (params, listener, timeout) {
+      const res = await origResume.call(this, params, listener, timeout)
+      if (params.sessionId !== liveA && params.sessionId !== sidA && params.sessionId !== sidB) {
+        mutatedForkSid = params.sessionId
+        const db = new DatabaseSync(join(home, 'agy', 'conversations', `${mutatedForkSid}.db`))
+        try {
+          db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, step_payload) VALUES (99, 15, 3, 0, ?)').run(Buffer.alloc(0))
+        } finally {
+          db.close()
+        }
+      }
+      return res
+    })
+    try {
+      const out = await collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-B-VS-A',
+          system: 'Sys.',
+          messages: [u1, a1, u2, a2, { id: 'u3', role: 'user', content: [{ type: 'text', text: 'after longer mismatch' }] }],
+        }),
+      )
+      assert.equal(out.at(-1)?.reason.kind, 'stop')
+      assert.ok(mutatedForkSid)
+      const finalSid = runtime.conversations.get('S-B-VS-A').session.sessionId
+      assert.equal(finalSid, liveA, 'rejected longer fork B must fall back to resuming live A')
+      assert.notEqual(finalSid, mutatedForkSid, 'rejected longer fork B must never be used as live A')
+      assert.equal(existsSync(join(home, 'agy', 'conversations', `${mutatedForkSid}.db`)), false, 'rejected new fork DB must be cleaned')
+      assert.equal(existsSync(join(home, 'agy', 'conversations', `${sidB}.db`)), true, 'preexisting source B must be preserved')
+      const logs = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+      assert.equal(logs.some((e) => e.session === mutatedForkSid), false, 'must never prompt rejected fork B')
+      assert.equal(logs.at(-1).session, liveA, 'resumed turn must prompt liveA')
+      assert.equal(logs.at(-1).text.includes('turn A'), false, 'resumed liveA must not replay covered u1')
+      assert.equal(logs.at(-1).text.includes('turn B'), true, 'resumed liveA must include uncovered u2')
+      assert.equal(logs.at(-1).text.includes('after longer mismatch'), true, 'resumed liveA must include u3')
+    } finally {
+      resumeMutateReal.mock.restore()
+    }
+  }
+})
+
+test('CP3b #279 part4: pre-dispatch rechecks catch late update during model config, delayed 14/15 after 503 no_new_steps, and max_tokens continuation invalidation', async (t) => {
+  // 1. Late update while awaiting selectModelAndEffort isolates old session; startSegment never prompts detached SID and replans cleanly.
+  {
+    const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-late-cfg-'))
+    t.after(() => rmSync(logDir, { recursive: true, force: true }))
+    const logFile = join(logDir, 'prompts.jsonl')
+    const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] }
+    const c1 = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-LATE-CFG', system: 'Sys.', messages: [u1] }),
+    )
+    const a1 = makeOwnAssistant('a1', c1)
+    const cp1 = captureAnchoredCheckpoint(runtime, 'S-LATE-CFG', [u1], 'a1', a1)
+    assert.ok(cp1)
+    stageAnchoredCheckpoint(runtime, 'S-LATE-CFG', cp1, [u1, a1])
+    const conv = runtime.conversations.get('S-LATE-CFG')
+    const sid1 = conv.session.sessionId
+    const proc1 = conv.session.process
+
+    const origSetConfig = AcpProcess.prototype.setConfigOption
+    let injectedLate = false
+    const cfgHook = t.mock.method(AcpProcess.prototype, 'setConfigOption', async function (sid, cfgId, val) {
+      if (!injectedLate && sid === sid1 && cfgId === 'model') {
+        injectedLate = true
+        proc1.onNotification('session/update', {
+          sessionId: sid1,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'LATE_DURING_CFG' } },
+        })
+      }
+      return origSetConfig.call(this, sid, cfgId, val)
+    })
+    const promptSpy = t.mock.method(AcpProcess.prototype, 'prompt')
+    try {
+      const c2 = await collect(
+        runtime.stream({
+          model: 'gemini-4-neon',
+          sessionId: 'S-LATE-CFG',
+          system: 'Sys.',
+          messages: [u1, a1, { id: 'u2', role: 'user', content: [{ type: 'text', text: 'after late cfg' }] }],
+        }),
+      )
+      assert.equal(c2.at(-1)?.reason.kind, 'stop')
+      assert.equal(promptSpy.mock.calls.some((call) => call.arguments[0] === sid1), false, 'must never prompt detached sid1')
+      const sid2 = conv.session.sessionId
+      assert.ok(sid2 && sid2 !== sid1)
+      const logs = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+      assert.equal(logs.at(-1).session, sid2)
+      assert.equal(logs.at(-1).text.includes('<conversation_history>'), false, 'replanned turn should fork clean cp1')
+    } finally {
+      cfgHook.mock.restore()
+      promptSpy.mock.restore()
+    }
+  }
+
+  // 2. 503 with no_new_steps keeps live_fast eligible, then delayed 14/15 steps written before retry triggers rollback instead of committing delayed steps.
+  {
+    const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-delayed-1415-'))
+    t.after(() => rmSync(logDir, { recursive: true, force: true }))
+    const logFile = join(logDir, 'prompts.jsonl')
+    const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'clean 1' }] }
+    const c1 = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-DELAYED-1415', system: 'Sys.', messages: [u1] }),
+    )
+    const a1 = makeOwnAssistant('a1', c1)
+    const conv = runtime.conversations.get('S-DELAYED-1415')
+    const sid1 = conv.session.sessionId
+    const step1 = readSessionCursors(home, sid1).lastStepIdx
+
+    // Simulate 503 with no_new_steps (RPC 503 error, DB untouched at step1).
+    const origPrompt = AcpProcess.prototype.prompt
+    let fail503Once = true
+    const prompt503Hook = t.mock.method(AcpProcess.prototype, 'prompt', async function (sid, blocks) {
+      if (fail503Once) {
+        fail503Once = false
+        throw new JsonRpcRemoteError('session/prompt', {
+          code: -32603,
+          message: 'UNAVAILABLE (code 503)',
+          data: { code: 503, status: 'UNAVAILABLE' },
+        })
+      }
+      return origPrompt.call(this, sid, blocks)
+    })
+    try {
+      await assert.rejects(
+        () =>
+          collect(
+            runtime.stream({
+              model: 'gemini-4-argon',
+              sessionId: 'S-DELAYED-1415',
+              system: 'Sys.',
+              messages: [u1, a1, { id: 'u2', role: 'user', content: [{ type: 'text', text: 'u2 fail' }] }],
+            }),
+          ),
+        (err) => err?.code === 'SERVER',
+      )
+    } finally {
+      prompt503Hook.mock.restore()
+    }
+    assert.equal(conv.liveDirty, false)
+
+    // Delayed 14/15 steps from the failed 503 land on disk before Turn 3 retry dispatches prompt.
+    const db = new DatabaseSync(join(home, 'agy', 'conversations', `${sid1}.db`))
+    try {
+      db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 14, 3, 0, zeroblob(0), ?)').run(
+        step1 + 1,
+        Buffer.from('DELAYED_14_LEAK', 'utf8'),
+      )
+      db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, 3, 0, zeroblob(0), ?)').run(
+        step1 + 2,
+        Buffer.from('DELAYED_15_LEAK', 'utf8'),
+      )
+    } finally {
+      db.close()
+    }
+
+    const c3 = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-DELAYED-1415',
+        system: 'Sys.',
+        messages: [u1, a1, { id: 'u2', role: 'user', content: [{ type: 'text', text: 'u2 clean retry' }] }],
+      }),
+    )
+    assert.equal(c3.at(-1)?.reason.kind, 'stop')
+    // Verify delayed 14/15 were truncated (replaced by u2 clean retry, NOT committed ahead of u2).
+    const dbAfter = new DatabaseSync(join(home, 'agy', 'conversations', `${sid1}.db`))
+    try {
+      const payloads = dbAfter.prepare('SELECT step_payload FROM steps ORDER BY idx ASC').all().map((r) => String(r.step_payload))
+      assert.equal(payloads.some((p) => p.includes('DELAYED_14_LEAK') || p.includes('DELAYED_15_LEAK')), false, 'delayed 14/15 must be truncated, not committed')
+    } finally {
+      dbAfter.close()
+    }
+  }
+
+  // 3. max_tokens continuation honors invalidation (epoch change / out-of-order / detached session) and never dispatches CONTINUE_PROMPT.
+  {
+    const { runtime } = makeRuntime(t)
+    const origPrompt = AcpProcess.prototype.prompt
+    let promptCalls = 0
+    const promptMaxHook = t.mock.method(AcpProcess.prototype, 'prompt', async function (sid, blocks) {
+      promptCalls++
+      if (promptCalls === 1) {
+        this.listeners.get(sid)?.onUpdate({
+          sessionUpdate: 'agent_message_chunk',
+          content: { type: 'text', text: 'part 1 ' },
+        })
+        // Invalidate epoch right as max_tokens returns so continuation MUST NOT dispatch!
+        const conv = runtime.conversations.get('S-MAX-INV')
+        if (conv) conv.epoch++
+        return { stopReason: 'max_tokens' }
+      }
+      return origPrompt.call(this, sid, blocks)
+    })
+    try {
+      await assert.rejects(
+        () =>
+          collect(
+            runtime.stream({
+              model: 'gemini-4-argon',
+              sessionId: 'S-MAX-INV',
+              system: 'Sys.',
+              messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'SAY hi\nSTOP max_tokens' }] }],
+            }),
+          ),
+        (err) => err?.code === 'ABORTED',
+      )
+      assert.equal(promptCalls, 1, 'max_tokens continuation must not dispatch CONTINUE_PROMPT after invalidation')
+    } finally {
+      promptMaxHook.mock.restore()
+    }
+  }
+})
+
+test('CP3b r3 Neon #320: late update during/before config awaits in-flight closeSession under maxLiveSessions=1 without RATE_LIMIT or ownership_blocked', async (t) => {
+  // 1. Late session/update injected AFTER setConfigOption resolves, with delayed closeSession and maxLiveSessions=1.
+  {
+    const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-late-cfg-delay-'))
+    t.after(() => rmSync(logDir, { recursive: true, force: true }))
+    const logFile = join(logDir, 'prompts.jsonl')
+    const { runtime } = makeRuntime(t, {
+      config: { maxLiveSessions: 1 },
+      env: { FAKE_AGY_LOG: logFile },
+    })
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1 cfg delay' }] }
+    const c1 = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-LATE-CFG-1', system: 'Sys.', messages: [u1] }),
+    )
+    const a1 = makeOwnAssistant('a1', c1)
+    const cp1 = captureAnchoredCheckpoint(runtime, 'S-LATE-CFG-1', [u1], 'a1', a1)
+    assert.ok(cp1)
+    stageAnchoredCheckpoint(runtime, 'S-LATE-CFG-1', cp1, [u1, a1])
+    const conv = runtime.conversations.get('S-LATE-CFG-1')
+    const sid1 = conv.session.sessionId
+    const proc1 = conv.session.process
+
+    const events = []
+    const origSetConfig = AcpProcess.prototype.setConfigOption
+    const origClose = AcpProcess.prototype.closeSession
+    const origFork = AcpProcess.prototype.forkSession
+    let injectedLate = false
+    const cfgHook = t.mock.method(AcpProcess.prototype, 'setConfigOption', async function (sid, cfgId, val) {
+      const res = await origSetConfig.call(this, sid, cfgId, val)
+      if (!injectedLate && sid === sid1 && cfgId === 'model') {
+        injectedLate = true
+        events.push('cfg:sent')
+        proc1.onNotification('session/update', {
+          sessionId: sid1,
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'LATE_AFTER_CFG' } },
+        })
+      }
+      return res
+    })
+    const closeHook = t.mock.method(AcpProcess.prototype, 'closeSession', async function (sid) {
+      if (sid === sid1) {
+        events.push('close:start')
+        await new Promise((r) => setTimeout(r, 80))
+        const closed = await origClose.call(this, sid)
+        events.push('close:end')
+        return closed
+      }
+      return origClose.call(this, sid)
+    })
+    const forkHook = t.mock.method(AcpProcess.prototype, 'forkSession', async function (params, listener, timeout) {
+      events.push('fork:start')
+      return origFork.call(this, params, listener, timeout)
+    })
+    const promptSpy = t.mock.method(AcpProcess.prototype, 'prompt')
+    try {
+      const c2 = await collect(
+        runtime.stream({
+          model: 'gemini-4-neon',
+          sessionId: 'S-LATE-CFG-1',
+          system: 'Sys.',
+          messages: [u1, a1, { id: 'u2', role: 'user', content: [{ type: 'text', text: 'after delayed cfg close' }] }],
+        }),
+      )
+      assert.equal(c2.at(-1)?.reason.kind, 'stop')
+      assert.equal(injectedLate, true)
+      assert.equal(promptSpy.mock.calls.some((call) => call.arguments[0] === sid1), false, 'must never prompt detached sid1')
+      const closeEndIdx = events.indexOf('close:end')
+      const forkStartIdx = events.indexOf('fork:start')
+      assert.ok(closeEndIdx >= 0 && forkStartIdx >= 0, `expected close:end and fork:start in ${events.join(',')}`)
+      assert.ok(closeEndIdx < forkStartIdx, `replan must await closeSession before forkSession (${events.join(',')})`)
+      const sid2 = conv.session.sessionId
+      assert.ok(sid2 && sid2 !== sid1)
+      const logs = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+      assert.equal(logs.at(-1).session, sid2)
+      assert.equal(logs.at(-1).text.includes('<conversation_history>'), false, 'must fork clean cp1 without ownership_blocked full replay')
+    } finally {
+      cfgHook.mock.restore()
+      closeHook.mock.restore()
+      forkHook.mock.restore()
+      promptSpy.mock.restore()
+    }
+  }
+
+  // 2. Late idle session/update between turns with delayed closeSession and maxLiveSessions=1 awaits in-flight close at start of recovery.
+  {
+    const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-late-idle-delay-'))
+    t.after(() => rmSync(logDir, { recursive: true, force: true }))
+    const logFile = join(logDir, 'prompts.jsonl')
+    const { runtime } = makeRuntime(t, {
+      config: { maxLiveSessions: 1 },
+      env: { FAKE_AGY_LOG: logFile },
+    })
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1 idle delay' }] }
+    const c1 = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-LATE-IDLE-1', system: 'Sys.', messages: [u1] }),
+    )
+    const a1 = makeOwnAssistant('a1', c1)
+    const cp1 = captureAnchoredCheckpoint(runtime, 'S-LATE-IDLE-1', [u1], 'a1', a1)
+    assert.ok(cp1)
+    stageAnchoredCheckpoint(runtime, 'S-LATE-IDLE-1', cp1, [u1, a1])
+    const conv = runtime.conversations.get('S-LATE-IDLE-1')
+    const sid1 = conv.session.sessionId
+    const proc1 = conv.session.process
+
+    const events = []
+    const origClose = AcpProcess.prototype.closeSession
+    const origFork = AcpProcess.prototype.forkSession
+    const closeHook = t.mock.method(AcpProcess.prototype, 'closeSession', async function (sid) {
+      if (sid === sid1) {
+        events.push('close:start')
+        await new Promise((r) => setTimeout(r, 80))
+        const closed = await origClose.call(this, sid)
+        events.push('close:end')
+        return closed
+      }
+      return origClose.call(this, sid)
+    })
+    const forkHook = t.mock.method(AcpProcess.prototype, 'forkSession', async function (params, listener, timeout) {
+      events.push('fork:start')
+      return origFork.call(this, params, listener, timeout)
+    })
+    try {
+      proc1.onNotification('session/update', {
+        sessionId: sid1,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'LATE_IDLE' } },
+      })
+      const c2 = await collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-LATE-IDLE-1',
+          system: 'Sys.',
+          messages: [u1, a1, { id: 'u2', role: 'user', content: [{ type: 'text', text: 'after idle late update' }] }],
+        }),
+      )
+      assert.equal(c2.at(-1)?.reason.kind, 'stop')
+      const closeEndIdx = events.indexOf('close:end')
+      const forkStartIdx = events.indexOf('fork:start')
+      assert.ok(closeEndIdx >= 0 && forkStartIdx >= 0, `expected close:end and fork:start in ${events.join(',')}`)
+      assert.ok(closeEndIdx < forkStartIdx, `recovery must await idle closeSession before forkSession (${events.join(',')})`)
+      const logs = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+      assert.equal(logs.at(-1).text.includes('<conversation_history>'), false, 'must fork clean cp1 without ownership_blocked full replay')
+    } finally {
+      closeHook.mock.restore()
+      forkHook.mock.restore()
+    }
+  }
+})
+
+test('CP3b r3 Neon #320: non-dormant branch B winning over dormant D deletes superseded resumableSessions entry and unblocks preservedLive/prevLive parking', async (t) => {
+  // 1. Uncheckpointed dormant D superseded by non-dormant branch B -> D removed & cleaned, source B preserved,
+  //    and subsequent preservedLive (:4765) + prevLive (:4845) can park in resumableSessions.
+  {
+    const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-branch-wins-dormant-'))
+    t.after(() => rmSync(logDir, { recursive: true, force: true }))
+    const logFile = join(logDir, 'prompts.jsonl')
+    const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1 common' }] }
+    const c1 = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-WIN-DORMANT', system: 'Sys.', messages: [u1] }),
+    )
+    const a1 = makeOwnAssistant('a1', c1)
+    const conv = runtime.conversations.get('S-WIN-DORMANT')
+    const sidD = conv.session.sessionId
+    const dbD = join(home, 'agy', 'conversations', `${sidD}.db`)
+    // Clear in-memory lastCleanCheckpoint so D represents an uncheckpointed dormant session.
+    conv.lastCleanCheckpoint = undefined
+    conv.lastCleanSnapshot = undefined
+    await runtime.parkOrCloseIdleSession(conv)
+    assert.equal(runtime.resumableSessions.get('S-WIN-DORMANT')?.snapshot.acpSessionId, sidD)
+    assert.equal(existsSync(dbD), true)
+
+    // Create longer branch B (2 turns) on an auxiliary conversation, then reset it preserving artifacts.
+    const u2 = { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2 branch B' }] }
+    const c2 = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-AUX-B', system: 'Sys.', messages: [u1, a1, u2] }),
+    )
+    const a2 = makeOwnAssistant('a2', c2)
+    const cpB = captureAnchoredCheckpoint(runtime, 'S-AUX-B', [u1, a1, u2], 'a2', a2)
+    assert.ok(cpB)
+    const sidB = cpB.acpSessionId
+    const dbB = join(home, 'agy', 'conversations', `${sidB}.db`)
+    await runtime.resetConversation('S-AUX-B', { preserveArtifacts: true })
+
+    // Stage branch B on S-WIN-DORMANT while uncheckpointed dormant D is parked in resumableSessions.
+    stageAnchoredCheckpoint(runtime, 'S-WIN-DORMANT', cpB, [u1, a1, u2, a2])
+    const u3 = { id: 'u3', role: 'user', content: [{ type: 'text', text: 'turn 3 on liveB' }] }
+    const rWin = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-WIN-DORMANT',
+        system: 'Sys.',
+        messages: [u1, a1, u2, a2, u3],
+      }),
+    )
+    assert.equal(rWin.at(-1)?.reason.kind, 'stop')
+    const a3 = makeOwnAssistant('a3', rWin)
+    const liveB = conv.session?.sessionId
+    assert.ok(liveB && liveB !== sidD)
+    assert.equal(runtime.resumableSessions.has('S-WIN-DORMANT'), false, 'winning branch B must remove superseded dormant D from resumableSessions')
+    assert.equal(existsSync(dbD), false, 'uncheckpointed superseded dormant D DB must be cleaned up')
+    assert.equal(existsSync(dbB), true, 'checkpointed source B DB must remain preserved')
+
+    // Create an even longer branch C (4 turns, sharing liveB's [u1..a3] prefix, plus 1 extra turn so fork truncates + calls resumeSession)
+    // whose post-open resume will later fail to exercise :4765 preservedLive parking.
+    const u4 = { id: 'u4', role: 'user', content: [{ type: 'text', text: 'turn 4 branch C' }] }
+    const c4 = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-AUX-C', system: 'Sys.', messages: [u1, a1, u2, a2, u3, a3, u4] }),
+    )
+    const a4 = makeOwnAssistant('a4', c4)
+    const cpC = captureAnchoredCheckpoint(runtime, 'S-AUX-C', [u1, a1, u2, a2, u3, a3, u4], 'a4', a4)
+    assert.ok(cpC)
+    const sidC = cpC.acpSessionId
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-AUX-C',
+        system: 'Sys.',
+        messages: [u1, a1, u2, a2, u3, a3, u4, a4, { id: 'u4-extra', role: 'user', content: [{ type: 'text', text: 'extra past cpC' }] }],
+      }),
+    )
+    await runtime.resetConversation('S-AUX-C', { preserveArtifacts: true })
+
+    // Now stage longer C whose post-open resume fails -> preservedLive (liveB) must park cleanly at :4765 and resume without full replay!
+    runtime.syncBranchState('S-WIN-DORMANT', {
+      sessionId: 'S-WIN-DORMANT',
+      leafId: null,
+      branchEntryIds: [],
+      committedToolCallIds: new Set(),
+      completedToolCallIds: new Set(),
+      pendingToolCallIds: new Set(),
+      projectedToolCallIds: new Set(),
+      projectedToolResultIds: new Set(),
+      projectedStrictKeys: [u1, a1, u2, a2, u3, a3, u4, a4].map((m) => prefixContentKey(m, 'antigravity-acp', 'strict')),
+      candidates: [cpC],
+    })
+    const origResume = AcpProcess.prototype.resumeSession
+    let mutatedCSid
+    const resumeFailC = t.mock.method(AcpProcess.prototype, 'resumeSession', async function (params, listener, timeout) {
+      const res = await origResume.call(this, params, listener, timeout)
+      if (params.sessionId !== liveB && params.sessionId !== sidB && params.sessionId !== sidC) {
+        mutatedCSid = params.sessionId
+        const db = new DatabaseSync(join(home, 'agy', 'conversations', `${mutatedCSid}.db`))
+        try {
+          db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, step_payload) VALUES (99, 15, 3, 0, ?)').run(Buffer.alloc(0))
+        } finally {
+          db.close()
+        }
+      }
+      return res
+    })
+    try {
+      const rFallback = await collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-WIN-DORMANT',
+          system: 'Sys.',
+          messages: [u1, a1, u2, a2, u3, a3, u4, a4, { id: 'u5', role: 'user', content: [{ type: 'text', text: 'after C post-open fail' }] }],
+        }),
+      )
+      assert.equal(rFallback.at(-1)?.reason.kind, 'stop')
+      assert.ok(mutatedCSid)
+      assert.equal(conv.session?.sessionId, liveB, 'preservedLive liveB must park at :4765 and resume when C fails post-open')
+    } finally {
+      resumeFailC.mock.restore()
+    }
+
+    // And when falling back to fresh_new fails in establishSession (:4845), prevLive (liveB) must park into resumableSessions!
+    const newFail = t.mock.method(AcpProcess.prototype, 'newSession', async () => {
+      throw new JsonRpcRemoteError('session/new', { code: -32603, message: 'new fail' })
+    })
+    try {
+      await assert.rejects(
+        () =>
+          collect(
+            runtime.stream({
+              model: 'gemini-4-argon',
+              sessionId: 'S-WIN-DORMANT',
+              system: 'Different Sys.',
+              messages: [{ id: 'u5', role: 'user', content: [{ type: 'text', text: 'fresh fail' }] }],
+            }),
+          ),
+        (err) => err?.code === 'PROVIDER_ERROR',
+      )
+      assert.equal(runtime.resumableSessions.get('S-WIN-DORMANT')?.snapshot.acpSessionId, liveB, 'prevLive liveB must park at :4845 when resumableSessions was cleared')
+    } finally {
+      newFail.mock.restore()
+    }
+  }
+
+  // 2. Checkpointed dormant D superseded by non-dormant branch B is removed from resumableSessions while D DB stays preserved.
+  {
+    const { runtime, home } = makeRuntime(t)
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1 protected' }] }
+    const c1 = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-WIN-PROT', system: 'Sys.', messages: [u1] }),
+    )
+    const a1 = makeOwnAssistant('a1', c1)
+    const cpD = captureAnchoredCheckpoint(runtime, 'S-WIN-PROT', [u1], 'a1', a1)
+    assert.ok(cpD)
+    const sidD = cpD.acpSessionId
+    const dbD = join(home, 'agy', 'conversations', `${sidD}.db`)
+    await runtime.parkOrCloseIdleSession(runtime.conversations.get('S-WIN-PROT'))
+    assert.equal(runtime.resumableSessions.get('S-WIN-PROT')?.snapshot.acpSessionId, sidD)
+
+    const u2 = { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2 branch' }] }
+    const c2 = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-AUX-PROT', system: 'Sys.', messages: [u1, a1, u2] }),
+    )
+    const a2 = makeOwnAssistant('a2', c2)
+    const cpB = captureAnchoredCheckpoint(runtime, 'S-AUX-PROT', [u1, a1, u2], 'a2', a2)
+    assert.ok(cpB)
+    await runtime.resetConversation('S-AUX-PROT', { preserveArtifacts: true })
+
+    stageAnchoredCheckpoint(runtime, 'S-WIN-PROT', cpB, [u1, a1, u2, a2])
+    const res = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-WIN-PROT',
+        system: 'Sys.',
+        messages: [u1, a1, u2, a2, { id: 'u3', role: 'user', content: [{ type: 'text', text: 'win over protected dormant' }] }],
+      }),
+    )
+    assert.equal(res.at(-1)?.reason.kind, 'stop')
+    assert.equal(runtime.resumableSessions.has('S-WIN-PROT'), false)
+    assert.equal(existsSync(dbD), true, 'checkpoint-protected dormant D DB must be preserved')
+  }
+})
+
+test('CP3b r2: completed steer+park advances clean with preSteer + steerBlocks + tool delta, reuses session with zero replay, and fails closed when incomplete or mixed', async (t) => {
+  const { PassThrough } = await import('node:stream')
+  const { DatabaseSync } = await import('node:sqlite')
+  const { mkdirSync } = await import('node:fs')
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-steer-clean-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logFile = join(logDir, 'prompts.jsonl')
+
+  const toolA = { name: 'alpha', description: 'A', parameters: { type: 'object' } }
+  const toolB = { name: 'beta', description: 'B', parameters: { type: 'object' } }
+
+  // 1. Realistic fake-agy full success: Turn 0 -> Turn 1a park -> Turn 1b steer + toolDelta -> clean checkpoint -> Turn 2 zero replay!
+  {
+    const { runtime, home } = makeRuntime(t, {
+      env: { FAKE_AGY_LOG: logFile, FAKE_AGY_REALISTIC_STEPS: '1' },
+    })
+    const newSpy = t.mock.method(AcpProcess.prototype, 'newSession')
+    const forkSpy = t.mock.method(AcpProcess.prototype, 'forkSession')
+    const resumeSpy = t.mock.method(AcpProcess.prototype, 'resumeSession')
+    try {
+      const u0 = { id: 'u0', role: 'user', content: [{ type: 'text', text: 'init' }] }
+      const r0 = await collect(
+        runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-STEER-CLEAN', system: 'Sys.', tools: [toolA], messages: [u0] }),
+      )
+      const a0 = makeOwnAssistant('a0', r0)
+      const conv = runtime.conversations.get('S-STEER-CLEAN')
+      const sid = conv.session.sessionId
+
+      const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'INPLACE_CALL alpha {"x":1}' }] }
+      const r1a = await collect(
+        runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-STEER-CLEAN', system: 'Sys.', tools: [toolA], messages: [u0, a0, u1] }),
+      )
+      const tc1 = r1a.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+      assert.ok(tc1)
+
+      const uSteer = { id: 'u-steer', role: 'user', content: [{ type: 'text', text: 'steer after park' }] }
+      const msgs1b = [
+        u0,
+        a0,
+        u1,
+        { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tc1] },
+        { id: 'tr1', role: 'tool', toolCallId: tc1.id, content: [{ type: 'text', text: 'ALPHA_OK' }] },
+        uSteer,
+      ]
+      const r1b = await collect(
+        runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-STEER-CLEAN', system: 'Sys.', tools: [toolA, toolB], messages: msgs1b }),
+      )
+      assert.equal(r1b.at(-1)?.reason.kind, 'stop')
+      assert.equal(conv.session?.sessionId, sid)
+      assert.equal(conv.liveDirty, false, 'completed steer+park must clear liveDirty and advance clean')
+      assert.equal(conv.snapshot?.prefixKeys?.length, 6, 'snapshot must cover u0..uSteer')
+      assert.ok(conv.snapshot?.knownTools?.beta, 'snapshot must record applied toolB delta')
+      const postCursors = readSessionCursors(home, sid)
+      const cp = runtime.captureCheckpoint('S-STEER-CLEAN')
+      assert.ok(cp, 'completed steer+park must produce a clean checkpoint')
+      assert.equal(cp.lastStepIdx, postCursors.lastStepIdx)
+
+      const aSteer = makeOwnAssistant('a-steer', r1b)
+      const u2 = { id: 'u2', role: 'user', content: [{ type: 'text', text: 'post steer follow' }] }
+      const r2 = await collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-STEER-CLEAN',
+          system: 'Sys.',
+          tools: [toolA, toolB],
+          messages: [...msgs1b, aSteer, u2],
+        }),
+      )
+      assert.equal(r2.at(-1)?.reason.kind, 'stop')
+      assert.equal(conv.session?.sessionId, sid)
+      assert.equal(newSpy.mock.callCount(), 1)
+      assert.equal(forkSpy.mock.callCount(), 0)
+      assert.equal(resumeSpy.mock.callCount(), 0)
+      const logs = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+      assert.equal(logs.at(-1).text.includes('<conversation_history>'), false, 'post-turn must not replay history')
+      assert.equal(logs.at(-1).text.includes('beta'), false, 'post-turn must not re-send toolB delta')
+      assert.match(logs.at(-1).text, /post steer follow/)
+    } finally {
+      newSpy.mock.restore()
+      forkSpy.mock.restore()
+      resumeSpy.mock.restore()
+    }
+  }
+
+  // 2. Realistic steer+park with mixed text+image steer (toolDelta text + steer image) also advances clean!
+  {
+    const { runtime } = makeRuntime(t, {
+      env: { FAKE_AGY_LOG: logFile, FAKE_AGY_REALISTIC_STEPS: '1' },
+    })
+    const imgB64 = Buffer.from('steer-img-bytes', 'utf8').toString('base64')
+    const u1 = { id: 'um1', role: 'user', content: [{ type: 'text', text: 'INPLACE_CALL alpha {"x":2}' }] }
+    const r1a = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-STEER-IMG', system: 'Sys.', tools: [toolA], messages: [u1] }),
+    )
+    const tc1 = r1a.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    assert.ok(tc1)
+    const conv = runtime.conversations.get('S-STEER-IMG')
+    const sid = conv.session.sessionId
+    const uSteerImg = {
+      id: 'um-steer',
+      role: 'user',
+      content: [{ type: 'text', text: 'inspect image' }, { type: 'image', data: imgB64, mimeType: 'image/png' }],
+    }
+    const msgs1b = [
+      u1,
+      { id: 'am1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tc1] },
+      { id: 'trm1', role: 'tool', toolCallId: tc1.id, content: [{ type: 'text', text: 'IMG_OK' }] },
+      uSteerImg,
+    ]
+    const r1b = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-STEER-IMG', system: 'Sys.', tools: [toolA, toolB], messages: msgs1b }),
+    )
+    assert.equal(r1b.at(-1)?.reason.kind, 'stop')
+    assert.equal(conv.liveDirty, false)
+    assert.equal(conv.snapshot?.prefixKeys?.length, 4)
+    assert.ok(runtime.captureCheckpoint('S-STEER-IMG'))
+
+    const r2 = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-STEER-IMG',
+        system: 'Sys.',
+        tools: [toolA, toolB],
+        messages: [...msgs1b, makeOwnAssistant('am2', r1b), { id: 'um2', role: 'user', content: [{ type: 'text', text: 'after mixed steer' }] }],
+      }),
+    )
+    assert.equal(r2.at(-1)?.reason.kind, 'stop')
+    assert.equal(conv.session?.sessionId, sid)
+    const logs = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    assert.equal(logs.at(-1).text.includes('<conversation_history>'), false)
+  }
+
+  // 3. Negative checks: incomplete 132 (status=9) or mixed order (14_steer before 132) NEVER publish clean!
+  const varint = (n) => {
+    const out = []
+    let v = BigInt(n)
+    while (v >= 0x80n) {
+      out.push(Number((v & 0x7fn) | 0x80n))
+      v >>= 7n
+    }
+    out.push(Number(v))
+    return Buffer.from(out)
+  }
+  const strField = (num, text) => {
+    const b = Buffer.from(text, 'utf8')
+    return Buffer.concat([varint((num << 3) | 2), varint(b.length), b])
+  }
+  const bytesField = (num, buf) =>
+    Buffer.concat([varint((num << 3) | 2), varint(buf.length), buf])
+  const varintField = (num, val) =>
+    Buffer.concat([varint((num << 3) | 0), varint(val)])
+  const encodeChatToolCall = (tc) =>
+    Buffer.concat([strField(1, tc.id), strField(2, tc.name), strField(3, tc.argumentsJson)])
+  const encodeStepMeta = (execId, tc) =>
+    Buffer.concat([...(tc ? [bytesField(4, encodeChatToolCall(tc))] : []), strField(12, execId)])
+  const encodePlanner15 = (text, sr, toolCalls = []) =>
+    Buffer.concat([
+      ...(text ? [strField(1, text)] : []),
+      ...toolCalls.map((tc) => bytesField(7, encodeChatToolCall(tc))),
+      varintField(12, sr),
+    ])
+  const encodeGenaiStruct = (obj) =>
+    Buffer.concat(
+      Object.entries(obj).map(([k, v]) => {
+        const f64 = Buffer.allocUnsafe(8)
+        f64.writeDoubleLE(Number(v), 0)
+        const val = typeof v === 'number'
+          ? Buffer.concat([varint((2 << 3) | 1), f64])
+          : strField(3, String(v))
+        return bytesField(1, Buffer.concat([strField(1, k), bytesField(2, val)]))
+      }),
+    )
+  const encodeGenericCall = (id, name, args) =>
+    bytesField(3, Buffer.concat([strField(1, id), bytesField(6, Buffer.concat([strField(1, name), strField(2, 'host'), bytesField(3, encodeGenaiStruct(args))]))]))
+  const encodeGenericDone = (id, name, args, resultText) => {
+    const callStep = encodeGenericCall(id, name, args)
+    const tr = Buffer.concat([strField(1, id), bytesField(7, Buffer.concat([strField(1, name), strField(2, 'host'), bytesField(7, strField(3, resultText))]))])
+    return Buffer.concat([bytesField(2, bytesField(9, tr)), callStep])
+  }
+
+  for (const mode of ['incomplete_132', 'mixed_order']) {
+    const homeNeg = mkdtempSync(join(tmpdir(), `pi-agy-steer-neg-${mode}-`))
+    const openDbs = []
+    let promptIdx = 0
+    let firstReqId
+    const rNeg = new AntigravityRuntime({
+      config: { ...DEFAULT_CONFIG, command: fakeAgy, home: homeNeg, requireDoorstop: false, parkSettleMs: 30 },
+      spawnAcp: () => {
+        const stdin = new PassThrough()
+        const stdout = new PassThrough()
+        const exited = Promise.withResolvers()
+        const sid = `s-neg-${mode}`
+        let db
+        let sSeq = 0
+        let mcp = null
+        const terminate = () => {
+          for (const d of openDbs) { try { d.close() } catch {} }
+          stdin.destroy()
+          stdout.end()
+          exited.resolve({ code: 0, signal: null })
+        }
+        stdin.on('data', (chunk) => {
+          for (const line of String(chunk).split('\n').filter(Boolean)) {
+            const req = JSON.parse(line)
+            if (req.method === 'initialize') {
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentInfo: { name: 'fake', version: '1.5.29' } } })}\n`)
+            } else if (req.method === 'session/new') {
+              mcp = req.params.mcpServers?.[0] ?? null
+              const convDir = join(homeNeg, 'agy', 'conversations')
+              mkdirSync(convDir, { recursive: true })
+              db = new DatabaseSync(join(convDir, `${sid}.db`))
+              openDbs.push(db)
+              db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, has_subtrajectory INTEGER NOT NULL DEFAULT 0, metadata BLOB, error_details BLOB, task_details BLOB, step_payload BLOB); CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL, size INTEGER NOT NULL DEFAULT 0); CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);')
+              sSeq = 0
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: sid, configOptions: [] } })}\n`)
+            } else if (req.method === 'session/set_config_option') {
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { configOptions: [] } })}\n`)
+            } else if (req.method === 'session/prompt') {
+              promptIdx++
+              const text = req.params.prompt.filter((b) => b.type === 'text').map((b) => b.text).join('')
+              const tc = { id: 'agy-neg-1', name: 'alpha', argumentsJson: '{"x":1}' }
+              if (promptIdx === 1) {
+                firstReqId = req.id
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 14, 3, 0, ?, ?)').run(sSeq++, encodeStepMeta('exec-1'), strField(1, text))
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, 3, 0, ?, ?)').run(sSeq++, encodeStepMeta('exec-1'), encodePlanner15(undefined, 2, [tc]))
+                if (mode === 'incomplete_132') {
+                  db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 132, 9, 0, ?, ?)').run(sSeq++, encodeStepMeta('exec-1', tc), encodeGenericCall(tc.id, 'alpha', { x: 1 }))
+                }
+                const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }
+                for (const h of mcp?.headers ?? []) headers[h.name.toLowerCase()] = h.value
+                void fetch(mcp.url, {
+                  method: 'POST',
+                  headers,
+                  body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'alpha', arguments: { x: 1 }, _meta: { 'antigravity.google/conversation_id': sid } } }),
+                }).then(async (res) => {
+                  await res.text()
+                  if (mode === 'mixed_order') {
+                    // Mixed: 132 DONE appended AFTER 14_steer!
+                    db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 132, 3, 0, ?, ?)').run(sSeq++, encodeStepMeta('exec-1', tc), encodeGenericDone(tc.id, 'alpha', { x: 1 }, 'NEG_OK'))
+                  }
+                  db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, 3, 0, ?, ?)').run(sSeq++, encodeStepMeta('exec-1'), encodePlanner15('NEG_DONE', 2))
+                  stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'NEG_DONE' } } } })}\n`)
+                  stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: firstReqId, result: { stopReason: 'end_turn' } })}\n`)
+                }).catch(() => {})
+              } else {
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 14, 3, 0, ?, ?)').run(sSeq++, encodeStepMeta('exec-1'), strField(1, text))
+                const oldId = firstReqId
+                firstReqId = req.id
+                stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: oldId, result: { stopReason: 'end_turn' } })}\n`)
+              }
+            } else if (req.method === 'session/close') {
+              db?.close()
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: {} })}\n`)
+            }
+          }
+        })
+        return { stdin, stdout, exited: exited.promise, terminate, stderrTail: () => '' }
+      },
+      runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+      log: { info() {}, warn() {} },
+      onModelsChanged() {},
+    })
+    t.after(async () => {
+      await rNeg.dispose()
+      rmSync(homeNeg, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    })
+
+    const uN1 = { id: 'un1', role: 'user', content: [{ type: 'text', text: 'run neg' }] }
+    const rN1 = await collect(rNeg.stream({ model: 'gemini-4-argon', sessionId: `S-NEG-${mode}`, tools: [toolA], messages: [uN1] }))
+    const tcN1 = rN1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    assert.ok(tcN1)
+    const rN2 = await collect(
+      rNeg.stream({
+        model: 'gemini-4-argon',
+        sessionId: `S-NEG-${mode}`,
+        tools: [toolA, toolB],
+        messages: [
+          uN1,
+          { id: 'an1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tcN1] },
+          { id: 'trn1', role: 'tool', toolCallId: tcN1.id, content: [{ type: 'text', text: 'NEG_OK' }] },
+          { id: 'un2', role: 'user', content: [{ type: 'text', text: 'steer neg' }] },
+        ],
+      }),
+    )
+    assert.equal(rN2.at(-1)?.reason.kind, 'stop')
+    const convN = rNeg.conversations.get(`S-NEG-${mode}`)
+    assert.equal(convN.liveDirty, true, `${mode} must keep liveDirty=true`)
+    assert.equal(convN.snapshot?.prefixKeys?.length ?? 0, 0, `${mode} must never advance snapshot`)
+    assert.equal(convN.session.knownTools.has('beta'), false, `${mode} must not retain unverified toolB delta`)
+    assert.equal(rNeg.captureCheckpoint(`S-NEG-${mode}`), undefined, `${mode} must never publish clean checkpoint`)
+  }
+})
+
+test('CP3b r2: failed deliverToolResult cancels before close and awaits isolateSession before rejecting', async (t) => {
+  const { PassThrough } = await import('node:stream')
+  const home = mkdtempSync(join(tmpdir(), 'pi-agy-deliver-fail-'))
+  const rpcOrder = []
+  let closeResolved = false
+  const runtime = new AntigravityRuntime({
+    config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false, parkSettleMs: 30 },
+    spawnAcp: () => {
+      const stdin = new PassThrough()
+      const stdout = new PassThrough()
+      const exited = Promise.withResolvers()
+      const sid = 's-deliv-fail'
+      let mcp = null
+      const terminate = () => {
+        stdin.destroy()
+        stdout.end()
+        exited.resolve({ code: 0, signal: null })
+      }
+      stdin.on('data', (chunk) => {
+        for (const line of String(chunk).split('\n').filter(Boolean)) {
+          const req = JSON.parse(line)
+          rpcOrder.push(req.method)
+          if (req.method === 'initialize') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentInfo: { name: 'fake', version: '1.5.29' } } })}\n`)
+          } else if (req.method === 'session/new') {
+            mcp = req.params.mcpServers?.[0] ?? null
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: sid, configOptions: [] } })}\n`)
+          } else if (req.method === 'session/set_config_option') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { configOptions: [] } })}\n`)
+          } else if (req.method === 'session/prompt') {
+            const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }
+            for (const h of mcp?.headers ?? []) headers[h.name.toLowerCase()] = h.value
+            void fetch(mcp.url, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'bash', arguments: { cmd: 'x' }, _meta: { 'antigravity.google/conversation_id': sid } } }),
+            }).catch(() => {})
+          } else if (req.method === 'session/close') {
+            setTimeout(() => {
+              closeResolved = true
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: {} })}\n`)
+            }, 35)
+          }
+        }
+      })
+      return { stdin, stdout, exited: exited.promise, terminate, stderrTail: () => '' }
+    },
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+    log: { info() {}, warn() {} },
+    onModelsChanged() {},
+  })
+  t.after(async () => {
+    await runtime.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  })
+
+  const tools = [{ name: 'bash', description: 'Run', parameters: { type: 'object' } }]
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'run' }] }
+  const r1 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-DELIV-FAIL', tools, messages: [u1] }))
+  const tc1 = r1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  assert.ok(tc1)
+
+  const conv = runtime.conversations.get('S-DELIV-FAIL')
+  const handoffTurn = conv.parkedHandoff.turn
+  const origDeliver = handoffTurn.deliverToolResult.bind(handoffTurn)
+  handoffTurn.deliverToolResult = () => false
+  try {
+    await assert.rejects(
+      () =>
+        collect(
+          runtime.stream({
+            model: 'gemini-4-argon',
+            sessionId: 'S-DELIV-FAIL',
+            tools,
+            messages: [
+              u1,
+              { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tc1] },
+              { id: 'tr1', role: 'tool', toolCallId: tc1.id, content: [{ type: 'text', text: 'ok' }] },
+            ],
+          }),
+        ),
+      (err) => err?.code === 'TRANSPORT',
+    )
+    assert.equal(closeResolved, true, 'isolateSession (closeSession) must be awaited before rejecting')
+    const cancelIdx = rpcOrder.indexOf('session/cancel')
+    const closeIdx = rpcOrder.indexOf('session/close')
+    assert.ok(cancelIdx >= 0, 'session/cancel must be sent')
+    assert.ok(closeIdx > cancelIdx, `session/cancel must precede session/close (got ${JSON.stringify(rpcOrder)})`)
+    assert.equal(conv.session, undefined)
+    assert.equal(conv.needsRebuild, true)
+    assert.equal(runtime.isolatedSids.has('s-deliv-fail'), true)
+  } finally {
+    handoffTurn.deliverToolResult = origDeliver
+  }
+})
+
+test('CP3b r2 (#282): absent B2 after proven B1 fences B3 progress at B1 and replays cleanly without re-running tools', async (t) => {
+  const { PassThrough } = await import('node:stream')
+  const { DatabaseSync } = await import('node:sqlite')
+  const { mkdirSync } = await import('node:fs')
+  const home = mkdtempSync(join(tmpdir(), 'pi-agy-absent-b2-'))
+  const openDbs = []
+  const seenPrompts = []
+  let promptNum = 0
+  let sidCount = 0
+  const varint = (n) => {
+    const out = []
+    let v = BigInt(n)
+    while (v >= 0x80n) {
+      out.push(Number((v & 0x7fn) | 0x80n))
+      v >>= 7n
+    }
+    out.push(Number(v))
+    return Buffer.from(out)
+  }
+  const strField = (num, text) => {
+    const b = Buffer.from(text, 'utf8')
+    return Buffer.concat([varint((num << 3) | 2), varint(b.length), b])
+  }
+  const bytesField = (num, buf) => Buffer.concat([varint((num << 3) | 2), varint(buf.length), buf])
+  const varintField = (num, val) => Buffer.concat([varint((num << 3) | 0), varint(val)])
+  const encodeChatToolCall = (tc) => Buffer.concat([strField(1, tc.id), strField(2, tc.name), strField(3, tc.argumentsJson)])
+  const encodeStepMeta = (execId, tc) => Buffer.concat([...(tc ? [bytesField(4, encodeChatToolCall(tc))] : []), strField(12, execId)])
+  const encodePlanner15 = (text, sr, toolCalls = []) =>
+    Buffer.concat([...(text ? [strField(1, text)] : []), ...toolCalls.map((tc) => bytesField(7, encodeChatToolCall(tc))), varintField(12, sr)])
+  const encodeGenaiStruct = (obj) =>
+    Buffer.concat(
+      Object.entries(obj).map(([k, v]) => {
+        const f64 = Buffer.allocUnsafe(8)
+        f64.writeDoubleLE(Number(v), 0)
+        const val = typeof v === 'number'
+          ? Buffer.concat([varint((2 << 3) | 1), f64])
+          : strField(3, String(v))
+        return bytesField(1, Buffer.concat([strField(1, k), bytesField(2, val)]))
+      }),
+    )
+  const encodeGenericCall = (id, name, args) =>
+    bytesField(3, Buffer.concat([strField(1, id), bytesField(6, Buffer.concat([strField(1, name), strField(2, 'host'), bytesField(3, encodeGenaiStruct(args))]))]))
+  const encodeGenericDone = (id, name, args, resultText) => {
+    const callStep = encodeGenericCall(id, name, args)
+    const tr = Buffer.concat([strField(1, id), bytesField(7, Buffer.concat([strField(1, name), strField(2, 'host'), bytesField(7, strField(3, resultText))]))])
+    return Buffer.concat([bytesField(2, bytesField(9, tr)), callStep])
+  }
+
+  const runtime = new AntigravityRuntime({
+    config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false, parkSettleMs: 30 },
+    spawnAcp: () => {
+      const stdin = new PassThrough()
+      const stdout = new PassThrough()
+      const exited = Promise.withResolvers()
+      let db
+      let sIdx = 0
+      let mcp = null
+      let activeSid = null
+      const terminate = () => {
+        for (const d of openDbs) { try { d.close() } catch {} }
+        stdin.destroy()
+        stdout.end()
+        exited.resolve({ code: 0, signal: null })
+      }
+      stdin.on('data', (chunk) => {
+        for (const line of String(chunk).split('\n').filter(Boolean)) {
+          const req = JSON.parse(line)
+          if (req.method === 'initialize') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentInfo: { name: 'fake', version: '1.5.29' } } })}\n`)
+          } else if (req.method === 'session/new') {
+            activeSid = `s-abs-${++sidCount}`
+            mcp = req.params.mcpServers?.[0] ?? null
+            const convDir = join(home, 'agy', 'conversations')
+            mkdirSync(convDir, { recursive: true })
+            db = new DatabaseSync(join(convDir, `${activeSid}.db`))
+            openDbs.push(db)
+            db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, has_subtrajectory INTEGER NOT NULL DEFAULT 0, metadata BLOB, error_details BLOB, task_details BLOB, step_payload BLOB); CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL, size INTEGER NOT NULL DEFAULT 0); CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);')
+            sIdx = 0
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: activeSid, configOptions: [] } })}\n`)
+          } else if (req.method === 'session/resume') {
+            activeSid = req.params.sessionId
+            mcp = req.params.mcpServers?.[0] ?? null
+            const convDir = join(home, 'agy', 'conversations')
+            db = new DatabaseSync(join(convDir, `${activeSid}.db`))
+            openDbs.push(db)
+            sIdx = Number(db.prepare('SELECT COALESCE(MAX(idx) + 1, 0) AS n FROM steps').get().n)
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: activeSid, configOptions: [] } })}\n`)
+          } else if (req.method === 'session/set_config_option') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { configOptions: [] } })}\n`)
+          } else if (req.method === 'session/prompt') {
+            promptNum++
+            const text = req.params.prompt.filter((b) => b.type === 'text').map((b) => b.text).join('')
+            seenPrompts.push(text)
+            if (promptNum === 1) {
+              db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 14, 3, 0, ?, ?)').run(sIdx++, encodeStepMeta('exec-1'), strField(1, text))
+              const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }
+              for (const h of mcp?.headers ?? []) headers[h.name.toLowerCase()] = h.value
+              const callMcp = (name, args) =>
+                fetch(mcp.url, {
+                  method: 'POST',
+                  headers,
+                  body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args, _meta: { 'antigravity.google/conversation_id': activeSid } } }),
+                }).then((res) => res.text())
+              void (async () => {
+                // B1: 15(stop=2, f7=[c1]) -> 132(c1 DONE)
+                const c1 = { id: 'agy-b1', name: 't1', argumentsJson: '{"round":1}' }
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, 3, 0, ?, ?)').run(sIdx++, encodeStepMeta('exec-1'), encodePlanner15(undefined, 2, [c1]))
+                const s1 = sIdx++
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 132, 9, 0, ?, ?)').run(s1, encodeStepMeta('exec-1', c1), encodeGenericCall(c1.id, 't1', { round: 1 }))
+                await callMcp('t1', { round: 1 })
+                db.prepare('UPDATE steps SET status = 3, step_payload = ? WHERE idx = ?').run(encodeGenericDone(c1.id, 't1', { round: 1 }, 'B1_RES'), s1)
+
+                // B2: emits MCP call with ZERO DB rows at all (completely absent B2!).
+                await callMcp('t2', { round: 2 })
+
+                // B3: valid 15(stop=2, f7=[c3]) -> 132(c3 DONE) -> 15(stop=2, plain, 'B3_FINAL')
+                const c3 = { id: 'agy-b3', name: 't3', argumentsJson: '{"round":3}' }
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, 3, 0, ?, ?)').run(sIdx++, encodeStepMeta('exec-1'), encodePlanner15(undefined, 2, [c3]))
+                const s3 = sIdx++
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 132, 9, 0, ?, ?)').run(s3, encodeStepMeta('exec-1', c3), encodeGenericCall(c3.id, 't3', { round: 3 }))
+                await callMcp('t3', { round: 3 })
+                db.prepare('UPDATE steps SET status = 3, step_payload = ? WHERE idx = ?').run(encodeGenericDone(c3.id, 't3', { round: 3 }, 'B3_RES'), s3)
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, 3, 0, ?, ?)').run(sIdx++, encodeStepMeta('exec-1'), encodePlanner15('B3_FINAL', 2))
+                stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: activeSid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'B3_FINAL' } } } })}\n`)
+                stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } })}\n`)
+              })().catch(() => {})
+            } else {
+              db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 14, 3, 0, ?, ?)').run(sIdx++, encodeStepMeta('exec-2'), strField(1, text))
+              db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, 3, 0, ?, ?)').run(sIdx++, encodeStepMeta('exec-2'), encodePlanner15('AFTER_ABSENT_B2', 2))
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: activeSid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'AFTER_ABSENT_B2' } } } })}\n`)
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } })}\n`)
+            }
+          } else if (req.method === 'session/close') {
+            db?.close()
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: {} })}\n`)
+          }
+        }
+      })
+      return { stdin, stdout, exited: exited.promise, terminate, stderrTail: () => '' }
+    },
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+    log: { info() {}, warn() {} },
+    onModelsChanged() {},
+  })
+  t.after(async () => {
+    await runtime.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  })
+
+  const tools = [
+    { name: 't1', description: 'T1', parameters: { type: 'object' } },
+    { name: 't2', description: 'T2', parameters: { type: 'object' } },
+    { name: 't3', description: 'T3', parameters: { type: 'object' } },
+  ]
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'run 3 with absent b2' }] }
+  const r1 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-ABS-B2', tools, messages: [u1] }))
+  const c1 = r1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  const conv = runtime.conversations.get('S-ABS-B2')
+  const initialSid = conv.session.sessionId
+
+  const m1 = [u1, { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [c1] }, { id: 'tr1', role: 'tool', toolCallId: c1.id, content: [{ type: 'text', text: 'B1_RES' }] }]
+  const r2 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-ABS-B2', tools, messages: m1 }))
+  const c2 = r2.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  assert.equal(conv.parkedHandoff?.preCoveredCount, 3)
+
+  const m2 = [...m1, { id: 'a2', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [c2] }, { id: 'tr2', role: 'tool', toolCallId: c2.id, content: [{ type: 'text', text: 'B2_RES' }] }]
+  const r3 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-ABS-B2', tools, messages: m2 }))
+  const c3 = r3.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  assert.equal(conv.parkedHandoff?.unprovenPriorBatch, true, 'absent B2 must fence subsequent parked handoffs')
+  assert.equal(conv.snapshot?.prefixKeys?.length, 3)
+
+  const m3 = [...m2, { id: 'a3', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [c3] }, { id: 'tr3', role: 'tool', toolCallId: c3.id, content: [{ type: 'text', text: 'B3_RES' }] }]
+  const rFinal = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-ABS-B2', tools, messages: m3 }))
+  assert.equal(rFinal.at(-1)?.reason.kind, 'stop')
+  assert.equal(conv.snapshot?.prefixKeys?.length, 3, 'B3 final answer MUST fence at B1 and never publish through absent B2')
+  assert.equal(conv.snapshot?.cursors?.lastStepIdx, 2)
+  assert.equal(conv.liveDirty, true)
+  assert.equal(runtime.captureCheckpoint('S-ABS-B2'), undefined)
+
+  const rNext = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-ABS-B2',
+      tools,
+      messages: [...m3, makeOwnAssistant('a4', rFinal), { id: 'u2', role: 'user', content: [{ type: 'text', text: 'follow after absent b2' }] }],
+    }),
+  )
+  assert.equal(rNext.at(-1)?.reason.kind, 'stop')
+  assert.equal(conv.session?.sessionId, initialSid, 'resumes B1 prefix in-place via session/resume')
+  assert.equal(seenPrompts.at(-1).includes('B1_RES'), false, 'proven B1 stays in SQLite prefix')
+  assert.match(seenPrompts.at(-1), /B2_RES/)
+  assert.match(seenPrompts.at(-1), /B3_RES/)
+  assert.match(seenPrompts.at(-1), /follow after absent b2/)
+})
+
+test('CP3b r2: activated 3-batch proof with real 1.5.29 14(outer19)->15(outer20 stop2 f7+sig)->132(outer140 metadata.4) shape on final successful handoff', async (t) => {
+  const { PassThrough } = await import('node:stream')
+  const { DatabaseSync } = await import('node:sqlite')
+  const { mkdirSync } = await import('node:fs')
+  const home = mkdtempSync(join(tmpdir(), 'pi-agy-real-3batch-'))
+  const openDbs = []
+  const promptsSeen = []
+  let promptNum = 0
+  let sidCount = 0
+
+  const varint = (n) => {
+    const out = []
+    let v = BigInt(n)
+    while (v >= 0x80n) {
+      out.push(Number((v & 0x7fn) | 0x80n))
+      v >>= 7n
+    }
+    out.push(Number(v))
+    return Buffer.from(out)
+  }
+  const strField = (num, text) => {
+    const b = Buffer.from(text, 'utf8')
+    return Buffer.concat([varint((num << 3) | 2), varint(b.length), b])
+  }
+  const bytesField = (num, buf) => Buffer.concat([varint((num << 3) | 2), varint(buf.length), buf])
+  const varintField = (num, val) => Buffer.concat([varint((num << 3) | 0), varint(val)])
+  const fakeSig = Buffer.from([0x00, 0x0a, 0xff, 0xfe, 0x80, 0x01, 0x12, 0x34])
+  const makeChatToolCall = (tc) =>
+    Buffer.concat([
+      strField(1, tc.id),
+      strField(2, tc.name),
+      strField(3, tc.argumentsJson),
+      ...(tc.sig ? [bytesField(7, tc.sig)] : []),
+    ])
+  const makeMeta = (execId, tc) =>
+    Buffer.concat([...(tc ? [bytesField(4, makeChatToolCall(tc))] : []), strField(12, execId)])
+  const makeRealUser14Outer = (execId, fullText, frags) => {
+    const inner = Buffer.concat([
+      strField(2, fullText),
+      ...frags.map((f) => bytesField(3, strField(1, f))),
+      strField(4, 'meta4'),
+    ])
+    return Buffer.concat([
+      varintField(1, 14),
+      varintField(4, 3),
+      bytesField(5, makeMeta(execId)),
+      bytesField(19, inner),
+    ])
+  }
+  const makeRealPlanner15Outer = (execId, { response, modifiedResponse, stopReason = 2, toolCalls = [] } = {}) => {
+    const inner = Buffer.concat([
+      ...(response !== undefined ? [strField(1, response)] : []),
+      strField(6, 'trace-6'),
+      ...toolCalls.map((tc) => bytesField(7, makeChatToolCall(tc))),
+      ...(modifiedResponse !== undefined ? [strField(8, modifiedResponse)] : []),
+      varintField(12, stopReason),
+    ])
+    return Buffer.concat([
+      varintField(1, 15),
+      varintField(4, 3),
+      bytesField(5, makeMeta(execId)),
+      strField(158, 'outer-158'),
+      bytesField(20, inner),
+    ])
+  }
+  // Real 1.5.29 step 132 (outer 140) WITHOUT genai f3/f2.9: uses metadata.4 + 140.1 + 140.2.1 + 140.2.3!
+  const makeReal132Outer = (execId, tc, { status = 3, argEntries = [], resultText } = {}) => {
+    const innerParts = argEntries.map(([k, v]) => bytesField(1, Buffer.concat([strField(1, k), strField(2, v)])))
+    if (resultText !== undefined) {
+      innerParts.push(
+        bytesField(
+          2,
+          Buffer.concat([
+            strField(1, resultText),
+            bytesField(3, Buffer.concat([strField(5, 'details5'), strField(10, 'det10')])),
+          ]),
+        ),
+      )
+    }
+    return Buffer.concat([
+      varintField(1, 132),
+      varintField(4, status),
+      bytesField(5, makeMeta(execId, tc)),
+      bytesField(133, bytesField(2, varintField(2, 1))),
+      bytesField(147, bytesField(2, varintField(21, 4))),
+      bytesField(140, Buffer.concat(innerParts)),
+    ])
+  }
+
+  const runtime = new AntigravityRuntime({
+    config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false, parkSettleMs: 30 },
+    spawnAcp: () => {
+      const stdin = new PassThrough()
+      const stdout = new PassThrough()
+      const exited = Promise.withResolvers()
+      let db
+      let sIdx = 0
+      let gIdx = 0
+      let eIdx = 0
+      let mcp = null
+      let activeSid = null
+      const terminate = () => {
+        for (const d of openDbs) { try { d.close() } catch {} }
+        stdin.destroy()
+        stdout.end()
+        exited.resolve({ code: 0, signal: null })
+      }
+      stdin.on('data', (chunk) => {
+        for (const line of String(chunk).split('\n').filter(Boolean)) {
+          const req = JSON.parse(line)
+          if (req.method === 'initialize') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentInfo: { name: 'fake', version: '1.5.29' } } })}\n`)
+          } else if (req.method === 'session/new') {
+            activeSid = `s-real3-${++sidCount}`
+            mcp = req.params.mcpServers?.[0] ?? null
+            const convDir = join(home, 'agy', 'conversations')
+            mkdirSync(convDir, { recursive: true })
+            db = new DatabaseSync(join(convDir, `${activeSid}.db`))
+            openDbs.push(db)
+            db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, has_subtrajectory INTEGER NOT NULL DEFAULT 0, metadata BLOB, error_details BLOB, task_details BLOB, step_payload BLOB); CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL, size INTEGER NOT NULL DEFAULT 0); CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);')
+            sIdx = 0
+            gIdx = 0
+            eIdx = 0
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: activeSid, configOptions: [] } })}\n`)
+          } else if (req.method === 'session/set_config_option') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { configOptions: [] } })}\n`)
+          } else if (req.method === 'session/prompt') {
+            promptNum++
+            const text = req.params.prompt.filter((b) => b.type === 'text').map((b) => b.text).join('')
+            promptsSeen.push(text)
+            if (promptNum === 1) {
+              const half = Math.floor(text.length / 2)
+              db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 14, 3, 0, ?, ?)').run(
+                sIdx++,
+                makeMeta('exec-1'),
+                makeRealUser14Outer('exec-1', text, [text.slice(0, half), text.slice(half)]),
+              )
+              db.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, 0)').run(gIdx++, Buffer.alloc(0))
+              const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }
+              for (const h of mcp?.headers ?? []) headers[h.name.toLowerCase()] = h.value
+              const callMcp = (name, args) =>
+                fetch(mcp.url, {
+                  method: 'POST',
+                  headers,
+                  body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args, _meta: { 'antigravity.google/conversation_id': activeSid } } }),
+                }).then((res) => res.text())
+              void (async () => {
+                // Batch 1: 15(stop=2, f7=[c1]+sig) -> 132(outer140, status=9 -> 3)
+                const c1 = { id: 'call_agy_0001', name: 'read', argumentsJson: '{"path":"a.ts"}', sig: fakeSig }
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, 3, 0, ?, ?)').run(sIdx++, makeMeta('exec-1'), makeRealPlanner15Outer('exec-1', { stopReason: 2, toolCalls: [c1] }))
+                const s1 = sIdx++
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 132, 9, 0, ?, ?)').run(s1, makeMeta('exec-1', c1), makeReal132Outer('exec-1', c1, { status: 9, argEntries: [['path', 'a.ts']] }))
+                await callMcp('read', { path: 'a.ts' })
+                db.prepare('UPDATE steps SET status = 3, step_payload = ? WHERE idx = ?').run(makeReal132Outer('exec-1', c1, { status: 3, argEntries: [['path', 'a.ts']], resultText: 'FILE_A' }), s1)
+
+                // Batch 2 (parallel): 15(stop=2, f7=[c2a, c2b]) -> 132(c2a) + 132(c2b)
+                const c2a = { id: 'call_agy_0002a', name: 'grep', argumentsJson: '{"q":"x"}', sig: fakeSig }
+                const c2b = { id: 'call_agy_0002b', name: 'read', argumentsJson: '{"path":"b.ts"}' }
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, 3, 0, ?, ?)').run(sIdx++, makeMeta('exec-1'), makeRealPlanner15Outer('exec-1', { stopReason: 2, toolCalls: [c2a, c2b] }))
+                const s2a = sIdx++
+                const s2b = sIdx++
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 132, 9, 0, ?, ?)').run(s2a, makeMeta('exec-1', c2a), makeReal132Outer('exec-1', c2a, { status: 9, argEntries: [['q', 'x']] }))
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 132, 9, 0, ?, ?)').run(s2b, makeMeta('exec-1', c2b), makeReal132Outer('exec-1', c2b, { status: 9, argEntries: [['path', 'b.ts']] }))
+                await Promise.all([
+                  callMcp('grep', { q: 'x' }).then(() => {
+                    db.prepare('UPDATE steps SET status = 3, step_payload = ? WHERE idx = ?').run(makeReal132Outer('exec-1', c2a, { status: 3, argEntries: [['q', 'x']], resultText: 'GREP_X' }), s2a)
+                  }),
+                  callMcp('read', { path: 'b.ts' }).then(() => {
+                    db.prepare('UPDATE steps SET status = 3, step_payload = ? WHERE idx = ?').run(makeReal132Outer('exec-1', c2b, { status: 3, argEntries: [['path', 'b.ts']], resultText: 'FILE_B' }), s2b)
+                  }),
+                ])
+
+                // Batch 3: 15(stop=2, f7=[c3]) -> 132(c3) -> final 15(stop=2, modifiedResponse)
+                const c3 = { id: 'call_agy_0003', name: 'write', argumentsJson: '{"path":"c.ts"}', sig: fakeSig }
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, 3, 0, ?, ?)').run(sIdx++, makeMeta('exec-1'), makeRealPlanner15Outer('exec-1', { stopReason: 2, toolCalls: [c3] }))
+                const s3 = sIdx++
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 132, 9, 0, ?, ?)').run(s3, makeMeta('exec-1', c3), makeReal132Outer('exec-1', c3, { status: 9, argEntries: [['path', 'c.ts']] }))
+                await callMcp('write', { path: 'c.ts' })
+                db.prepare('UPDATE steps SET status = 3, step_payload = ? WHERE idx = ?').run(makeReal132Outer('exec-1', c3, { status: 3, argEntries: [['path', 'c.ts']], resultText: 'WROTE_C' }), s3)
+
+                const finalIdx = sIdx++
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, 3, 0, ?, ?)').run(
+                  finalIdx,
+                  makeMeta('exec-1'),
+                  makeRealPlanner15Outer('exec-1', { response: 'raw', modifiedResponse: 'REAL_3BATCH_DONE', stopReason: 2 }),
+                )
+                db.prepare('INSERT INTO executor_metadata (idx, data) VALUES (?, ?)').run(eIdx++, Buffer.concat([varintField(1, 4), varintField(3, finalIdx), strField(9, 'exec-1')]))
+                stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: activeSid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'REAL_3BATCH_DONE' } } } })}\n`)
+                stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } })}\n`)
+              })().catch(() => {})
+            } else {
+              db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 14, 3, 0, ?, ?)').run(sIdx++, makeMeta('exec-2'), makeRealUser14Outer('exec-2', text, [text]))
+              const ansIdx = sIdx++
+              db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, 3, 0, ?, ?)').run(ansIdx, makeMeta('exec-2'), makeRealPlanner15Outer('exec-2', { response: 'FOLLOW_REAL_OK', stopReason: 2 }))
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: activeSid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'FOLLOW_REAL_OK' } } } })}\n`)
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } })}\n`)
+            }
+          } else if (req.method === 'session/close') {
+            db?.close()
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: {} })}\n`)
+          }
+        }
+      })
+      return { stdin, stdout, exited: exited.promise, terminate, stderrTail: () => '' }
+    },
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+    log: { info() {}, warn() {} },
+    onModelsChanged() {},
+  })
+  t.after(async () => {
+    await runtime.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  })
+
+  const tools = [
+    { name: 'read', description: 'Read', parameters: { type: 'object' } },
+    { name: 'grep', description: 'Grep', parameters: { type: 'object' } },
+    { name: 'write', description: 'Write', parameters: { type: 'object' } },
+  ]
+  const newSpy = t.mock.method(AcpProcess.prototype, 'newSession')
+  try {
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'run real 1.5.29 3 batches' }] }
+    const r1 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-REAL-3B', system: 'Sys.', tools, messages: [u1] }))
+    const c1 = r1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    assert.ok(c1)
+    const conv = runtime.conversations.get('S-REAL-3B')
+    const sid = conv.session.sessionId
+
+    const m1 = [u1, { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [c1] }, { id: 'tr1', role: 'tool', toolCallId: c1.id, content: [{ type: 'text', text: 'FILE_A' }] }]
+    const r2 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-REAL-3B', system: 'Sys.', tools, messages: m1 }))
+    const c2Blocks = r2.filter((c) => c.type === 'block-end' && c.block.type === 'tool-call').map((c) => c.block)
+    assert.equal(c2Blocks.length, 2)
+    assert.equal(conv.session?.sessionId, sid)
+    assert.equal(conv.parkedHandoff?.preCoveredCount, 3)
+    assert.equal(conv.session?.trajectoryState?.cursors?.lastStepIdx, 2, 'proven Batch 1 must advance session.trajectoryState incrementally')
+
+    const m2 = [
+      ...m1,
+      { id: 'a2', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: c2Blocks },
+      { id: 'tr2a', role: 'tool', toolCallId: c2Blocks[0].id, content: [{ type: 'text', text: 'GREP_X' }] },
+      { id: 'tr2b', role: 'tool', toolCallId: c2Blocks[1].id, content: [{ type: 'text', text: 'FILE_B' }] },
+    ]
+    const r3 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-REAL-3B', system: 'Sys.', tools, messages: m2 }))
+    const c3 = r3.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    assert.ok(c3)
+    assert.equal(conv.session?.sessionId, sid)
+    assert.equal(conv.parkedHandoff?.preCoveredCount, 6)
+    assert.equal(conv.session?.trajectoryState?.cursors?.lastStepIdx, 5, 'proven Batch 2 must advance session.trajectoryState incrementally')
+    const fullB2 = computeSessionTrajectoryDigests(home, sid, [conv.session.trajectoryState.cursors])[0]
+    assert.equal(fullB2?.ok, true)
+    assert.equal(conv.session.trajectoryState.digest, fullB2.proof.digest, 'incremental parked digest must match full digest')
+
+    const m3 = [
+      ...m2,
+      { id: 'a3', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [c3] },
+      { id: 'tr3', role: 'tool', toolCallId: c3.id, content: [{ type: 'text', text: 'WROTE_C' }] },
+    ]
+    const rFinal = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-REAL-3B', system: 'Sys.', tools, messages: m3 }))
+    assert.equal(rFinal.at(-1)?.reason.kind, 'stop')
+    assert.equal(conv.session?.sessionId, sid)
+    assert.equal(conv.liveDirty, false, 'final successful handoff on real 1.5.29 3-batch must be clean')
+    assert.equal(conv.snapshot?.prefixKeys?.length, 8)
+    const cp = runtime.captureCheckpoint('S-REAL-3B')
+    assert.ok(cp, 'final successful 3-batch handoff must produce clean checkpoint')
+    assert.equal(cp.lastStepIdx, 8)
+    assert.equal(conv.session?.trajectoryState?.cursors?.lastStepIdx, 8)
+    const fullFinal = computeSessionTrajectoryDigests(home, sid, [conv.snapshot.cursors])[0]
+    assert.equal(fullFinal?.ok, true)
+    assert.equal(conv.snapshot.trajectoryDigest, fullFinal.proof.digest)
+
+    const rFollow = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-REAL-3B',
+        system: 'Sys.',
+        tools,
+        messages: [...m3, makeOwnAssistant('a4', rFinal), { id: 'u2', role: 'user', content: [{ type: 'text', text: 'next turn real' }] }],
+      }),
+    )
+    assert.equal(rFollow.at(-1)?.reason.kind, 'stop')
+    assert.equal(conv.session?.sessionId, sid)
+    assert.equal(newSpy.mock.callCount(), 1)
+    assert.equal(promptsSeen.length, 2)
+    assert.equal(promptsSeen[1].includes('<conversation_history>'), false)
+  } finally {
+    newSpy.mock.restore()
+  }
+})
+
+test('CP3b r2 #279 part5: onPayload edits to adjacent or prior owned assistant disable confirmed_own normalization and survive in ACP, while branch reformat reuses', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-onpayload-part5-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logFile = join(logDir, 'prompts.jsonl')
+  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+
+  const smDir = mkdtempSync(join(tmpdir(), 'pi-agy-sm-part5-'))
+  t.after(() => rmSync(smDir, { recursive: true, force: true }))
+  const sm = SessionManager.create(smDir, smDir)
+  const sid = sm.getSessionId()
+  const model = {
+    id: 'gemini-4-argon',
+    name: 'Argon',
+    api: 'antigravity-acp',
+    provider: 'antigravity-acp',
+    baseUrl: 'acp://local',
+    reasoning: true,
+    input: ['text'],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: CONTEXT_WINDOW_1M,
+    maxTokens: 65536,
+  }
+
+  const runPiTurn = async (userText, onPayload) => {
+    sm.appendMessage({
+      role: 'user',
+      content: [{ type: 'text', text: userText }],
+      timestamp: Date.now(),
+    })
+    const sync0 = inspectCommittedBranch(sm, 'antigravity-acp')
+    runtime.syncBranchState(sid, sync0.state)
+    const context = { messages: sm.buildSessionContext().messages, tools: [] }
+    const s = streamPi(runtime, model, context, { sessionId: sid, onPayload })
+    let finalMsg
+    for await (const ev of s) {
+      if (ev.type === 'done') finalMsg = ev.message
+    }
+    assert.ok(finalMsg && finalMsg.stopReason === 'stop')
+    sm.appendMessage(finalMsg)
+    const insp = inspectCommittedBranch(sm, 'antigravity-acp')
+    runtime.syncBranchState(sid, insp.state)
+    if (insp.anchorEvidence !== undefined) {
+      const cp = runtime.captureCheckpoint(sid, insp.anchorEvidence)
+      if (cp !== undefined) {
+        sm.appendCustomEntry('pi-agy-checkpoint', cp)
+        runtime.syncBranchState(sid, inspectCommittedBranch(sm, 'antigravity-acp').state)
+      }
+    }
+    return finalMsg
+  }
+
+  await runPiTurn('turn 1')
+  await runPiTurn('turn 2')
+  const readLog = () =>
+    readFileSync(logFile, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l))
+  const sidLive = runtime.conversations.get(sid).session.sessionId
+
+  // 1. Untouched request matching committed branch projection reuses live session without rebuild.
+  await runPiTurn('turn 2b untouched')
+  const afterUntouched = readLog().at(-1)
+  assert.equal(afterUntouched.session, sidLive)
+  assert.equal(afterUntouched.text.includes('<conversation_history>'), false)
+
+  // 2. onPayload editing adjacent own assistant disables normalization across live_fast, clean_checkpoint, and branch_checkpoint -> survives in ACP!
+  await runPiTurn('turn 3 adj edit', (payload) => {
+    const msgs = [...payload.messages]
+    const adjIdx = msgs.length - 2
+    msgs[adjIdx] = { ...msgs[adjIdx], content: [{ type: 'text', text: 'ONPAYLOAD EDITED ADJ' }] }
+    return { ...payload, messages: msgs }
+  })
+  const afterAdj = readLog().at(-1)
+  assert.notEqual(afterAdj.session, sidLive)
+  assert.ok(afterAdj.text.includes('ONPAYLOAD EDITED ADJ'), 'onPayload edit to adjacent own answer must survive in ACP')
+
+  // 3. onPayload editing prior owned assistant (index 1) also disables confirmed_own normalization -> survives in ACP!
+  await runPiTurn('turn 4 prior edit', (payload) => {
+    const msgs = [...payload.messages]
+    msgs[1] = { ...msgs[1], content: [{ type: 'text', text: 'ONPAYLOAD EDITED PRIOR' }] }
+    return { ...payload, messages: msgs }
+  })
+  const afterPrior = readLog().at(-1)
+  assert.ok(afterPrior.text.includes('ONPAYLOAD EDITED PRIOR'), 'onPayload edit to prior owned assistant must survive in ACP')
+})
+
+test('CP3b r2 Neon #273 part3 + #1 shorter live_fast + full-replay deferral: preserves confirmed-closed live prefix and defers resumable/artifact delete until install', async (t) => {
+  // 1. Neon #273 part3: higher-covered checkpoint failing after closing live handle resumes preserved live SID instead of full session/new.
+  {
+    const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-neon-273-'))
+    t.after(() => rmSync(logDir, { recursive: true, force: true }))
+    const logFile = join(logDir, 'prompts.jsonl')
+    const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1 live' }] }
+    const c1 = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-NEON-273', system: 'Sys.', messages: [u1] }),
+    )
+    const a1 = makeOwnAssistant('a1', c1)
+    const u2 = { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2 branch' }] }
+    const c2 = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-NEON-273', system: 'Sys.', messages: [u1, a1, u2] }),
+    )
+    const a2 = makeOwnAssistant('a2', c2)
+    const cpHigher = captureAnchoredCheckpoint(runtime, 'S-NEON-273', [u1, a1, u2], 'a2', a2)
+    assert.ok(cpHigher)
+
+    // Roll runtime back to a live session sidA covering only [u1, a1], while staging cpHigher covering [u1, a1, u2, a2].
+    await runtime.resetConversation('S-NEON-273', { preserveArtifacts: true })
+    await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-NEON-273', system: 'Sys.', messages: [u1] }),
+    )
+    const sidA = runtime.conversations.get('S-NEON-273').session.sessionId
+    assert.notEqual(sidA, cpHigher.acpSessionId)
+    runtime.stageCheckpoint('S-NEON-273', cpHigher)
+    syncProjectedStrictKeys(runtime, 'S-NEON-273', [u1, a1, u2, a2])
+
+    const newSpy = t.mock.method(AcpProcess.prototype, 'newSession')
+    const resumeSpy = t.mock.method(AcpProcess.prototype, 'resumeSession')
+    const forkFail = t.mock.method(AcpProcess.prototype, 'forkSession', async () => {
+      throw new JsonRpcRemoteError('session/fork', { code: -32603, message: 'higher cp fork failed' })
+    })
+    try {
+      const res = await collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-NEON-273',
+          system: 'Sys.',
+          messages: [u1, a1, u2, a2, { id: 'u3', role: 'user', content: [{ type: 'text', text: 'turn 3' }] }],
+        }),
+      )
+      assert.equal(res.at(-1)?.reason.kind, 'stop')
+      assert.equal(newSpy.mock.callCount(), 0, 'must resume confirmed-closed live sidA instead of full session/new')
+      assert.equal(resumeSpy.mock.callCount(), 1)
+      assert.equal(resumeSpy.mock.calls[0].arguments[0].sessionId, sidA)
+      assert.equal(runtime.conversations.get('S-NEON-273').session.sessionId, sidA)
+      assert.equal(existsSync(join(home, 'agy', 'conversations', `${sidA}.db`)), true)
+      const lastPrompt = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).at(-1)
+      assert.equal(lastPrompt.session, sidA)
+      assert.equal(lastPrompt.text.includes('turn 1 live'), false, 'covered u1/a1 must not be replayed')
+      assert.ok(lastPrompt.text.includes('turn 2 branch'))
+      assert.ok(lastPrompt.text.includes('turn 3'))
+    } finally {
+      newSpy.mock.restore()
+      resumeSpy.mock.restore()
+      forkFail.mock.restore()
+    }
+  }
+
+  // 2. Full-replay fallback preserves resumableSessions + artifacts across ensureCapacity failure, abort, and establishSession failure.
+  {
+    const { runtime, home } = makeRuntime(t)
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'dormant seed' }] }
+    await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-FULL-DEFER', system: 'Sys. v1', messages: [u1] }),
+    )
+    const conv = runtime.conversations.get('S-FULL-DEFER')
+    const sid1 = conv.session.sessionId
+    const dbPath = join(home, 'agy', 'conversations', `${sid1}.db`)
+    await runtime.parkOrCloseIdleSession(conv)
+    assert.equal(runtime.resumableSessions.has('S-FULL-DEFER'), true)
+    assert.equal(existsSync(dbPath), true)
+
+    // (a) ensureCapacity failure preserves resumableSessions + dbPath.
+    const capFail = t.mock.method(runtime, 'ensureCapacity', async () => {
+      throw new LlmError('capacity reached', 'RATE_LIMIT', { kind: 'rate_limit', disposition: 'transient' })
+    })
+    try {
+      await assert.rejects(
+        () =>
+          collect(
+            runtime.stream({
+              model: 'gemini-4-argon',
+              sessionId: 'S-FULL-DEFER',
+              system: 'Sys. v2',
+              messages: [{ id: 'u2', role: 'user', content: [{ type: 'text', text: 'cap fail' }] }],
+            }),
+          ),
+        (err) => err?.code === 'RATE_LIMIT',
+      )
+      assert.equal(runtime.resumableSessions.has('S-FULL-DEFER'), true)
+      assert.equal(existsSync(dbPath), true)
+    } finally {
+      capFail.mock.restore()
+    }
+
+    // (b) session/new failure inside establishSession preserves resumableSessions + dbPath.
+    const newFail = t.mock.method(AcpProcess.prototype, 'newSession', async () => {
+      throw new JsonRpcRemoteError('session/new', { code: -32603, message: 'new session failed' })
+    })
+    try {
+      await assert.rejects(
+        () =>
+          collect(
+            runtime.stream({
+              model: 'gemini-4-argon',
+              sessionId: 'S-FULL-DEFER',
+              system: 'Sys. v2',
+              messages: [{ id: 'u2', role: 'user', content: [{ type: 'text', text: 'new fail' }] }],
+            }),
+          ),
+        (err) => err?.code === 'PROVIDER_ERROR',
+      )
+      assert.equal(runtime.resumableSessions.has('S-FULL-DEFER'), true)
+      assert.equal(existsSync(dbPath), true)
+    } finally {
+      newFail.mock.restore()
+    }
+
+    // (c) Abort during establishSession preserves resumableSessions + dbPath.
+    const acNew = new AbortController()
+    const origNew = AcpProcess.prototype.newSession
+    const abortNew = t.mock.method(AcpProcess.prototype, 'newSession', async function (params, listener, timeoutMs) {
+      const res = await origNew.call(this, params, listener, timeoutMs)
+      acNew.abort()
+      return res
+    })
+    try {
+      const aborted = await collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-FULL-DEFER',
+          system: 'Sys. v2',
+          signal: acNew.signal,
+          messages: [{ id: 'u2', role: 'user', content: [{ type: 'text', text: 'abort new' }] }],
+        }),
+      )
+      assert.equal(aborted.at(-1)?.reason.kind, 'aborted')
+      assert.equal(runtime.resumableSessions.has('S-FULL-DEFER'), true)
+      assert.equal(existsSync(dbPath), true)
+    } finally {
+      abortNew.mock.restore()
+    }
+
+    // (d) Successful establishSession cleans up superseded resumableSessions entry and uncheckpointed dbPath.
+    const okRes = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-FULL-DEFER',
+        system: 'Sys. v2',
+        messages: [{ id: 'u2', role: 'user', content: [{ type: 'text', text: 'new ok' }] }],
+      }),
+    )
+    assert.equal(okRes.at(-1)?.reason.kind, 'stop')
+    assert.equal(runtime.resumableSessions.has('S-FULL-DEFER'), false)
+    assert.equal(existsSync(dbPath), false)
+  }
+
+  // 3. #1 shorter live_fast SID guard: live_fast must not execute against a mismatched replacement conv.session SID.
+  {
+    const { runtime } = makeRuntime(t)
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'live A' }] }
+    const c1 = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-LIVE-SID', system: 'Sys.', messages: [u1] }),
+    )
+    const a1 = makeOwnAssistant('a1', c1)
+    const conv = runtime.conversations.get('S-LIVE-SID')
+    const origSid = conv.session.sessionId
+    const promptSids = []
+    const origPrompt = AcpProcess.prototype.prompt
+    const promptSpy = t.mock.method(AcpProcess.prototype, 'prompt', async function (sessionId, prompt) {
+      promptSids.push(sessionId)
+      return origPrompt.call(this, sessionId, prompt)
+    })
+    // Simulate a replacement handle on the same live worker without matching snapshot/claim for origSid.
+    conv.session.sessionId = 's-mismatched-replacement'
+    try {
+      const res = await collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-LIVE-SID',
+          system: 'Sys.',
+          messages: [u1, a1, { id: 'u2', role: 'user', content: [{ type: 'text', text: 'follow' }] }],
+        }),
+      )
+      assert.equal(res.at(-1)?.reason.kind, 'stop')
+      assert.ok(promptSids.length >= 1, 'prompt spy must observe string sessionIds')
+      assert.equal(promptSids.every((id) => typeof id === 'string' && id.length > 0), true)
+      assert.equal(promptSids.includes('s-mismatched-replacement'), false, 'live_fast must never prompt mismatched SID')
+      assert.notEqual(origSid, 's-mismatched-replacement')
+    } finally {
+      promptSpy.mock.restore()
+    }
+  }
+})
+
+test('CP3b r4: no pending input or whitespace/empty input rejects with INVALID_REQUEST instead of downgrading to shorter checkpoint, while preserving mixed partial tails', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-no-downgrade-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logFile = join(logDir, 'prompts.jsonl')
+  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] }
+  const c1 = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-NO-DOWNGRADE', system: 'Sys.', messages: [u1] }),
+  )
+  const a1 = makeOwnAssistant('a1', c1)
+  const cp1 = captureAnchoredCheckpoint(runtime, 'S-NO-DOWNGRADE', [u1], 'a1', a1)
+  assert.ok(cp1)
+  stageAnchoredCheckpoint(runtime, 'S-NO-DOWNGRADE', cp1, [u1, a1])
+
+  const u2 = { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2' }] }
+  const c2 = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-NO-DOWNGRADE', system: 'Sys.', messages: [u1, a1, u2] }),
+  )
+  const a2 = makeOwnAssistant('a2', c2)
+  syncProjectedStrictKeys(runtime, 'S-NO-DOWNGRADE', [u1, a1, u2, a2])
+
+  const forkSpy = t.mock.method(AcpProcess.prototype, 'forkSession')
+  const newSpy = t.mock.method(AcpProcess.prototype, 'newSession')
+  const promptSpy = t.mock.method(AcpProcess.prototype, 'prompt')
+  try {
+    // 1. Exact [u1, a1, u2, a2] with no pending input must fail INVALID_REQUEST (never fork cp1 with [u2, a2]).
+    await assert.rejects(
+      () =>
+        collect(
+          runtime.stream({
+            model: 'gemini-4-argon',
+            sessionId: 'S-NO-DOWNGRADE',
+            system: 'Sys.',
+            messages: [u1, a1, u2, a2],
+          }),
+        ),
+      (err) => err?.code === 'INVALID_REQUEST' && err?.kind === 'empty_request',
+    )
+
+    // 2. Trailing whitespace-only or empty user input also rejects INVALID_REQUEST instead of downgrading to cp1.
+    for (const emptyTail of [
+      { id: 'u-ws', role: 'user', content: [{ type: 'text', text: '   \n\t  ' }] },
+      { id: 'u-empty', role: 'user', content: [] },
+    ]) {
+      await assert.rejects(
+        () =>
+          collect(
+            runtime.stream({
+              model: 'gemini-4-argon',
+              sessionId: 'S-NO-DOWNGRADE',
+              system: 'Sys.',
+              messages: [u1, a1, u2, a2, emptyTail],
+            }),
+          ),
+        (err) => err?.code === 'INVALID_REQUEST' && err?.kind === 'empty_request',
+      )
+    }
+
+    assert.equal(forkSpy.mock.callCount(), 0)
+    assert.equal(newSpy.mock.callCount(), 0)
+    assert.equal(promptSpy.mock.callCount(), 0)
+
+    // 3. Genuinely new retained partial mixed tail after [u1, a1, u2, a2] still replays on the live session.
+    const u3 = { id: 'u3', role: 'user', content: [{ type: 'text', text: 'partial turn 3' }] }
+    const a3Partial = {
+      id: 'a3-partial',
+      role: 'assistant',
+      source: { kind: 'model', provider: 'other-provider' },
+      content: [{ type: 'text', text: 'retained partial observation' }],
+    }
+    const res = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-NO-DOWNGRADE',
+        system: 'Sys.',
+        messages: [u1, a1, u2, a2, u3, a3Partial],
+      }),
+    )
+    assert.equal(res.at(-1)?.reason.kind, 'stop')
+    assert.equal(forkSpy.mock.callCount(), 0)
+    assert.equal(newSpy.mock.callCount(), 0)
+    assert.equal(promptSpy.mock.callCount(), 1)
+    const sentPrompt = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l)).at(-1)
+    assert.ok(sentPrompt.text.includes('retained partial observation'))
+    assert.equal(sentPrompt.text.includes('turn 1'), false)
+  } finally {
+    forkSpy.mock.restore()
+    newSpy.mock.restore()
+    promptSpy.mock.restore()
+  }
+})
+
+test('CP3b r3 (#314): non-steered parked batch followed by max_tokens continuation advances clean checkpoint and reuses live SID', async (t) => {
+  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-park-maxtok-'))
+  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logFile = join(logDir, 'prompts.jsonl')
+  const { runtime, home } = makeRuntime(t, {
+    env: { FAKE_AGY_LOG: logFile, FAKE_AGY_REALISTIC_STEPS: '1' },
+  })
+  const tools = [{ name: 'bash', description: 'Run', parameters: { type: 'object' } }]
+  const newSpy = t.mock.method(AcpProcess.prototype, 'newSession')
+  const forkSpy = t.mock.method(AcpProcess.prototype, 'forkSession')
+  const resumeSpy = t.mock.method(AcpProcess.prototype, 'resumeSession')
+  try {
+    const u1 = {
+      id: 'u1',
+      role: 'user',
+      content: [{ type: 'text', text: 'INPLACE_CALL bash {"cmd":"ls"}\nMAXTOK' }],
+    }
+    const r1a = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-PARK-MAXTOK', system: 'Sys.', tools, messages: [u1] }),
+    )
+    const tc1 = r1a.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    assert.ok(tc1)
+    const conv = runtime.conversations.get('S-PARK-MAXTOK')
+    const sid = conv.session.sessionId
+
+    const msgsAfterTool = [
+      u1,
+      { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tc1] },
+      { id: 'tr1', role: 'tool', toolCallId: tc1.id, content: [{ type: 'text', text: 'LS_OUT' }] },
+    ]
+    const r1b = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-PARK-MAXTOK', system: 'Sys.', tools, messages: msgsAfterTool }),
+    )
+    assert.equal(r1b.at(-1)?.reason.kind, 'stop')
+    assert.equal(conv.session?.sessionId, sid)
+    assert.equal(conv.liveDirty, false, 'non-steered parked batch + MAXTOK continuation must clear liveDirty')
+    assert.equal(conv.snapshot?.prefixKeys?.length, 3)
+    const postCursors = readSessionCursors(home, sid)
+    const cp = runtime.captureCheckpoint('S-PARK-MAXTOK')
+    assert.ok(cp, 'non-steered parked batch + MAXTOK continuation must publish clean checkpoint')
+    assert.equal(cp.lastStepIdx, postCursors.lastStepIdx)
+
+    // Next same-SID turn delta reuses the same live session without replaying history or re-running tools.
+    const r2 = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-PARK-MAXTOK',
+        system: 'Sys.',
+        tools,
+        messages: [...msgsAfterTool, makeOwnAssistant('a2', r1b), { id: 'u2', role: 'user', content: [{ type: 'text', text: 'after maxtok' }] }],
+      }),
+    )
+    assert.equal(r2.at(-1)?.reason.kind, 'stop')
+    assert.equal(conv.session?.sessionId, sid)
+    assert.equal(newSpy.mock.callCount(), 1)
+    assert.equal(forkSpy.mock.callCount(), 0)
+    assert.equal(resumeSpy.mock.callCount(), 0)
+    const prompts = readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l))
+    assert.equal(prompts.at(-1).text.includes('<conversation_history>'), false)
+    assert.match(prompts.at(-1).text, /after maxtok/)
+  } finally {
+    newSpy.mock.restore()
+    forkSpy.mock.restore()
+    resumeSpy.mock.restore()
+  }
+
+  // Negative check: appended 132 DONE + unproved trailing 132 during continuation must NOT publish clean!
+  const { PassThrough } = await import('node:stream')
+  const { DatabaseSync } = await import('node:sqlite')
+  const { mkdirSync } = await import('node:fs')
+  const homeNeg = mkdtempSync(join(tmpdir(), 'pi-agy-maxtok-neg-'))
+  const openDbs = []
+  let pCount = 0
+  const varint = (n) => {
+    const out = []
+    let v = BigInt(n)
+    while (v >= 0x80n) {
+      out.push(Number((v & 0x7fn) | 0x80n))
+      v >>= 7n
+    }
+    out.push(Number(v))
+    return Buffer.from(out)
+  }
+  const strField = (num, text) => {
+    const b = Buffer.from(text, 'utf8')
+    return Buffer.concat([varint((num << 3) | 2), varint(b.length), b])
+  }
+  const bytesField = (num, buf) => Buffer.concat([varint((num << 3) | 2), varint(buf.length), buf])
+  const varintField = (num, val) => Buffer.concat([varint((num << 3) | 0), varint(val)])
+  const chatCall = (tc) => Buffer.concat([strField(1, tc.id), strField(2, tc.name), strField(3, tc.argumentsJson)])
+  const stepMeta = (execId, tc) => Buffer.concat([...(tc ? [bytesField(4, chatCall(tc))] : []), strField(12, execId)])
+  const planner15 = (text, sr, toolCalls = []) =>
+    Buffer.concat([...(text ? [strField(1, text)] : []), ...toolCalls.map((tc) => bytesField(7, chatCall(tc))), varintField(12, sr)])
+  const genaiStruct = (obj) =>
+    Buffer.concat(
+      Object.entries(obj).map(([k, v]) =>
+        bytesField(1, Buffer.concat([strField(1, k), bytesField(2, strField(3, String(v)))])),
+      ),
+    )
+  const genericCall = (id, name, args) =>
+    bytesField(3, Buffer.concat([strField(1, id), bytesField(6, Buffer.concat([strField(1, name), strField(2, 'host'), bytesField(3, genaiStruct(args))]))]))
+  const genericDone = (id, name, args, resultText) =>
+    Buffer.concat([
+      bytesField(2, bytesField(9, Buffer.concat([strField(1, id), bytesField(7, Buffer.concat([strField(1, name), strField(2, 'host'), bytesField(7, strField(3, resultText))]))]))),
+      genericCall(id, name, args),
+    ])
+
+  const rNeg = new AntigravityRuntime({
+    config: { ...DEFAULT_CONFIG, command: fakeAgy, home: homeNeg, requireDoorstop: false, parkSettleMs: 30 },
+    spawnAcp: () => {
+      const stdin = new PassThrough()
+      const stdout = new PassThrough()
+      const exited = Promise.withResolvers()
+      const sid = 's-maxtok-neg'
+      let db
+      let sIdx = 0
+      let mcp = null
+      const terminate = () => {
+        for (const d of openDbs) { try { d.close() } catch {} }
+        stdin.destroy()
+        stdout.end()
+        exited.resolve({ code: 0, signal: null })
+      }
+      stdin.on('data', (chunk) => {
+        for (const line of String(chunk).split('\n').filter(Boolean)) {
+          const req = JSON.parse(line)
+          if (req.method === 'initialize') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentInfo: { name: 'fake', version: '1.5.29' } } })}\n`)
+          } else if (req.method === 'session/new') {
+            mcp = req.params.mcpServers?.[0] ?? null
+            const convDir = join(homeNeg, 'agy', 'conversations')
+            mkdirSync(convDir, { recursive: true })
+            db = new DatabaseSync(join(convDir, `${sid}.db`))
+            openDbs.push(db)
+            db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, has_subtrajectory INTEGER NOT NULL DEFAULT 0, metadata BLOB, error_details BLOB, task_details BLOB, step_payload BLOB); CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL, size INTEGER NOT NULL DEFAULT 0); CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);')
+            sIdx = 0
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { sessionId: sid, configOptions: [] } })}\n`)
+          } else if (req.method === 'session/set_config_option') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { configOptions: [] } })}\n`)
+          } else if (req.method === 'session/prompt') {
+            pCount++
+            const text = req.params.prompt.filter((b) => b.type === 'text').map((b) => b.text).join('')
+            if (pCount === 1) {
+              const tc = { id: 'agy-m1', name: 'bash', argumentsJson: '{"cmd":"ls"}' }
+              db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 14, 3, 0, ?, ?)').run(sIdx++, stepMeta('exec-1'), strField(1, text))
+              db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, 3, 0, ?, ?)').run(sIdx++, stepMeta('exec-1'), planner15(undefined, 2, [tc]))
+              const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }
+              for (const h of mcp?.headers ?? []) headers[h.name.toLowerCase()] = h.value
+              void fetch(mcp.url, {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'bash', arguments: { cmd: 'ls' }, _meta: { 'antigravity.google/conversation_id': sid } } }),
+              }).then(async (res) => {
+                await res.text()
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 132, 3, 0, ?, ?)').run(sIdx++, stepMeta('exec-1', tc), genericDone(tc.id, 'bash', { cmd: 'ls' }, 'OK'))
+                db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, 3, 0, ?, ?)').run(sIdx++, stepMeta('exec-1'), planner15('part1 ', 3))
+                stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'part1 ' } } } })}\n`)
+                stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'max_tokens' } })}\n`)
+              }).catch(() => {})
+            } else {
+              db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 14, 3, 0, ?, ?)').run(sIdx++, stepMeta('exec-1'), strField(1, text))
+              // Inject an unproved stray 132 during continuation before final 15!
+              db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 132, 9, 0, ?, ?)').run(sIdx++, stepMeta('exec-1', { id: 'stray', name: 'bash', argumentsJson: '{}' }), genericCall('stray', 'bash', {}))
+              db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, 3, 0, ?, ?)').run(sIdx++, stepMeta('exec-1'), planner15('part2', 2))
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: sid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'part2' } } } })}\n`)
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } })}\n`)
+            }
+          } else if (req.method === 'session/close') {
+            db?.close()
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: {} })}\n`)
+          }
+        }
+      })
+      return { stdin, stdout, exited: exited.promise, terminate, stderrTail: () => '' }
+    },
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+    log: { info() {}, warn() {} },
+    onModelsChanged() {},
+  })
+  t.after(async () => {
+    await rNeg.dispose()
+    rmSync(homeNeg, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  })
+
+  const uNeg = { id: 'uneg', role: 'user', content: [{ type: 'text', text: 'run' }] }
+  const pNeg1 = await collect(rNeg.stream({ model: 'gemini-4-argon', sessionId: 'S-MAXTOK-NEG', tools, messages: [uNeg] }))
+  const tcNeg = pNeg1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  const pNeg2 = await collect(
+    rNeg.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-MAXTOK-NEG',
+      tools,
+      messages: [uNeg, { id: 'aneg', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tcNeg] }, { id: 'trneg', role: 'tool', toolCallId: tcNeg.id, content: [{ type: 'text', text: 'OK' }] }],
+    }),
+  )
+  assert.equal(pNeg2.at(-1)?.reason.kind, 'stop')
+  assert.equal(rNeg.conversations.get('S-MAXTOK-NEG').liveDirty, true, 'stray unproved row in continuation must block clean advancement')
+  assert.equal(rNeg.captureCheckpoint('S-MAXTOK-NEG'), undefined)
 })

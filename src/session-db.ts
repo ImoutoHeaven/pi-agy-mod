@@ -34,10 +34,9 @@ import {
   TrajectoryDigestHasher,
   canonicalArgumentsDigest,
   decodeErrorDetails,
-  decodeErrorMessageText,
+  decodeErrorMessageParts,
   decodeExecutorMetadataLastStepIdx,
   decodeGenMetadataRefs,
-  decodeGenericStep,
   decodePlannerResponse,
   decodeStepMetadata,
   decodeUserInput,
@@ -907,17 +906,77 @@ const CONFIG_ERROR_RE =
 const NETWORK_EOF_RE = /\bEOF\b/
 const NETWORK_TRANSPORT_RE =
   /\b(?:unexpected\s+eof|connection\s+(?:reset|refused|closed|interrupted|lost|dropped|aborted)|broken\s+pipe|wsarecv|wsasend|tls\s+handshake|rst_stream|goaway|dial\s+tcp|stream\s+(?:terminated|closed|interrupted|lost|disconnected)|client\s+connection\s+lost|context\s+cancel(?:ed|led)|network\s+error|econnreset|econnaborted|etimedout|epipe|enotfound|eai_again|socket\s+hang\s+up|fetch\s+failed|other\s+side\s+closed)\b|http2:/i
+const MALFORMED_ECHO_PREFIX_RE =
+  /(?:(?:A response attempt was discarded because it |response )?contained an improperly formatted function call(?::\s*(?:Malformed function call:\s*)?|\s*$)|Malformed function call:\s*)/i
+
+function sanitizeMalformedEcho(raw: string): {
+  sanitized: string
+  hasMalformedEcho: boolean
+} {
+  const match = MALFORMED_ECHO_PREFIX_RE.exec(raw)
+  if (!match) return { sanitized: raw, hasMalformedEcho: false }
+  return {
+    sanitized: raw.slice(0, match.index),
+    hasMalformedEcho: true,
+  }
+}
+
+/** Specificity rank shared between settlement and SQLite step classification. */
+export function failureSpecificityRank(kind: FailureKind | undefined): number {
+  switch (kind) {
+    case 'disposed':
+      return 10
+    case 'auth':
+      return 9
+    case 'permission_denied':
+      return 8
+    case 'quota':
+      return 7
+    case 'invalid_thinking_signature':
+    case 'stale_session':
+      return 6
+    case 'context_window':
+      return 5
+    case 'invalid_image':
+    case 'invalid_payload':
+    case 'invalid_request':
+    case 'model_not_found':
+    case 'malformed_tool_call':
+    case 'config_error':
+      return 4
+    case 'rate_limit':
+    case 'server_unavailable':
+    case 'transient_not_found':
+      return 3
+    case 'timeout':
+      return 2
+    case 'network_error':
+    case 'stream_incomplete':
+      return 1
+    default:
+      return 0
+  }
+}
 
 function extractFailureFacts(input: FailureClassifyInput) {
   const numericCodes: number[] = []
   const statuses: string[] = []
   const reasons: string[] = []
   const snippets: string[] = []
+  let hasMalformedEcho = false
   let retryDelay: { rawDelay: string; retryAfterSeconds: number } | undefined
   let quotaResetDelay:
     | { rawDelay: string; retryAfterSeconds: number }
     | undefined
   let resetTimestamp: string | undefined
+
+  const addSnippet = (raw: string): void => {
+    const { sanitized, hasMalformedEcho: echoed } = sanitizeMalformedEcho(raw)
+    if (echoed) hasMalformedEcho = true
+    if (sanitized.length > 0) {
+      snippets.push(sanitized.slice(0, MAX_FAILURE_TEXT_CHARS))
+    }
+  }
 
   const parseDelayValue = (
     value: unknown,
@@ -940,7 +999,7 @@ function extractFailureFacts(input: FailureClassifyInput) {
   const visitData = (node: unknown, depth = 0): void => {
     if (depth > 5 || node === undefined || node === null) return
     if (typeof node === 'string') {
-      if (node.length > 0) snippets.push(node.slice(0, MAX_FAILURE_TEXT_CHARS))
+      if (node.length > 0) addSnippet(node)
       return
     }
     if (Array.isArray(node)) {
@@ -980,7 +1039,7 @@ function extractFailureFacts(input: FailureClassifyInput) {
     for (const k of ['message', 'detail'] as const) {
       const v = node[k]
       if (typeof v === 'string' && v.length > 0) {
-        snippets.push(v.slice(0, MAX_FAILURE_TEXT_CHARS))
+        addSnippet(v)
       }
     }
     retryDelay ??= parseDelayValue(
@@ -1010,7 +1069,7 @@ function extractFailureFacts(input: FailureClassifyInput) {
 
   if (input.source === 'sqlite_step') {
     if (typeof input.payload === 'string' && input.payload.length > 0) {
-      snippets.push(input.payload.slice(0, MAX_FAILURE_TEXT_CHARS))
+      addSnippet(input.payload)
     }
   } else if (input.source === 'rpc' && input.rpc !== undefined) {
     if (
@@ -1020,11 +1079,11 @@ function extractFailureFacts(input: FailureClassifyInput) {
       numericCodes.push(input.rpc.code)
     }
     if (typeof input.rpc.message === 'string' && input.rpc.message.length > 0) {
-      snippets.push(input.rpc.message.slice(0, MAX_FAILURE_TEXT_CHARS))
+      addSnippet(input.rpc.message)
     }
     visitData(input.rpc.data)
   } else if (typeof input.message === 'string' && input.message.length > 0) {
-    snippets.push(input.message.slice(0, MAX_FAILURE_TEXT_CHARS))
+    addSnippet(input.message)
   }
 
   const text = snippets.join(' ').slice(0, MAX_FAILURE_TEXT_CHARS)
@@ -1042,6 +1101,7 @@ function extractFailureFacts(input: FailureClassifyInput) {
     numericCodes,
     statuses,
     reasons,
+    hasMalformedEcho,
     retryDelay,
     quotaResetDelay,
     resetTimestamp,
@@ -1333,6 +1393,18 @@ export function classifyFailure(
   }
 
   if (
+    facts.hasMalformedEcho ||
+    reasons.some((r) => /^MALFORMED_FUNCTION_CALL$/i.test(r))
+  ) {
+    return {
+      kind: 'malformed_tool_call',
+      code: 'PROVIDER_ERROR',
+      disposition: 'permanent',
+      message: 'Antigravity model generated a malformed tool call',
+    }
+  }
+
+  if (
     is429 ||
     reasons.some((r) => /\bRATE_LIMIT/i.test(r)) ||
     RATE_LIMIT_RE.test(text) ||
@@ -1433,13 +1505,32 @@ export function classifyFailure(
 export function classifyStepErrorPayload(
   payload: string,
   reachedModel: boolean,
+  hasMalformedEcho = false,
 ): ClassifiedFailure | undefined {
-  if (typeof payload !== 'string' || payload.length === 0) return undefined
-  return classifyFailure({
-    source: 'sqlite_step',
-    payload,
-    reachedModel,
-  })
+  if (typeof payload !== 'string') return undefined
+  if (payload.length === 0 && !hasMalformedEcho) return undefined
+  const res =
+    payload.length > 0
+      ? classifyFailure({
+          source: 'sqlite_step',
+          payload,
+          reachedModel,
+        })
+      : undefined
+  if (
+    hasMalformedEcho &&
+    (res === undefined ||
+      failureSpecificityRank(res.kind) <
+        failureSpecificityRank('malformed_tool_call'))
+  ) {
+    return {
+      kind: 'malformed_tool_call',
+      code: 'PROVIDER_ERROR',
+      disposition: 'permanent',
+      message: 'Antigravity model generated a malformed tool call',
+    }
+  }
+  return res
 }
 
 const DEFAULT_MAX_STEP_ROWS = 512
@@ -1644,6 +1735,7 @@ function computeDigestsInTx(
   tables: ReadonlySet<string>,
   targets: readonly TrajectoryTarget[],
   expectedDigests?: readonly (string | undefined)[],
+  outHashers?: Map<number, TrajectoryDigestHasher>,
 ): TrajectoryVerifyResult[] {
   if (targets.length === 0) return []
   if (
@@ -1709,6 +1801,9 @@ function computeDigestsInTx(
       digest: hasher.snapshotDigest(),
       stepCount: 0,
     })
+    if (outHashers !== undefined) {
+      outHashers.set(-1, hasher.clone())
+    }
   }
 
   const badReasonByTarget = new Map<number, string>()
@@ -1775,6 +1870,9 @@ function computeDigestsInTx(
           digest: hasher.snapshotDigest(),
           stepCount: hasher.stepCount,
         })
+        if (outHashers !== undefined) {
+          outHashers.set(idx, hasher.clone())
+        }
       }
     }
   }
@@ -1944,6 +2042,245 @@ export function computeSessionTrajectoryDigests(
   )
 }
 
+export interface TrajectoryIncrementalState {
+  readonly cursors: TrajectoryTarget
+  readonly hasher: TrajectoryDigestHasher
+  readonly digest: string
+}
+
+export type TrajectoryIncrementalResult =
+  | {
+      readonly ok: true
+      readonly proof: TrajectoryDigestProof
+      readonly state: TrajectoryIncrementalState
+    }
+  | { readonly ok: false; readonly reason: string }
+
+/**
+ * Incrementally compute and verify a trajectory digest from a previously
+ * confirmed immutable `base` boundary on the same controlled live session,
+ * falling back to full computation when `base` is absent or inapplicable.
+ */
+export function computeSessionTrajectoryDigestIncremental(
+  home: string,
+  sessionId: string,
+  target: TrajectoryTarget,
+  base?: TrajectoryIncrementalState,
+): TrajectoryIncrementalResult {
+  if (
+    base === undefined ||
+    target.lastStepIdx < base.cursors.lastStepIdx ||
+    target.lastGenMetaIdx < base.cursors.lastGenMetaIdx ||
+    target.lastExecMetaIdx < base.cursors.lastExecMetaIdx
+  ) {
+    return withReadSnapshot<TrajectoryIncrementalResult>(
+      home,
+      sessionId,
+      () => ({ ok: false, reason: 'invalid_or_missing_db' }),
+      () => ({ ok: false, reason: 'sqlite_error' }),
+      (db, _stamp, tables) => {
+        const outHashers = new Map<number, TrajectoryDigestHasher>()
+        const res = computeDigestsInTx(db, tables, [target], undefined, outHashers)[0]!
+        if (!res.ok) return res
+        const hasher = outHashers.get(target.lastStepIdx)
+        if (hasher === undefined) return { ok: false, reason: 'cursor_not_found' }
+        return {
+          ok: true,
+          proof: res.proof,
+          state: { cursors: target, hasher, digest: res.proof.digest },
+        }
+      },
+    )
+  }
+
+  return withReadSnapshot<TrajectoryIncrementalResult>(
+    home,
+    sessionId,
+    () => ({ ok: false, reason: 'invalid_or_missing_db' }),
+    () => ({ ok: false, reason: 'sqlite_error' }),
+    (db, _stamp, tables) => {
+      if (
+        !tables.has('steps') ||
+        !tables.has('gen_metadata') ||
+        !tables.has('executor_metadata') ||
+        !has1529StepsColumns(stepsColumns(db))
+      ) {
+        return { ok: false, reason: 'missing_tables' }
+      }
+      if (
+        !Number.isSafeInteger(target.lastStepIdx) ||
+        target.lastStepIdx < -1 ||
+        !Number.isSafeInteger(target.lastGenMetaIdx) ||
+        target.lastGenMetaIdx < -1 ||
+        !Number.isSafeInteger(target.lastExecMetaIdx) ||
+        target.lastExecMetaIdx < -1
+      ) {
+        return { ok: false, reason: 'invalid_cursors' }
+      }
+      if (
+        !rowExistsAtIdx(db, 'steps', base.cursors.lastStepIdx) ||
+        !rowExistsAtIdx(db, 'gen_metadata', base.cursors.lastGenMetaIdx) ||
+        !rowExistsAtIdx(db, 'executor_metadata', base.cursors.lastExecMetaIdx) ||
+        !rowExistsAtIdx(db, 'steps', target.lastStepIdx) ||
+        !rowExistsAtIdx(db, 'gen_metadata', target.lastGenMetaIdx) ||
+        !rowExistsAtIdx(db, 'executor_metadata', target.lastExecMetaIdx)
+      ) {
+        return { ok: false, reason: 'cursor_not_found' }
+      }
+
+      const hasher = base.hasher.clone()
+      const seenStepIndices = new Set<number>()
+      let prevStepIdx = base.cursors.lastStepIdx
+      let boundaryStatus: number | undefined =
+        target.lastStepIdx === base.cursors.lastStepIdx ? STEP_STATUS.DONE : undefined
+
+      if (target.lastStepIdx > base.cursors.lastStepIdx) {
+        const stmt = db.prepare(
+          'SELECT idx, step_type, status, has_subtrajectory, metadata, error_details, task_details, step_payload FROM steps WHERE idx > ? AND idx <= ? ORDER BY idx ASC',
+        )
+        for (const rawRow of stmt.iterate(
+          base.cursors.lastStepIdx,
+          target.lastStepIdx,
+        ) as Iterable<Record<string, unknown>>) {
+          const idx = asInt(rawRow.idx)
+          const stepType = asInt(rawRow.step_type)
+          const status = asInt(rawRow.status)
+          const hasSub = asInt(rawRow.has_subtrajectory)
+          if (
+            idx === undefined ||
+            idx < 0 ||
+            idx <= prevStepIdx ||
+            stepType === undefined ||
+            status === undefined ||
+            hasSub === undefined
+          ) {
+            return { ok: false, reason: 'corrupt_step_row' }
+          }
+          prevStepIdx = idx
+          hasher.update({
+            idx,
+            step_type: stepType,
+            status,
+            has_subtrajectory: hasSub,
+            metadata: rawRow.metadata,
+            error_details: rawRow.error_details,
+            task_details: rawRow.task_details,
+            step_payload: rawRow.step_payload,
+          })
+          seenStepIndices.add(idx)
+          if (!isTerminalAllowedInPrefix(status)) {
+            return { ok: false, reason: 'non_terminal_step_in_prefix' }
+          }
+          if (idx === target.lastStepIdx) {
+            boundaryStatus = status
+          }
+        }
+      }
+
+      if (prevStepIdx !== target.lastStepIdx) {
+        return { ok: false, reason: 'cursor_not_found' }
+      }
+      if (target.lastStepIdx >= 0 && boundaryStatus !== STEP_STATUS.DONE) {
+        return { ok: false, reason: 'boundary_step_not_done' }
+      }
+
+      const isStepPresent = (stepRef: number): boolean => {
+        if (stepRef < 0 || stepRef > target.lastStepIdx) return false
+        if (stepRef > base.cursors.lastStepIdx) {
+          return seenStepIndices.has(stepRef)
+        }
+        return rowExistsAtIdx(db, 'steps', stepRef)
+      }
+
+      if (target.lastGenMetaIdx > base.cursors.lastGenMetaIdx) {
+        const genStmt = db.prepare(
+          'SELECT idx, data FROM gen_metadata WHERE idx > ? AND idx <= ? ORDER BY idx ASC',
+        )
+        let prevGenIdx = base.cursors.lastGenMetaIdx
+        for (const row of genStmt.iterate(
+          base.cursors.lastGenMetaIdx,
+          target.lastGenMetaIdx,
+        ) as Iterable<{ idx?: unknown; data?: unknown }>) {
+          const idx = asInt(row.idx)
+          if (idx === undefined || idx < 0 || idx <= prevGenIdx) {
+            return { ok: false, reason: 'corrupt_gen_metadata' }
+          }
+          prevGenIdx = idx
+          const bytes = asBytes(row.data)
+          if (bytes !== null && bytes.byteLength > 0) {
+            const refs = decodeGenMetadataRefs(bytes)
+            if (refs === null) return { ok: false, reason: 'undecodable_gen_metadata' }
+            for (const stepRef of refs.stepIndices) {
+              if (!isStepPresent(stepRef)) {
+                return { ok: false, reason: 'dangling_gen_step_reference' }
+              }
+            }
+            if (
+              refs.startStepIndex !== undefined &&
+              !isStepPresent(refs.startStepIndex)
+            ) {
+              return { ok: false, reason: 'dangling_gen_start_reference' }
+            }
+            for (const stepRef of refs.stepsCoveredByCheckpoint) {
+              if (!isStepPresent(stepRef)) {
+                return { ok: false, reason: 'dangling_gen_checkpoint_reference' }
+              }
+            }
+          }
+        }
+      }
+
+      if (target.lastExecMetaIdx > base.cursors.lastExecMetaIdx) {
+        const execStmt = db.prepare(
+          'SELECT idx, data FROM executor_metadata WHERE idx > ? AND idx <= ? ORDER BY idx ASC',
+        )
+        let prevExecIdx = base.cursors.lastExecMetaIdx
+        for (const row of execStmt.iterate(
+          base.cursors.lastExecMetaIdx,
+          target.lastExecMetaIdx,
+        ) as Iterable<{ idx?: unknown; data?: unknown }>) {
+          const idx = asInt(row.idx)
+          if (idx === undefined || idx < 0 || idx <= prevExecIdx) {
+            return { ok: false, reason: 'corrupt_executor_metadata' }
+          }
+          prevExecIdx = idx
+          const bytes = asBytes(row.data)
+          if (bytes !== null && bytes.byteLength > 0) {
+            const lastStepRef = decodeExecutorMetadataLastStepIdx(bytes)
+            if (lastStepRef === null) {
+              return { ok: false, reason: 'undecodable_executor_metadata' }
+            }
+            if (
+              lastStepRef !== undefined &&
+              lastStepRef >= 0 &&
+              !isStepPresent(lastStepRef)
+            ) {
+              return { ok: false, reason: 'dangling_executor_step_reference' }
+            }
+          }
+        }
+      }
+
+      const finalDigest = hasher.snapshotDigest()
+      const proof: TrajectoryDigestProof = {
+        version: TRAJECTORY_DIGEST_VERSION,
+        target,
+        stepCount: hasher.stepCount,
+        digest: finalDigest,
+      }
+      return {
+        ok: true,
+        proof,
+        state: {
+          cursors: target,
+          hasher,
+          digest: finalDigest,
+        },
+      }
+    },
+  )
+}
+
 interface StreamedStepRow {
   readonly idx: number
   readonly stepType: number
@@ -2047,7 +2384,10 @@ function resolveConsistentExecutionId(
   return { ok: true, executionId: colMeta?.executionId ?? outerMeta?.executionId }
 }
 
-function decodeValidatedUserInput(row: StreamedStepRow):
+function decodeValidatedUserInput(
+  row: StreamedStepRow,
+  allowMixedMedia = false,
+):
   | {
       ok: true
       idx: number
@@ -2085,10 +2425,51 @@ function decodeValidatedUserInput(row: StreamedStepRow):
   if (ui === null) {
     return { ok: false, reason: 'undecodable_user_input' }
   }
-  if (ui.texts.length > 0 && ui.images.length > 0) {
+  if (!allowMixedMedia && ui.texts.length > 0 && ui.images.length > 0) {
     return { ok: false, reason: 'ambiguous_mixed_input_order' }
   }
   return { ok: true, idx: row.idx, texts: ui.texts, images: ui.images }
+}
+
+function decodeValidatedPlannerStep(row: StreamedStepRow) {
+  if (
+    row.errorDetailsBytes !== null &&
+    row.errorDetailsBytes.byteLength > 0
+  ) {
+    const err = decodeErrorDetails(row.errorDetailsBytes)
+    if (err === null || !err.isBenign) {
+      return { ok: false as const, reason: 'planner_has_error_details' }
+    }
+  }
+  const unwrapped = unwrapStepPayload(
+    row.stepType,
+    row.payloadBytes,
+    row.status,
+  )
+  if (unwrapped === null) {
+    return { ok: false as const, reason: 'undecodable_planner_response' }
+  }
+  if (
+    unwrapped.outerErrorBytes &&
+    unwrapped.outerErrorBytes.byteLength > 0
+  ) {
+    const err = decodeErrorDetails(unwrapped.outerErrorBytes)
+    if (err === null || !err.isBenign) {
+      return { ok: false as const, reason: 'planner_has_error_details' }
+    }
+  }
+  const execRes = resolveConsistentExecutionId(
+    row.metadataBytes,
+    unwrapped.outerMetadataBytes,
+  )
+  if (!execRes.ok) {
+    return { ok: false as const, reason: 'contradictory_step_metadata' }
+  }
+  const pr = decodePlannerResponse(unwrapped.innerBytes)
+  if (pr === null) {
+    return { ok: false as const, reason: 'undecodable_planner_response' }
+  }
+  return { ok: true as const, executionId: execRes.executionId, pr }
 }
 
 function matchesExpectedUserInput(
@@ -2116,6 +2497,16 @@ function matchesExpectedUserInput(
   return true
 }
 
+function isToolCallPlannerStep(
+  stopReason: number | undefined,
+  toolCallsCount: number,
+): boolean {
+  return (
+    stopReason === STOP_REASON.FUNCTION_CALL ||
+    (stopReason === STOP_REASON.STOP_PATTERN && toolCallsCount > 0)
+  )
+}
+
 function reconcilePendingPlannerCalls(
   pendingCalls: readonly { id?: string; name?: string; argumentsJson?: string }[],
   completedTools: readonly VerifiedToolStep[],
@@ -2123,11 +2514,18 @@ function reconcilePendingPlannerCalls(
   if (pendingCalls.length !== completedTools.length) return false
   for (let i = 0; i < pendingCalls.length; i++) {
     const tc = pendingCalls[i]!
-    if (!tc.name) return false
+    const actual = completedTools[i]!
+    if (!tc.id || !tc.name) return false
     if (
-      !matchToolCallProof(completedTools[i]!, {
+      actual.requiresPrecedingPlanner &&
+      (tc.argumentsJson === undefined) !== (actual.argumentsJson === undefined)
+    ) {
+      return false
+    }
+    if (
+      !matchToolCallProof(actual, {
         name: tc.name,
-        ...(tc.id !== undefined ? { agyToolCallId: tc.id } : {}),
+        agyToolCallId: tc.id,
         ...(tc.argumentsJson !== undefined
           ? { argumentsJson: tc.argumentsJson }
           : {}),
@@ -2137,6 +2535,258 @@ function reconcilePendingPlannerCalls(
     }
   }
   return true
+}
+
+export interface ControlledTurnEvidenceRequest {
+  readonly afterStepIdx: number
+  readonly endStepIdx: number
+  readonly expectInput: boolean
+  readonly expectedInputText?: string
+  readonly expectedInputImages?: readonly ExpectedImageContent[]
+  readonly continuePromptText?: string
+  readonly continuations: number
+  readonly expectedAnswerText: string
+}
+
+/**
+ * Verify §3 durable evidence for a completed controlled RPC turn in
+ * `steps (afterStepIdx .. endStepIdx]`. Unlike §2 `verifyDurableTurnProof`, this
+ * supports real `agy 1.5.29` mixed text+image `USER_INPUT`, `max_tokens`
+ * continuations, and post-delivery remainder windows without synthetic rules.
+ */
+export function verifyControlledTurnEvidence(
+  home: string,
+  sessionId: string,
+  request: ControlledTurnEvidenceRequest,
+): DurableProofResult {
+  if (
+    !Number.isSafeInteger(request.afterStepIdx) ||
+    request.afterStepIdx < -1 ||
+    !Number.isSafeInteger(request.endStepIdx) ||
+    request.endStepIdx <= request.afterStepIdx ||
+    !Number.isSafeInteger(request.continuations) ||
+    request.continuations < 0
+  ) {
+    return { ok: false, reason: 'invalid_range' }
+  }
+  if (request.continuations > 0 && request.continuePromptText === undefined) {
+    return { ok: false, reason: 'missing_or_mismatched_input' }
+  }
+  return withReadSnapshot<DurableProofResult>(
+    home,
+    sessionId,
+    () => ({ ok: false, reason: 'invalid_or_missing_db' }),
+    () => ({ ok: false, reason: 'sqlite_error' }),
+    (db, _stamp, tables) => {
+      if (!tables.has('steps') || !has1529StepsColumns(stepsColumns(db))) {
+        return { ok: false, reason: 'missing_tables' }
+      }
+      if (!rowExistsAtIdx(db, 'steps', request.endStepIdx)) {
+        return { ok: false, reason: 'cursor_not_found' }
+      }
+      const state: {
+        phase: 'await_input' | 'await_planner' | 'done'
+        isInitialSegment: boolean
+        continuationsSeen: number
+        inputStepIdx: number | undefined
+        lastAnswerStepIdx: number | undefined
+      } = {
+        phase: request.expectInput ? 'await_input' : 'await_planner',
+        isInitialSegment: true,
+        continuationsSeen: 0,
+        inputStepIdx: undefined,
+        lastAnswerStepIdx: undefined,
+      }
+      const answerChunks: string[] = []
+      let unrecoveredError:
+        | { executionId?: string; sawInputAfter: boolean }
+        | undefined
+      let earlyFailure: DurableProofResult | undefined
+
+      const scan = forEachBoundedSegmentStep(
+        db,
+        request.afterStepIdx + 1,
+        request.endStepIdx,
+        (row) => {
+          if (!isTerminalAllowedInPrefix(row.status)) {
+            earlyFailure = { ok: false, reason: 'non_terminal_step' }
+            return false
+          }
+          if (state.phase === 'done') {
+            earlyFailure = { ok: false, reason: 'trailing_step_after_answer' }
+            return false
+          }
+          if (row.stepType === STEP_TYPE.ERROR_MESSAGE) {
+            if (state.phase === 'await_input') {
+              earlyFailure = { ok: false, reason: 'reordered_or_extra_step' }
+              return false
+            }
+            const unwrapped =
+              row.payloadBytes.byteLength > 0
+                ? unwrapStepPayload(row.stepType, row.payloadBytes, row.status)
+                : null
+            const execRes = resolveConsistentExecutionId(
+              row.metadataBytes,
+              unwrapped?.outerMetadataBytes,
+            )
+            if (!execRes.ok) {
+              earlyFailure = { ok: false, reason: 'contradictory_step_metadata' }
+              return false
+            }
+            unrecoveredError = {
+              executionId: execRes.executionId,
+              sawInputAfter: false,
+            }
+            return true
+          }
+          if (row.stepType === STEP_TYPE.USER_INPUT) {
+            if (state.phase !== 'await_input') {
+              earlyFailure = {
+                ok: false,
+                reason:
+                  !request.expectInput &&
+                  state.isInitialSegment &&
+                  state.continuationsSeen === 0
+                    ? 'unexpected_user_input'
+                    : 'reordered_or_extra_step',
+              }
+              return false
+            }
+            const uiRes = decodeValidatedUserInput(row, true)
+            if (!uiRes.ok) {
+              earlyFailure = { ok: false, reason: uiRes.reason }
+              return false
+            }
+            if (unrecoveredError !== undefined) {
+              unrecoveredError.sawInputAfter = true
+            }
+            if (request.expectInput && state.inputStepIdx === undefined) {
+              const expectedText = request.expectedInputText ?? ''
+              const expectedImages = request.expectedInputImages ?? []
+              if (
+                uiRes.texts.join('') !== expectedText ||
+                !verifyImageSequence(uiRes.images, expectedImages)
+              ) {
+                earlyFailure = { ok: false, reason: 'missing_or_mismatched_input' }
+                return false
+              }
+              state.inputStepIdx = uiRes.idx
+            } else {
+              if (
+                uiRes.texts.join('') !== request.continuePromptText ||
+                uiRes.images.length > 0
+              ) {
+                earlyFailure = { ok: false, reason: 'missing_or_mismatched_input' }
+                return false
+              }
+              state.continuationsSeen++
+            }
+            state.phase = 'await_planner'
+            return true
+          }
+          if (
+            row.stepType === STEP_TYPE.GENERIC ||
+            row.stepType === STEP_TYPE.MCP_TOOL
+          ) {
+            earlyFailure = { ok: false, reason: 'unexpected_tool_calls' }
+            return false
+          }
+          if (row.stepType === STEP_TYPE.PLANNER_RESPONSE) {
+            if (state.phase !== 'await_planner') {
+              earlyFailure = { ok: false, reason: 'reordered_or_extra_step' }
+              return false
+            }
+            if (row.status !== STEP_STATUS.DONE) {
+              earlyFailure = { ok: false, reason: 'planner_not_done' }
+              return false
+            }
+            const decoded = decodeValidatedPlannerStep(row)
+            if (!decoded.ok) {
+              earlyFailure = { ok: false, reason: decoded.reason }
+              return false
+            }
+            const { executionId, pr } = decoded
+            if (pr.stopReason === undefined) {
+              earlyFailure = { ok: false, reason: 'unsafe_planner_stop_reason' }
+              return false
+            }
+            if (pr.toolCalls.length > 0 || pr.nestedToolCalls.length > 0) {
+              earlyFailure = { ok: false, reason: 'unexpected_tool_calls' }
+              return false
+            }
+            if (
+              unrecoveredError !== undefined &&
+              !unrecoveredError.sawInputAfter &&
+              unrecoveredError.executionId === executionId
+            ) {
+              unrecoveredError = undefined
+            }
+            const answerText =
+              pr.modifiedResponse ??
+              pr.response ??
+              (pr.nestedOutputs.length > 0 ? pr.nestedOutputs.join('') : '')
+            state.isInitialSegment = false
+            if (state.continuationsSeen < request.continuations) {
+              if (pr.stopReason !== STOP_REASON.MAX_TOKENS) {
+                earlyFailure = {
+                  ok: false,
+                  reason: CLEAN_PLANNER_STOP_REASONS.has(pr.stopReason)
+                    ? 'reordered_or_extra_step'
+                    : 'unsafe_planner_stop_reason',
+                }
+                return false
+              }
+              answerChunks.push(answerText)
+              state.phase = 'await_input'
+              return true
+            }
+            if (
+              pr.stopReason !== STOP_REASON.STOP_PATTERN &&
+              pr.stopReason !== STOP_REASON.CONTENT_FILTER
+            ) {
+              earlyFailure = { ok: false, reason: 'unsafe_planner_stop_reason' }
+              return false
+            }
+            answerChunks.push(answerText)
+            state.lastAnswerStepIdx = row.idx
+            state.phase = 'done'
+            return true
+          }
+          earlyFailure = { ok: false, reason: 'unexpected_step_type' }
+          return false
+        },
+      )
+      if (!scan.ok) return { ok: false, reason: scan.reason }
+      if (earlyFailure !== undefined) return earlyFailure
+      if (unrecoveredError !== undefined) {
+        return { ok: false, reason: 'unrecovered_step_error' }
+      }
+      if (state.phase !== 'done' || state.lastAnswerStepIdx === undefined) {
+        if (
+          state.phase === 'await_input' &&
+          ((request.expectInput && state.inputStepIdx === undefined) ||
+            state.continuationsSeen < request.continuations)
+        ) {
+          return { ok: false, reason: 'missing_or_mismatched_input' }
+        }
+        return { ok: false, reason: 'missing_completed_answer' }
+      }
+      if (state.continuationsSeen !== request.continuations) {
+        return { ok: false, reason: 'missing_or_mismatched_input' }
+      }
+      if (answerChunks.join('').trim() !== request.expectedAnswerText.trim()) {
+        return { ok: false, reason: 'answer_text_mismatch' }
+      }
+
+      return {
+        ok: true,
+        answerStepIdx: state.lastAnswerStepIdx,
+        ...(state.inputStepIdx !== undefined
+          ? { inputStepIdx: state.inputStepIdx }
+          : {}),
+      }
+    },
+  )
 }
 
 /**
@@ -2208,6 +2858,7 @@ export function verifyDurableTurnProof(
         | { executionId?: string; sawInputAfter: boolean }
         | undefined
       const executedTools: VerifiedToolStep[] = []
+      let sawUnpairedExecutedTools = false
       let earlyFailure: DurableProofResult | undefined
 
       const scan = forEachBoundedSegmentStep(
@@ -2280,8 +2931,29 @@ export function verifyDurableTurnProof(
               earlyFailure = { ok: false, reason: 'undecodable_or_invalid_tool_step' }
               return false
             }
+            if (
+              verifiedTool.requiresPrecedingPlanner &&
+              turnState.phase !== 'await_tools'
+            ) {
+              earlyFailure = {
+                ok: false,
+                reason: 'missing_or_mismatched_tool_proof',
+              }
+              return false
+            }
             executedTools.push(verifiedTool)
             if (turnState.phase === 'await_tools') {
+              if (
+                turnState.pendingPlannerCalls === undefined ||
+                turnState.pendingExecutedTools.length >=
+                  turnState.pendingPlannerCalls.length
+              ) {
+                earlyFailure = {
+                  ok: false,
+                  reason: 'missing_or_mismatched_tool_proof',
+                }
+                return false
+              }
               turnState.pendingExecutedTools.push(verifiedTool)
             }
             return true
@@ -2295,48 +2967,13 @@ export function verifyDurableTurnProof(
               earlyFailure = { ok: false, reason: 'planner_not_done' }
               return false
             }
-            if (
-              row.errorDetailsBytes !== null &&
-              row.errorDetailsBytes.byteLength > 0
-            ) {
-              const err = decodeErrorDetails(row.errorDetailsBytes)
-              if (err === null || !err.isBenign) {
-                earlyFailure = { ok: false, reason: 'planner_has_error_details' }
-                return false
-              }
-            }
-            const unwrapped = unwrapStepPayload(
-              row.stepType,
-              row.payloadBytes,
-              row.status,
-            )
-            if (unwrapped === null) {
-              earlyFailure = { ok: false, reason: 'undecodable_planner_response' }
+            const decoded = decodeValidatedPlannerStep(row)
+            if (!decoded.ok) {
+              earlyFailure = { ok: false, reason: decoded.reason }
               return false
             }
-            if (
-              unwrapped.outerErrorBytes &&
-              unwrapped.outerErrorBytes.byteLength > 0
-            ) {
-              const err = decodeErrorDetails(unwrapped.outerErrorBytes)
-              if (err === null || !err.isBenign) {
-                earlyFailure = { ok: false, reason: 'planner_has_error_details' }
-                return false
-              }
-            }
-            const execRes = resolveConsistentExecutionId(
-              row.metadataBytes,
-              unwrapped.outerMetadataBytes,
-            )
-            if (!execRes.ok) {
-              earlyFailure = { ok: false, reason: 'contradictory_step_metadata' }
-              return false
-            }
-            const pr = decodePlannerResponse(unwrapped.innerBytes)
-            if (pr === null) {
-              earlyFailure = { ok: false, reason: 'undecodable_planner_response' }
-              return false
-            }
+            const { executionId, pr } = decoded
+            const execRes = { executionId }
             if (
               pr.stopReason === undefined ||
               !CLEAN_PLANNER_STOP_REASONS.has(pr.stopReason)
@@ -2374,13 +3011,23 @@ export function verifyDurableTurnProof(
               (pr.nestedOutputs.length > 0 ? pr.nestedOutputs.join('') : '')
             const toolCalls =
               pr.toolCalls.length > 0 ? pr.toolCalls : pr.nestedToolCalls
-            if (pr.stopReason === STOP_REASON.FUNCTION_CALL) {
+            const isToolCallStep = isToolCallPlannerStep(
+              pr.stopReason,
+              toolCalls.length,
+            )
+            if (isToolCallStep) {
               if (toolCalls.length === 0) {
                 earlyFailure = {
                   ok: false,
                   reason: 'missing_or_mismatched_tool_proof',
                 }
                 return false
+              }
+              if (
+                turnState.phase === 'await_planner' &&
+                executedTools.length > 0
+              ) {
+                sawUnpairedExecutedTools = true
               }
             } else if (
               pr.toolCalls.length > 0 ||
@@ -2395,7 +3042,7 @@ export function verifyDurableTurnProof(
               stopReason: pr.stopReason,
               toolCalls,
             }
-            if (pr.stopReason === STOP_REASON.FUNCTION_CALL) {
+            if (isToolCallStep) {
               turnState.pendingPlannerCalls = toolCalls
               turnState.pendingExecutedTools = []
               turnState.phase = 'await_tools'
@@ -2412,6 +3059,19 @@ export function verifyDurableTurnProof(
       )
       if (!scan.ok) return { ok: false, reason: scan.reason }
       if (earlyFailure !== undefined) return earlyFailure
+
+      if (
+        lastAnswer !== undefined &&
+        lastAnswer.toolCalls.length > 0 &&
+        ((request.expectedToolCalls?.length ?? 0) === 0 ||
+          request.expectedAnswerText !== undefined ||
+          request.requireNonEmptyAnswerText === true)
+      ) {
+        return { ok: false, reason: 'unexpected_tool_calls' }
+      }
+      if (sawUnpairedExecutedTools) {
+        return { ok: false, reason: 'missing_or_mismatched_tool_proof' }
+      }
 
       if (turnState.phase === 'await_tools') {
         if (turnState.pendingExecutedTools.length > 0) {
@@ -2500,7 +3160,10 @@ export function verifyDurableTurnProof(
         }
       } else {
         if (
-          lastAnswer.stopReason !== STOP_REASON.FUNCTION_CALL ||
+          !isToolCallPlannerStep(
+            lastAnswer.stopReason,
+            lastAnswer.toolCalls.length,
+          ) ||
           lastAnswer.toolCalls.length !== expectedTools.length
         ) {
           return { ok: false, reason: 'missing_or_mismatched_tool_proof' }
@@ -2600,7 +3263,18 @@ export function verifyToolBatchInTrajectory(
       const batchState: {
         atBatchStart: boolean
         leadingInputStepIdx?: number
-      } = { atBatchStart: true }
+        pendingPlannerCalls?: readonly {
+          id?: string
+          name?: string
+          argumentsJson?: string
+        }[]
+        pendingExecutedTools: VerifiedToolStep[]
+        sawTrailingPlainPlanner: boolean
+      } = {
+        atBatchStart: true,
+        pendingExecutedTools: [],
+        sawTrailingPlainPlanner: false,
+      }
       let unrecoveredError: { executionId?: string } | undefined
       let earlyFailure: ToolBatchProofResult | undefined
 
@@ -2688,16 +3362,100 @@ export function verifyToolBatchInTrajectory(
               unrecoveredError = { executionId: execRes.executionId }
               return true
             }
-            if (row.status === STEP_STATUS.DONE && unwrapped !== null) {
-              const pr = decodePlannerResponse(unwrapped.innerBytes)
+            if (row.status !== STEP_STATUS.DONE) {
+              earlyFailure = { ok: false, reason: 'incomplete_tool_step' }
+              return false
+            }
+            if (unwrapped === null) {
+              earlyFailure = { ok: false, reason: 'undecodable_planner_response' }
+              return false
+            }
+            const pr = decodePlannerResponse(unwrapped.innerBytes)
+            if (pr === null) {
+              earlyFailure = { ok: false, reason: 'undecodable_planner_response' }
+              return false
+            }
+            if (
+              pr.stopReason === undefined ||
+              !CLEAN_PLANNER_STOP_REASONS.has(pr.stopReason)
+            ) {
+              earlyFailure = { ok: false, reason: 'unsafe_planner_stop_reason' }
+              return false
+            }
+            if (
+              unrecoveredError !== undefined &&
+              unrecoveredError.executionId === execRes.executionId
+            ) {
+              unrecoveredError = undefined
+            }
+            if (batchState.sawTrailingPlainPlanner) {
+              earlyFailure = { ok: false, reason: 'unexpected_prompt_in_batch' }
+              return false
+            }
+            const toolCalls =
+              pr.toolCalls.length > 0 ? pr.toolCalls : pr.nestedToolCalls
+            const isToolCallStep = isToolCallPlannerStep(
+              pr.stopReason,
+              toolCalls.length,
+            )
+            if (isToolCallStep) {
               if (
-                pr?.stopReason !== undefined &&
-                SAFE_PLANNER_STOP_REASONS.has(pr.stopReason) &&
-                unrecoveredError !== undefined &&
-                unrecoveredError.executionId === execRes.executionId
+                toolCalls.length === 0 ||
+                (candidates.length > 0 &&
+                  batchState.pendingPlannerCalls === undefined)
               ) {
-                unrecoveredError = undefined
+                earlyFailure = {
+                  ok: false,
+                  reason: 'missing_or_mismatched_tool_step',
+                }
+                return false
               }
+              if (
+                batchState.pendingPlannerCalls !== undefined &&
+                !reconcilePendingPlannerCalls(
+                  batchState.pendingPlannerCalls,
+                  batchState.pendingExecutedTools,
+                )
+              ) {
+                earlyFailure = {
+                  ok: false,
+                  reason: 'missing_or_mismatched_tool_step',
+                }
+                return false
+              }
+              batchState.pendingPlannerCalls = toolCalls
+              batchState.pendingExecutedTools = []
+            } else if (
+              pr.toolCalls.length > 0 ||
+              pr.nestedToolCalls.length > 0
+            ) {
+              earlyFailure = { ok: false, reason: 'unexpected_tool_calls' }
+              return false
+            } else {
+              if (candidates.length === 0) {
+                earlyFailure = {
+                  ok: false,
+                  reason: 'missing_or_mismatched_tool_step',
+                }
+                return false
+              }
+              if (batchState.pendingPlannerCalls !== undefined) {
+                if (
+                  !reconcilePendingPlannerCalls(
+                    batchState.pendingPlannerCalls,
+                    batchState.pendingExecutedTools,
+                  )
+                ) {
+                  earlyFailure = {
+                    ok: false,
+                    reason: 'missing_or_mismatched_tool_step',
+                  }
+                  return false
+                }
+                batchState.pendingPlannerCalls = undefined
+                batchState.pendingExecutedTools = []
+              }
+              batchState.sawTrailingPlainPlanner = true
             }
             return true
           }
@@ -2705,7 +3463,12 @@ export function verifyToolBatchInTrajectory(
             row.stepType !== STEP_TYPE.GENERIC &&
             row.stepType !== STEP_TYPE.MCP_TOOL
           ) {
-            return true
+            earlyFailure = { ok: false, reason: 'unexpected_step_type' }
+            return false
+          }
+          if (batchState.sawTrailingPlainPlanner) {
+            earlyFailure = { ok: false, reason: 'unexpected_prompt_in_batch' }
+            return false
           }
           const verified = extractVerifiedToolStep(row)
           if (verified === null) {
@@ -2713,33 +3476,18 @@ export function verifyToolBatchInTrajectory(
               earlyFailure = { ok: false, reason: 'incomplete_tool_step' }
               return false
             }
-            if (row.stepType === STEP_TYPE.MCP_TOOL) {
-              earlyFailure = { ok: false, reason: 'undecodable_or_invalid_tool_step' }
-              return false
+            earlyFailure = { ok: false, reason: 'undecodable_or_invalid_tool_step' }
+            return false
+          }
+          if (
+            verified.requiresPrecedingPlanner &&
+            batchState.pendingPlannerCalls === undefined
+          ) {
+            earlyFailure = {
+              ok: false,
+              reason: 'missing_or_mismatched_tool_step',
             }
-            // For 132 (Generic), only tolerate a valid non-tool Generic auxiliary row.
-            const meta =
-              row.metadataBytes && row.metadataBytes.byteLength > 0
-                ? decodeStepMetadata(row.metadataBytes)
-                : undefined
-            const unwrapped = unwrapStepPayload(
-              row.stepType,
-              row.payloadBytes,
-              row.status,
-            )
-            const gen =
-              unwrapped !== null ? decodeGenericStep(unwrapped.innerBytes) : null
-            if (
-              meta === null ||
-              meta?.toolCall !== undefined ||
-              unwrapped === null ||
-              gen === null ||
-              gen.hasToolCallOrResult
-            ) {
-              earlyFailure = { ok: false, reason: 'undecodable_or_invalid_tool_step' }
-              return false
-            }
-            return true
+            return false
           }
           if (seenCallIds.has(verified.callId)) {
             earlyFailure = { ok: false, reason: 'duplicate_tool_call_id' }
@@ -2747,6 +3495,19 @@ export function verifyToolBatchInTrajectory(
           }
           seenCallIds.add(verified.callId)
           candidates.push(verified)
+          if (batchState.pendingPlannerCalls !== undefined) {
+            if (
+              batchState.pendingExecutedTools.length >=
+              batchState.pendingPlannerCalls.length
+            ) {
+              earlyFailure = {
+                ok: false,
+                reason: 'missing_or_mismatched_tool_step',
+              }
+              return false
+            }
+            batchState.pendingExecutedTools.push(verified)
+          }
           return true
         },
       )
@@ -2755,6 +3516,15 @@ export function verifyToolBatchInTrajectory(
 
       if (unrecoveredError !== undefined) {
         return { ok: false, reason: 'unrecovered_step_error' }
+      }
+      if (
+        batchState.pendingPlannerCalls !== undefined &&
+        !reconcilePendingPlannerCalls(
+          batchState.pendingPlannerCalls,
+          batchState.pendingExecutedTools,
+        )
+      ) {
+        return { ok: false, reason: 'missing_or_mismatched_tool_step' }
       }
       if (
         expectsLeadingInput &&
@@ -3025,15 +3795,27 @@ function validMetaFloor(value: number | null | undefined): number | null {
     : null
 }
 
-function extractStepErrorText(
+function extractStepErrorInfo(
   errorDetailsBytes: Uint8Array | null,
   payloadBytes: Uint8Array,
   rowStatus: number,
-): string {
+): { text: string; hasMalformedEcho: boolean } {
   const parts: string[] = []
+  let hasMalformedEcho = false
+  const pushSanitizedParts = (rawParts: readonly string[]): void => {
+    for (const raw of rawParts) {
+      const res = sanitizeMalformedEcho(raw)
+      if (res.hasMalformedEcho) hasMalformedEcho = true
+      if (res.sanitized.length > 0 && !parts.includes(res.sanitized)) {
+        parts.push(res.sanitized)
+      }
+    }
+  }
   if (errorDetailsBytes !== null && errorDetailsBytes.byteLength > 0) {
     const colErr = decodeErrorDetails(errorDetailsBytes)
-    if (colErr !== null && colErr.text.length > 0) parts.push(colErr.text)
+    if (colErr !== null) {
+      pushSanitizedParts(colErr.parts)
+    }
   }
   const unwrapped = unwrapStepPayload(
     STEP_TYPE.ERROR_MESSAGE,
@@ -3043,20 +3825,28 @@ function extractStepErrorText(
   if (unwrapped !== null) {
     if (unwrapped.outerErrorBytes && unwrapped.outerErrorBytes.byteLength > 0) {
       const outerErr = decodeErrorDetails(unwrapped.outerErrorBytes)
-      if (outerErr !== null && outerErr.text.length > 0 && !parts.includes(outerErr.text)) {
-        parts.push(outerErr.text)
+      if (outerErr !== null) {
+        pushSanitizedParts(outerErr.parts)
       }
     }
     if (unwrapped.innerBytes.byteLength > 0) {
-      const msgText = decodeErrorMessageText(unwrapped.innerBytes)
-      if (msgText !== null && msgText.length > 0 && !parts.includes(msgText)) {
-        parts.push(msgText)
+      const msgParts = decodeErrorMessageParts(unwrapped.innerBytes)
+      if (msgParts !== null) {
+        pushSanitizedParts(msgParts)
       }
     }
   }
-  if (parts.length > 0) return parts.join(' | ')
+  if (parts.length > 0 || hasMalformedEcho) {
+    return { text: parts.join(' | '), hasMalformedEcho }
+  }
   // Fallback for synthetic plain-text/JSON error payloads so errors fail closed.
-  return Buffer.from(payloadBytes).toString('utf8')
+  const fallback = sanitizeMalformedEcho(
+    Buffer.from(payloadBytes).toString('utf8'),
+  )
+  return {
+    text: fallback.sanitized,
+    hasMalformedEcho: fallback.hasMalformedEcho,
+  }
 }
 
 /**
@@ -3199,6 +3989,9 @@ export function readSessionTurnData(
               idx: number
               stepType: number
               status: number
+              stopReason?: number
+              structuredMalformedToolCall?: boolean
+              hasMalformedEcho?: boolean
               errorText: string
               executionId?: string
               executionIdValid: boolean
@@ -3279,17 +4072,52 @@ export function readSessionTurnData(
                   unwrapped?.outerMetadataBytes,
                 )
               : ({ ok: false } as const)
-            const errorText = extractStepErrorText(
+            const errInfo = extractStepErrorInfo(
               errorDetailsBytes,
               payloadBytes,
               status,
             )
+            if (
+              lastSignificant?.kind === 'error' &&
+              lastSignificant.structuredMalformedToolCall === true &&
+              !sawInputSinceError &&
+              lastSignificant.executionIdValid &&
+              execRes.ok &&
+              (lastSignificant.executionId === execRes.executionId ||
+                execRes.executionId === undefined)
+            ) {
+              const prevErr = classifyStepErrorPayload(
+                lastSignificant.errorText,
+                lastSignificant.reachedModelAtStep,
+                lastSignificant.hasMalformedEcho === true,
+              )
+              const prevRank = Math.max(
+                failureSpecificityRank('malformed_tool_call'),
+                failureSpecificityRank(prevErr?.kind),
+              )
+              const nextErr = classifyStepErrorPayload(
+                errInfo.text,
+                seenModel,
+                errInfo.hasMalformedEcho,
+              )
+              const nextRank =
+                nextErr !== undefined
+                  ? failureSpecificityRank(nextErr.kind)
+                  : -1
+              if (nextRank <= prevRank) {
+                lastSignificant.reachedModelAtStep = seenModel
+                sawInputSinceError = false
+                latestPlannerTruncatedOrUndecodable = false
+                continue
+              }
+            }
             lastSignificant = {
               kind: 'error',
               idx,
               stepType,
               status,
-              errorText,
+              ...(errInfo.hasMalformedEcho ? { hasMalformedEcho: true } : {}),
+              errorText: errInfo.text,
               ...(execRes.ok && execRes.executionId !== undefined
                 ? { executionId: execRes.executionId }
                 : {}),
@@ -3303,14 +4131,27 @@ export function readSessionTurnData(
 
           if (stepType === STEP_TYPE.PLANNER_RESPONSE) {
             let hasNonBenignError = false
+            let plannerHasMalformedEcho = false
             const errParts: string[] = []
+            const pushPlannerErrParts = (rawParts: readonly string[]): void => {
+              for (const raw of rawParts) {
+                const res = sanitizeMalformedEcho(raw)
+                if (res.hasMalformedEcho) plannerHasMalformedEcho = true
+                if (
+                  res.sanitized.length > 0 &&
+                  !errParts.includes(res.sanitized)
+                ) {
+                  errParts.push(res.sanitized)
+                }
+              }
+            }
             if (errorDetailsBytes !== null && errorDetailsBytes.byteLength > 0) {
               const err = decodeErrorDetails(errorDetailsBytes)
               if (err === null) {
                 hasNonBenignError = true
               } else if (!err.isBenign) {
                 hasNonBenignError = true
-                if (err.text.length > 0) errParts.push(err.text)
+                pushPlannerErrParts(err.parts)
               }
             }
             let stopReason: number | undefined
@@ -3319,6 +4160,7 @@ export function readSessionTurnData(
             let decodedOk = false
             let rowUndecodable = false
             let hasPlannerContent = false
+            let plannerHasToolCalls = false
             if (!rowTruncated) {
               const unwrapped = unwrapStepPayload(stepType, payloadBytes, status)
               if (unwrapped !== null) {
@@ -3331,9 +4173,7 @@ export function readSessionTurnData(
                     hasNonBenignError = true
                   } else if (!err.isBenign) {
                     hasNonBenignError = true
-                    if (err.text.length > 0 && !errParts.includes(err.text)) {
-                      errParts.push(err.text)
-                    }
+                    pushPlannerErrParts(err.parts)
                   }
                 }
                 const execRes = resolveConsistentExecutionId(
@@ -3347,13 +4187,14 @@ export function readSessionTurnData(
                 const pr = decodePlannerResponse(unwrapped.innerBytes)
                 if (execRes.ok && pr !== null) {
                   decodedOk = true
+                  plannerHasToolCalls =
+                    pr.toolCalls.length > 0 || pr.nestedToolCalls.length > 0
                   hasPlannerContent =
                     pr.stopReason !== undefined ||
                     pr.response !== undefined ||
                     pr.modifiedResponse !== undefined ||
-                    pr.toolCalls.length > 0 ||
-                    pr.nestedOutputs.length > 0 ||
-                    pr.nestedToolCalls.length > 0
+                    plannerHasToolCalls ||
+                    pr.nestedOutputs.length > 0
                   if (!hasNonBenignError || hasPlannerContent) {
                     seenModel = true
                   }
@@ -3366,19 +4207,48 @@ export function readSessionTurnData(
               }
             }
 
-            if (hasNonBenignError) {
+            const hasStructuredMalformed =
+              status === STEP_STATUS.ERROR &&
+              decodedOk &&
+              stopReason === STOP_REASON.MALFORMED_FUNCTION_CALL
+
+            if (hasNonBenignError || hasStructuredMalformed) {
               const errorText = errParts.join(' | ')
-              if (errorText.length > 0 || lastSignificant?.kind !== 'error') {
+              if (
+                errorText.length > 0 ||
+                lastSignificant?.kind !== 'error' ||
+                lastSignificant.errorText.length === 0
+              ) {
+                const preservedExecValid =
+                  lastSignificant?.kind === 'error' &&
+                  errorText.length === 0 &&
+                  (!lastSignificant.executionIdValid ||
+                    !plannerExecIdValid ||
+                    plannerExecId !== lastSignificant.executionId)
+                    ? false
+                    : plannerExecIdValid
+                const preservedExecId = preservedExecValid
+                  ? plannerExecId
+                  : undefined
                 lastSignificant = {
                   kind: 'error',
                   idx,
                   stepType,
                   status,
-                  errorText,
-                  ...(plannerExecIdValid && plannerExecId !== undefined
-                    ? { executionId: plannerExecId }
+                  ...(decodedOk && stopReason !== undefined
+                    ? { stopReason }
                     : {}),
-                  executionIdValid: plannerExecIdValid,
+                  ...(hasStructuredMalformed
+                    ? { structuredMalformedToolCall: true }
+                    : {}),
+                  ...(plannerHasMalformedEcho
+                    ? { hasMalformedEcho: true }
+                    : {}),
+                  errorText,
+                  ...(preservedExecId !== undefined
+                    ? { executionId: preservedExecId }
+                    : {}),
+                  executionIdValid: preservedExecValid,
                   reachedModelAtStep: seenModel,
                 }
               } else {
@@ -3388,6 +4258,15 @@ export function readSessionTurnData(
                 ) {
                   lastSignificant.executionIdValid = false
                   lastSignificant.executionId = undefined
+                }
+                if (hasStructuredMalformed) {
+                  lastSignificant.structuredMalformedToolCall = true
+                }
+                if (plannerHasMalformedEcho) {
+                  lastSignificant.hasMalformedEcho = true
+                }
+                if (decodedOk && stopReason !== undefined) {
+                  lastSignificant.stopReason = stopReason
                 }
                 lastSignificant.reachedModelAtStep = seenModel
               }
@@ -3410,7 +4289,9 @@ export function readSessionTurnData(
               !hasNonBenignError &&
               status === STEP_STATUS.DONE &&
               stopReason !== undefined &&
-              SAFE_PLANNER_STOP_REASONS.has(stopReason)
+              SAFE_PLANNER_STOP_REASONS.has(stopReason) &&
+              !isToolCallPlannerStep(stopReason, plannerHasToolCalls ? 1 : 0) &&
+              !plannerHasToolCalls
             ) {
               if (sameInference) {
                 lastSignificant = {
@@ -3445,10 +4326,25 @@ export function readSessionTurnData(
             lastSignificantStep = lastIncompletePlanner
           }
         } else if (lastSignificant?.kind === 'error') {
-          hiddenError = classifyStepErrorPayload(
+          let classified = classifyStepErrorPayload(
             lastSignificant.errorText,
             lastSignificant.reachedModelAtStep,
-          ) ?? {
+            lastSignificant.hasMalformedEcho === true,
+          )
+          if (
+            lastSignificant.structuredMalformedToolCall &&
+            (classified === undefined ||
+              failureSpecificityRank(classified.kind) <
+                failureSpecificityRank('malformed_tool_call'))
+          ) {
+            classified = {
+              kind: 'malformed_tool_call',
+              code: 'PROVIDER_ERROR',
+              disposition: 'permanent',
+              message: 'Antigravity model generated a malformed tool call',
+            }
+          }
+          hiddenError = classified ?? {
             kind: 'unknown_step_error',
             code: 'PROVIDER_ERROR',
             disposition: 'permanent',
@@ -3459,6 +4355,9 @@ export function readSessionTurnData(
             idx: lastSignificant.idx,
             stepType: lastSignificant.stepType,
             status: lastSignificant.status,
+            ...(lastSignificant.stopReason !== undefined
+              ? { stopReason: lastSignificant.stopReason }
+              : {}),
           }
         } else if (latestPlannerTruncatedOrUndecodable) {
           segmentState = 'truncated_or_undecodable'

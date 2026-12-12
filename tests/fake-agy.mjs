@@ -301,6 +301,7 @@ async function runToolCall(s, name, args, opts = {}) {
     const selected =
       outcome?.outcome === 'selected' ? String(outcome.optionId) : 'cancelled'
     if (!selected.startsWith('allow')) {
+      opts.onStepInserted?.()
       update(s.id, {
         sessionUpdate: 'tool_call_update',
         toolCallId,
@@ -312,44 +313,72 @@ async function runToolCall(s, name, args, opts = {}) {
   let stepIdx
   const recordStepType =
     opts.recordStep ?? (s.realisticSteps ? 132 : undefined)
-  if (s.db && recordStepType === 132) {
-    stepIdx = s.stepSeq++
-    s.stepIndicesThisTurn?.push(stepIdx)
-    const callPayload = wrapStepPayload(
-      s,
-      132,
-      9,
-      encodeGenericToolCall(toolCallId, name, 'host', args),
-    )
-    const metaPayload = encodeStepMetadata(s.execId, {
-      id: toolCallId,
-      name,
-      argumentsJson: JSON.stringify(args),
-    })
-    s.db
-      .prepare(
-        'INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, ?, ?, 0, ?, ?)',
+  if (opts.beforeStepInsert) {
+    await opts.beforeStepInsert
+  }
+  try {
+    if (s.db && recordStepType !== undefined && s.realisticSteps && !opts.skipPlannerStep) {
+      const prIdx = s.stepSeq++
+      s.stepIndicesThisTurn?.push(prIdx)
+      const prPayload = wrapStepPayload(
+        s,
+        15,
+        3,
+        encodePlannerResponse(undefined, 2, [
+          {
+            id: toolCallId,
+            name,
+            argumentsJson: JSON.stringify(args),
+          },
+        ]),
       )
-      .run(stepIdx, 132, 9, metaPayload, callPayload)
-  } else if (s.db && recordStepType === 38) {
-    stepIdx = s.stepSeq++
-    s.stepIndicesThisTurn?.push(stepIdx)
-    const callPayload = wrapStepPayload(
-      s,
-      38,
-      9,
-      encodeMcpToolStep('host', toolCallId, name, JSON.stringify(args), undefined, false),
-    )
-    const metaPayload = encodeStepMetadata(s.execId, {
-      id: toolCallId,
-      name,
-      argumentsJson: JSON.stringify(args),
-    })
-    s.db
-      .prepare(
-        'INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, ?, ?, 0, ?, ?)',
+      s.db
+        .prepare(
+          'INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, 3, 0, ?, ?)',
+        )
+        .run(prIdx, encodeStepMetadata(s.execId), prPayload)
+    }
+    if (s.db && recordStepType === 132) {
+      stepIdx = s.stepSeq++
+      s.stepIndicesThisTurn?.push(stepIdx)
+      const callPayload = wrapStepPayload(
+        s,
+        132,
+        9,
+        encodeGenericToolCall(toolCallId, name, 'host', args),
       )
-      .run(stepIdx, 38, 9, metaPayload, callPayload)
+      const metaPayload = encodeStepMetadata(s.execId, {
+        id: toolCallId,
+        name,
+        argumentsJson: JSON.stringify(args),
+      })
+      s.db
+        .prepare(
+          'INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, ?, ?, 0, ?, ?)',
+        )
+        .run(stepIdx, 132, 9, metaPayload, callPayload)
+    } else if (s.db && recordStepType === 38) {
+      stepIdx = s.stepSeq++
+      s.stepIndicesThisTurn?.push(stepIdx)
+      const callPayload = wrapStepPayload(
+        s,
+        38,
+        9,
+        encodeMcpToolStep('host', toolCallId, name, JSON.stringify(args), undefined, false),
+      )
+      const metaPayload = encodeStepMetadata(s.execId, {
+        id: toolCallId,
+        name,
+        argumentsJson: JSON.stringify(args),
+      })
+      s.db
+        .prepare(
+          'INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, ?, ?, 0, ?, ?)',
+        )
+        .run(stepIdx, 38, 9, metaPayload, callPayload)
+    }
+  } finally {
+    opts.onStepInserted?.()
   }
   const res = await mcp(s.mcp, {
     jsonrpc: '2.0',
@@ -721,16 +750,36 @@ function recordGenMetadata(s, text, stepIndices = []) {
   return metaIdx
 }
 
+function extractActivePromptText(text) {
+  const active = []
+  let inHistory = false
+  for (const line of text.split('\n')) {
+    if (line === '<conversation_history>') {
+      inHistory = true
+      continue
+    }
+    if (line === '</conversation_history>') {
+      inHistory = false
+      continue
+    }
+    if (!inHistory) active.push(line)
+  }
+  return active.join('\n')
+}
+
 async function runPrompt(s, text, steers = [], promptBlocks = []) {
+  const activeText = extractActivePromptText(text)
   s.execId = `exec-${s.id}-${s.execSeq + 1}`
   s.outerFraming =
     process.env.FAKE_AGY_STEP_FRAMING === 'outer' ||
-    text.includes('OUTER_FRAMING')
+    activeText.includes('OUTER_FRAMING')
   s.realisticSteps =
-    process.env.FAKE_AGY_REALISTIC_STEPS === '1' ||
-    text.includes('REALISTIC_TRAJECTORY')
+    process.env.FAKE_AGY_REALISTIC_STEPS !== '0' ||
+    activeText.includes('REALISTIC_TRAJECTORY')
   s.stepIndicesThisTurn = []
-  const metaIdx = recordGenMetadata(s, text)
+  let sayText = ''
+  let sawManualStep15 = false
+  const metaIdx = recordGenMetadata(s, activeText)
   if (s.db && s.realisticSteps) {
     const uiIdx = s.stepSeq++
     s.stepIndicesThisTurn.push(uiIdx)
@@ -751,7 +800,7 @@ async function runPrompt(s, text, steers = [], promptBlocks = []) {
     sessionUpdate: 'agent_thought_chunk',
     content: { type: 'text', text: `thinking(${s.level})` },
   })
-  if (text.includes('NOTICE'))
+  if (activeText.includes('NOTICE'))
     update(s.id, {
       sessionUpdate: 'agent_message_chunk',
       content: {
@@ -759,7 +808,7 @@ async function runPrompt(s, text, steers = [], promptBlocks = []) {
         text: '\n⚠ API error (attempt 1): request failed: EOF\n',
       },
     })
-  if (text.includes('OUTLIMIT')) {
+  if (activeText.includes('OUTLIMIT')) {
     update(s.id, {
       sessionUpdate: 'agent_message_chunk',
       content: {
@@ -789,6 +838,7 @@ async function runPrompt(s, text, steers = [], promptBlocks = []) {
       inHistory = false
       continue
     }
+    if (inHistory) continue
     if (line.startsWith('CALL ')) {
       const [, name, ...rest] = line.split(' ')
       const result = await runToolCall(s, name, JSON.parse(rest.join(' ')))
@@ -823,9 +873,11 @@ async function runPrompt(s, text, steers = [], promptBlocks = []) {
         content: { type: 'text', text: line.slice('THOUGHT '.length) },
       })
     } else if (line.startsWith('SAY ')) {
+      const chunk = line.slice('SAY '.length)
+      sayText += chunk
       update(s.id, {
         sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: line.slice('SAY '.length) },
+        content: { type: 'text', text: chunk },
       })
     } else if (line.startsWith('DENYCALL ')) {
       const [, name, ...rest] = line.split(' ')
@@ -1037,10 +1089,46 @@ async function runPrompt(s, text, steers = [], promptBlocks = []) {
         .split(' ;; ')
         .map((part) => {
           const [name, ...rest] = part.trim().split(' ')
-          return [name, JSON.parse(rest.join(' '))]
+          return [name, JSON.parse(rest.join(' ')), `tc${++toolCallSeq}`]
         })
+      if (s.db && s.realisticSteps) {
+        const prIdx = s.stepSeq++
+        s.stepIndicesThisTurn?.push(prIdx)
+        const prPayload = wrapStepPayload(
+          s,
+          15,
+          3,
+          encodePlannerResponse(
+            undefined,
+            2,
+            calls.map(([name, args, id]) => ({
+              id,
+              name,
+              argumentsJson: JSON.stringify(args),
+            })),
+          ),
+        )
+        s.db
+          .prepare(
+            'INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, 3, 0, ?, ?)',
+          )
+          .run(prIdx, encodeStepMetadata(s.execId), prPayload)
+      }
+      let orderGate = Promise.resolve()
       const results = await Promise.all(
-        calls.map(([name, args]) => runToolCall(s, name, args)),
+        calls.map(([name, args, id]) => {
+          const prevGate = orderGate
+          let releaseGate
+          orderGate = new Promise((resolve) => {
+            releaseGate = resolve
+          })
+          return runToolCall(s, name, args, {
+            reuseId: id,
+            skipPlannerStep: true,
+            beforeStepInsert: prevGate,
+            onStepInserted: releaseGate,
+          })
+        }),
       )
       output.push(...results.map((r, i) => `RESULT(${calls[i][0]})=${r}`))
     } else if (line.startsWith('USAGEUPD ')) {
@@ -1059,6 +1147,7 @@ async function runPrompt(s, text, steers = [], promptBlocks = []) {
       const idx = s.stepSeq++
       s.stepIndicesThisTurn?.push(idx)
       if (stepType === 15) {
+        sawManualStep15 = true
         const isPartial = payload.startsWith('partial')
         const status = isPartial ? 8 : 3
         const sr = isPartial ? 9 : 2
@@ -1124,7 +1213,7 @@ async function runPrompt(s, text, steers = [], promptBlocks = []) {
         .run(idx, stepType, encodeStepMetadata(s.execId), Buffer.from(payload, 'utf8'))
     } else if (line.startsWith('STOP ')) {
       stopReason = line.slice('STOP '.length).trim()
-    } else if (!inHistory && line === 'WAIT_CANCEL') {
+    } else if (line === 'WAIT_CANCEL') {
       if (!s.cancelled) {
         await new Promise((resolve) => {
           s.cancelWaiter = resolve
@@ -1132,11 +1221,26 @@ async function runPrompt(s, text, steers = [], promptBlocks = []) {
       }
     }
   }
-  if (text.includes('PROMPT_ERR')) throw new Error('synthetic prompt error')
+  if (activeText.includes('PROMPT_ERR')) throw new Error('synthetic prompt error')
   if (s.cancelled) return { stopReason: 'cancelled' }
   if (stopReason !== undefined) return { stopReason }
-  if (text.includes('MAXTOK') && !s.continued) {
+  if (activeText.includes('MAXTOK') && !s.continued) {
     s.continued = true
+    if (s.db && s.realisticSteps) {
+      const maxTokIdx = s.stepSeq++
+      s.stepIndicesThisTurn?.push(maxTokIdx)
+      const prMax = wrapStepPayload(
+        s,
+        15,
+        3,
+        encodePlannerResponse('part-one ', 3),
+      )
+      s.db
+        .prepare(
+          'INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, 3, 0, ?, ?)',
+        )
+        .run(maxTokIdx, encodeStepMetadata(s.execId), prMax)
+    }
     update(s.id, {
       sessionUpdate: 'agent_message_chunk',
       content: { type: 'text', text: 'part-one ' },
@@ -1153,13 +1257,15 @@ async function runPrompt(s, text, steers = [], promptBlocks = []) {
     output.length > 0
       ? output.join(' | ')
       : `echo:${s.model}:${s.level}:${text.slice(-40)}`
+  const dbReply =
+    !sawManualStep15 && sayText.length > 0 ? `${sayText}${reply}` : reply
   const prIdx = s.stepSeq++
   s.stepIndicesThisTurn?.push(prIdx)
   const prPayload = wrapStepPayload(
     s,
     15,
     3,
-    encodePlannerResponse(reply, 2),
+    encodePlannerResponse(dbReply, 2),
   )
   s.db
     ?.prepare(
@@ -1167,8 +1273,8 @@ async function runPrompt(s, text, steers = [], promptBlocks = []) {
     )
     .run(prIdx, encodeStepMetadata(s.execId), prPayload)
   if (metaIdx !== null && metaIdx !== undefined && s.stepIndicesThisTurn.length > 0) {
-    const tokens = contextWindowForFakeModel(s.model, text)
-    const estimated = estimatedTokensForFakePrompt(text)
+    const tokens = contextWindowForFakeModel(s.model, activeText)
+    const estimated = estimatedTokensForFakePrompt(activeText)
     const updatedBlob = encodeGenMetadataContextWindow(
       tokens,
       estimated,
@@ -1626,6 +1732,22 @@ async function handleLine(line) {
         const prevId = s.activePrompt.id
         s.activePrompt.id = id
         s.activePrompt.steers.push(text)
+        if (s.db && s.realisticSteps) {
+          const steerUiIdx = s.stepSeq++
+          s.stepIndicesThisTurn?.push(steerUiIdx)
+          const steerImages = params.prompt.filter((b) => b.type === 'image')
+          const steerUiPayload = wrapStepPayload(
+            s,
+            14,
+            3,
+            encodeUserInput(text, steerImages),
+          )
+          s.db
+            .prepare(
+              'INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 14, 3, 0, ?, ?)',
+            )
+            .run(steerUiIdx, encodeStepMetadata(s.execId), steerUiPayload)
+        }
         recordEvent({ event: 'steer_ack', session: s.id, text })
         send({
           jsonrpc: '2.0',

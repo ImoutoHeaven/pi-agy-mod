@@ -17,11 +17,12 @@ pi -e ./index.ts
 
 | Path | Responsibility |
 | --- | --- |
-| `index.ts` | Pi provider registration (`antigravity-acp`), `/agy-acp` commands, TUI loaders/warnings, and lifecycle hooks. |
-| `src/runtime.ts`, `src/turn.ts`, `src/stream-text.ts`, `src/history.ts`, `src/permissions.ts` | ACP session orchestration, parallel tool-call parking, stream sanitization, single-shot replay, token-usage normalization, and fail-closed permission checks. |
-| `src/acp-process.ts`, `src/jsonrpc.ts`, `src/mcp-bridge.ts` | ACP stdio transport, NDJSON JSON-RPC peer, loopback MCP HTTP/SSE bridge, and dynamic tool deltas (`call_tool`). |
-| `src/preflight.ts`, `src/host.ts`, `src/session-db.ts` | OOBE `vendor/agy/` discovery, 21-mod doorstop alignment check, subprocess hardening, SQLite hidden error inspection, and offline forked DB truncation. |
-| `src/config.ts`, `src/catalog.ts`, `src/quota.ts`, `src/quota-match.ts`, `src/format.ts`, `src/pi-stream.ts`, `src/protocol.ts`, `src/util.ts`, `src/version.ts` | Configuration (`CONTEXT_WINDOW_1M`), model catalog cache, `agy usage` quota reader, formatting, and Pi stream conversion. |
+| `index.ts` | Pi provider registration (`antigravity-acp`), `/agy-acp` commands, TUI loaders/warnings, branch inspection/checkpoint persistence, and lifecycle hooks. |
+| `src/runtime.ts`, `src/turn.ts`, `src/stream-text.ts`, `src/history.ts`, `src/permissions.ts` | ACP session orchestration, verified prefix recovery, parked tool-call handoff & pure segment settlement (`settleSegment`), stream sanitization & banner observation (`SegmentTextObserver`), ordered multimodal prefix matching/projection (`matchPrefixAndProjectTail`, `replayPrompt`), token-usage normalization, and fail-closed permission checks. |
+| `src/branch.ts` | Pi committed branch inspection (`inspectCommittedBranch`), anchor evidence validation, metadata-descendant and trusted fork-parent checkpoint discovery, and rewrite/compaction detection. |
+| `src/acp-process.ts`, `src/jsonrpc.ts`, `src/mcp-bridge.ts` | ACP stdio transport (`session/new`, `session/resume`, `session/fork`, `session/close`, listener detachment), NDJSON JSON-RPC peer, loopback MCP HTTP/SSE bridge with ingress call binding (`bindCall`), and dynamic tool deltas (`call_tool`). |
+| `src/preflight.ts`, `src/host.ts`, `src/session-db.ts`, `src/trajectory-proof.ts` | OOBE `vendor/agy/` discovery, 21-mod doorstop alignment check, subprocess hardening, unified failure classification (`classifyFailure`), single-snapshot SQLite telemetry (`readSessionTurnData`), `agy 1.5.29` protobuf trajectory decoding & SHA-256 proof verification, atomic DB truncation (`truncateSessionDb`), live ownership claims, and stale artifact pruning. |
+| `src/config.ts`, `src/catalog.ts`, `src/quota.ts`, `src/quota-match.ts`, `src/format.ts`, `src/pi-stream.ts`, `src/protocol.ts`, `src/util.ts`, `src/version.ts` | Configuration (`CONTEXT_WINDOW_1M`), model catalog cache, `agy usage` quota reader, formatting, Pi stream adaptation & error/tool-call publication (`streamPi`), and protocol/utility helpers. |
 | `agy-doorstop/` | C11 (MinGW x86_64) `dbghelp.dll` proxy loader, Go 1.20+ `gopclntab` resolver, declarative JSON patcher, and standalone C unit tests. |
 | `agy-mods/` | 21 declarative JSON mod specs loaded at `agy.exe` startup. |
 | `scripts/pin-agy.mjs` | Pins `agy.exe` (read-only) + deploys `dbghelp.dll` and `agy-mods/*.json` into `vendor/agy/` with smoke verification. |

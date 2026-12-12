@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { spawn } from 'node:child_process'
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { PassThrough, Writable } from 'node:stream'
 import { DatabaseSync } from 'node:sqlite'
+import { fileURLToPath } from 'node:url'
 import {
   buildSessionProjection,
   convertToLlm,
@@ -24,6 +26,7 @@ import { binaryFingerprint } from '../src/preflight.ts'
 import { QuotaReader } from '../src/quota.ts'
 import { quotaForModel } from '../src/quota-match.ts'
 import { formatQuotaStatus } from '../src/format.ts'
+import { claimLiveSession, releaseLiveSession } from '../src/session-db.ts'
 import { digest } from '../src/util.ts'
 
 const provider = 'antigravity-acp'
@@ -1855,7 +1858,7 @@ test('pre-aborted streamSimple settles parked session turn and delivers finish(a
     },
   ])
   await h.command.handler('status', h.ctx)
-  assert.match(h.notices.at(-1).text, /1 live · 0 active turn\(s\)/)
+  assert.match(h.notices.at(-1).text, /0 live · 0 active turn\(s\)/)
 })
 
 function makeFakeResetChild(sessionId, modelOption) {
@@ -2279,6 +2282,7 @@ function buildBranchCp(branchEntries, anchorId, acpSessionId, lastStepIdx, opts 
       : {
           anchorEntryId: anchorId,
           projectionDigest,
+          trajectoryDigest: opts.trajectoryDigest ?? `sha256:v1:${'0'.repeat(64)}`,
         }),
   }
 }
@@ -2948,6 +2952,50 @@ test('untracked sessionId and cacheRetention: none sharing mainSid run ephemeral
   assert.equal(disposeSpy.mock.callCount(), 1)
 })
 
+const CREATE_1529_TABLES =
+  'CREATE TABLE IF NOT EXISTS gen_metadata (idx integer PRIMARY KEY, data blob, size integer NOT NULL DEFAULT 0);' +
+  'CREATE TABLE IF NOT EXISTS steps (' +
+  'idx integer PRIMARY KEY, ' +
+  'step_type integer NOT NULL, ' +
+  'status integer NOT NULL DEFAULT 3, ' +
+  'has_subtrajectory integer NOT NULL DEFAULT 0, ' +
+  'metadata blob, ' +
+  'error_details blob, ' +
+  'task_details blob, ' +
+  'step_payload blob);' +
+  'CREATE TABLE IF NOT EXISTS executor_metadata (idx integer PRIMARY KEY, data blob);'
+
+function encodeVarint(n) {
+  let v = BigInt(n)
+  const out = []
+  while (v >= 0x80n) {
+    out.push(Number((v & 0x7fn) | 0x80n))
+    v >>= 7n
+  }
+  out.push(Number(v))
+  return Buffer.from(out)
+}
+
+function encodeBytesField(fieldNum, payload) {
+  return Buffer.concat([encodeVarint((fieldNum << 3) | 2), encodeVarint(payload.length), payload])
+}
+
+function encodeStringField(fieldNum, text) {
+  return encodeBytesField(fieldNum, Buffer.from(text, 'utf8'))
+}
+
+function encodeVarintField(fieldNum, value) {
+  return Buffer.concat([encodeVarint((fieldNum << 3) | 0), encodeVarint(value)])
+}
+
+function pbUserInput(text) {
+  return encodeStringField(1, text)
+}
+
+function pbPlannerResponse(text, stopReason = 2) {
+  return Buffer.concat([encodeStringField(1, text), encodeVarintField(12, stopReason)])
+}
+
 test('agent_settled skipping captureCheckpoint due to trailing boundary compaction does not pin unpersisted acpSessionId', async (t) => {
   const home = isolateHome(t)
   const handlers = new Map()
@@ -2975,14 +3023,7 @@ test('agent_settled skipping captureCheckpoint due to trailing boundary compacti
         mkdirSync(convDir, { recursive: true })
         const db = new DatabaseSync(join(convDir, 's-unpersisted.db'))
         try {
-          db.exec(
-            'CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);' +
-              'CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, step_payload blob);' +
-              'CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);',
-          )
-          db.prepare(
-            'INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)',
-          ).run(0, 15, Buffer.from('done', 'utf8'))
+          db.exec(CREATE_1529_TABLES)
         } finally {
           db.close()
         }
@@ -3003,6 +3044,17 @@ test('agent_settled skipping captureCheckpoint due to trailing boundary compacti
       'session/set_config_option': (req) =>
         write({ jsonrpc: '2.0', id: req.id, result: { configOptions: [] } }),
       'session/prompt': (req) => {
+        const db = new DatabaseSync(join(home, 'agy', 'conversations', 's-unpersisted.db'))
+        try {
+          db.prepare(
+            'INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)',
+          ).run(0, 14, 3, pbUserInput('hi'))
+          db.prepare(
+            'INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)',
+          ).run(1, 15, 3, pbPlannerResponse('done', 2))
+        } finally {
+          db.close()
+        }
         write({
           jsonrpc: '2.0',
           method: 'session/update',
@@ -3117,6 +3169,7 @@ test('real SessionManager lifecycle binds anchor/projectionDigest without re-rea
   const registrations = []
   let runtime
   let acpSeq = 0
+  const stepSeqBySid = new Map()
   let sm = SessionManager.create(sessionDir, sessionDir)
 
   const spawnAcp = () => {
@@ -3140,19 +3193,11 @@ test('real SessionManager lifecycle binds anchor/projectionDigest without re-rea
         mkdirSync(convDir, { recursive: true })
         const db = new DatabaseSync(join(convDir, `${sid}.db`))
         try {
-          db.exec(
-            'CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);' +
-              'CREATE TABLE steps (idx integer PRIMARY KEY, step_type integer, step_payload blob);' +
-              'CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);',
-          )
-          db.prepare('INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)').run(
-            0,
-            15,
-            Buffer.from('done-0', 'utf8'),
-          )
+          db.exec(CREATE_1529_TABLES)
         } finally {
           db.close()
         }
+        stepSeqBySid.set(sid, 0)
         write({
           jsonrpc: '2.0',
           id: req.id,
@@ -3167,11 +3212,31 @@ test('real SessionManager lifecycle binds anchor/projectionDigest without re-rea
       'session/set_config_option': (req) =>
         write({ jsonrpc: '2.0', id: req.id, result: { configOptions: [] } }),
       'session/prompt': (req) => {
+        const sid = req.params.sessionId
+        const seq = stepSeqBySid.get(sid) ?? 0
+        const promptText = Array.isArray(req.params.prompt)
+          ? req.params.prompt
+              .filter((b) => b.type === 'text')
+              .map((b) => b.text)
+              .join('')
+          : 'prompt'
+        const db = new DatabaseSync(join(home, 'agy', 'conversations', `${sid}.db`))
+        try {
+          db.prepare(
+            'INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)',
+          ).run(seq, 14, 3, pbUserInput(promptText))
+          db.prepare(
+            'INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)',
+          ).run(seq + 1, 15, 3, pbPlannerResponse('answer', 2))
+        } finally {
+          db.close()
+        }
+        stepSeqBySid.set(sid, seq + 2)
         write({
           jsonrpc: '2.0',
           method: 'session/update',
           params: {
-            sessionId: req.params.sessionId,
+            sessionId: sid,
             update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'answer' } },
           },
         })
@@ -3255,10 +3320,11 @@ test('real SessionManager lifecycle binds anchor/projectionDigest without re-rea
   const dbPath = join(home, 'agy', 'conversations', 's-real-1.db')
   const db = new DatabaseSync(dbPath)
   try {
-    db.prepare('INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)').run(
+    db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)').run(
       99,
       15,
-      Buffer.from('later-uncommitted', 'utf8'),
+      3,
+      pbPlannerResponse('later-uncommitted', 2),
     )
   } finally {
     db.close()
@@ -3269,7 +3335,7 @@ test('real SessionManager lifecycle binds anchor/projectionDigest without re-rea
   assert.equal(cp1Entries.length, 1)
   assert.equal(cp1Entries[0].data.anchorEntryId, a1Id)
   assert.match(cp1Entries[0].data.projectionDigest ?? '', /^sha256:v1:[0-9a-f]{64}$/)
-  assert.equal(cp1Entries[0].data.lastStepIdx, 0, 'must bind turn answer cursor, not re-read MAX=99 at settle')
+  assert.equal(cp1Entries[0].data.lastStepIdx, 1, 'must bind turn answer cursor, not re-read MAX=99 at settle')
 
   // Repeated agent_settled is idempotent and does not duplicate checkpoint entry.
   await handlers.get('agent_settled')({ aborted: false }, makeCtx())
@@ -3306,8 +3372,8 @@ test('real SessionManager lifecycle binds anchor/projectionDigest without re-rea
   const resetSpy = t.mock.method(runtime, 'resetConversation')
   await handlers.get('turn_start')({}, makeCtx())
   assert.equal(resetSpy.mock.callCount(), 1)
-  assert.equal(runtime.stagedCheckpoints.get(sm.getSessionId())?.length, 1)
-  assert.equal(runtime.stagedCheckpoints.get(sm.getSessionId())?.[0]?.anchorEntryId, a1Id)
+  assert.equal(runtime.branchStates.get(sm.getSessionId())?.candidates.length, 1)
+  assert.equal(runtime.branchStates.get(sm.getSessionId())?.candidates[0]?.anchorEntryId, a1Id)
   resetSpy.mock.restore()
 
   // 4. Real SessionManager.createBranchedSession(a1Id) drops cp1 (child of a1Id) from child file.
@@ -3355,7 +3421,7 @@ test('real SessionManager lifecycle binds anchor/projectionDigest without re-rea
     { reason: 'fork', previousSessionFile: parentFile },
     makeCtx(),
   )
-  const forkedStaged = forkedRuntime.stagedCheckpoints.get(sm.getSessionId())
+  const forkedStaged = forkedRuntime.branchStates.get(sm.getSessionId())?.candidates
   assert.equal(forkedStaged?.length, 1)
   assert.equal(forkedStaged?.[0]?.anchorEntryId, a1Id)
   assert.equal(forkedRuntime.checkpointedAcpIds.has('s-real-1'), true)
@@ -3366,14 +3432,14 @@ test('real SessionManager lifecycle binds anchor/projectionDigest without re-rea
   sm.appendMessage(makeUserMsg('turn after fork', 8))
   await forkedHandlers.get('before_agent_start')({}, makeCtx())
   await forkedHandlers.get('turn_start')({}, makeCtx())
-  assert.equal(forkedRuntime.stagedCheckpoints.get(sm.getSessionId())?.length, 1)
-  assert.equal(forkedRuntime.stagedCheckpoints.get(sm.getSessionId())?.[0]?.anchorEntryId, a1Id)
+  assert.equal(forkedRuntime.branchStates.get(sm.getSessionId())?.candidates.length, 1)
+  assert.equal(forkedRuntime.branchStates.get(sm.getSessionId())?.candidates[0]?.anchorEntryId, a1Id)
 
   // 5. Branching via session_tree to a root branch with no checkpoints drops current-branch protection
   // for checkpoints no longer reachable on the active branch.
   sm.branch(u1Id)
   await forkedHandlers.get('session_tree')({}, makeCtx())
-  assert.equal(forkedRuntime.stagedCheckpoints.get(sm.getSessionId()), undefined)
+  assert.deepEqual(forkedRuntime.branchStates.get(sm.getSessionId())?.candidates, [])
   assert.equal(forkedRuntime.checkpointedAcpIds.has('s-real-1'), false)
 
   // 6. agent_settled alreadyOnBranch does not substitute current anchorId onto legacy candidates (anchorEntryId === undefined).
@@ -3405,12 +3471,6 @@ test('real SessionManager lifecycle binds anchor/projectionDigest without re-rea
     .result()
   assert.equal(resNew.stopReason, 'stop')
   const aNewId = sm.appendMessage(makeAssistantMsg('answer', { timestamp: 12 }))
-  // Clear knownTools on the live capture to force exact field overlap with legCp except anchorEntryId.
-  const conv = forkedRuntime.conversations.get(sm.getSessionId())
-  conv.lastCleanCheckpoint = {
-    ...conv.lastCleanCheckpoint,
-    knownTools: undefined,
-  }
   await forkedHandlers.get('agent_settled')({ aborted: false }, makeCtx())
   const anchoredNew = sm
     .getEntries()
@@ -3424,4 +3484,423 @@ test('real SessionManager lifecycle binds anchor/projectionDigest without re-rea
   void legAId
   void uNewId
   void u2Id
+})
+
+test('§6 real SessionManager multi-candidate fallback forks earlier valid checkpoint when latest is occupied, DB-corrupt, or knownTools-tampered, and runs single full replay when all candidates invalid', async (t) => {
+  const home = isolateHome(t)
+  const sessionDir = mkdtempSync(join(tmpdir(), 'pi-ext-s6-'))
+  t.after(() => rmSync(sessionDir, { recursive: true, force: true }))
+  const fakeAgy = fileURLToPath(new URL('./fake-agy.mjs', import.meta.url))
+
+  const model = {
+    id: 'gemini-4-argon',
+    name: 'Gemini 4 Argon',
+    api: 'antigravity-acp',
+    provider,
+    baseUrl: 'acp://local',
+    reasoning: false,
+    input: ['text'],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 0,
+    maxTokens: 65536,
+  }
+  const sysWithEcho = {
+    role: 'system',
+    content: 'System prompt.',
+    toolsAdded: [
+      {
+        name: 'echo',
+        description: 'echo tool',
+        parameters: { type: 'object', properties: { text: { type: 'string' } } },
+      },
+    ],
+    timestamp: 0,
+  }
+
+  const mountOnSm = (targetSm) => {
+    const handlers = new Map()
+    let reg
+    let runtime
+    const trace = {
+      newCount: 0,
+      forks: [],
+      resumes: [],
+      prompts: [],
+    }
+    const spawnAcp = (argv, cwd) => {
+      const child = spawn(process.execPath, [fakeAgy, ...argv.slice(1)], {
+        cwd,
+        env: { ...process.env, FAKE_AGY_REALISTIC_STEPS: '1' },
+        stdio: ['pipe', 'pipe', 'pipe'],
+      })
+      const origWrite = child.stdin.write.bind(child.stdin)
+      let pending = ''
+      child.stdin.write = (chunk, ...rest) => {
+        pending += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk)
+        for (;;) {
+          const nl = pending.indexOf('\n')
+          if (nl < 0) break
+          const line = pending.slice(0, nl).trim()
+          pending = pending.slice(nl + 1)
+          if (!line) continue
+          const req = JSON.parse(line)
+          if (req.method === 'session/new') trace.newCount++
+          else if (req.method === 'session/fork') trace.forks.push(req.params.sessionId)
+          else if (req.method === 'session/resume') trace.resumes.push(req.params.sessionId)
+          else if (req.method === 'session/prompt') trace.prompts.push(req.params)
+        }
+        return origWrite(chunk, ...rest)
+      }
+      let stderr = ''
+      child.stderr.on('data', (d) => {
+        stderr += d
+      })
+      return {
+        stdin: child.stdin,
+        stdout: child.stdout,
+        exited: new Promise((resolve) =>
+          child.on('exit', (code, signal) => resolve({ code, signal })),
+        ),
+        terminate: () => child.kill(),
+        stderrTail: () => stderr,
+      }
+    }
+    extension(
+      {
+        registerProvider(_name, def) {
+          reg = def
+        },
+        registerCommand() {},
+        on(event, handler) {
+          handlers.set(event, handler)
+        },
+        appendEntry(customType, data) {
+          targetSm.appendCustomEntry(customType, data)
+        },
+      },
+      {
+        requireDoorstop: false,
+        runCommand: async () => ({ code: 0, stdout: '1.5.29\n', stderr: '' }),
+        spawnAcp,
+        createRuntime: (runtimeHost) => {
+          runtime = new AntigravityRuntime(runtimeHost)
+          return runtime
+        },
+      },
+    )
+    const ctx = {
+      sessionManager: targetSm,
+      hasUI: false,
+      model: { provider, id: 'gemini-4-argon', name: 'Gemini 4 Argon' },
+      ui: { setStatus() {}, notify() {} },
+    }
+    let closed = false
+    const shutdown = async (reason = 'quit') => {
+      if (closed) return
+      closed = true
+      await handlers.get('session_shutdown')({ reason }, ctx)
+    }
+    t.after(() => shutdown('quit'))
+    return { handlers, reg, runtime, trace, ctx, shutdown }
+  }
+
+  const promptText = (p) =>
+    (p.prompt ?? [])
+      .filter((b) => b.type === 'text')
+      .map((b) => b.text)
+      .join('')
+
+  // 1. Turn 1 on initial SessionManager -> persist cp1 (S1) -> restart.
+  const sm1 = SessionManager.create(sessionDir, sessionDir)
+  const m1 = mountOnSm(sm1)
+  await m1.handlers.get('session_start')({ reason: 'startup' }, m1.ctx)
+  const u1Id = sm1.appendMessage(makeUserMsg('turn 1', 1))
+  const res1 = await m1.reg
+    .streamSimple(
+      model,
+      { messages: [sysWithEcho, ...convertToLlm(sm1.buildSessionContext().messages)] },
+      { sessionId: sm1.getSessionId() },
+    )
+    .result()
+  assert.equal(res1.stopReason, 'stop')
+  const a1Id = sm1.appendMessage({
+    ...makeAssistantMsg('', { timestamp: 2 }),
+    content: res1.content,
+    usage: res1.usage,
+  })
+  await m1.handlers.get('agent_settled')({ aborted: false }, m1.ctx)
+  const cp1 = sm1
+    .getEntries()
+    .find((e) => e.type === 'custom' && e.customType === 'pi-agy-checkpoint')?.data
+  assert.ok(cp1)
+  assert.equal(cp1.anchorEntryId, a1Id)
+  const s1 = cp1.acpSessionId
+  const sessionFile = sm1.getSessionFile()
+  assert.ok(sessionFile)
+  await m1.shutdown('quit')
+
+  // 2. Restart from JSONL -> Turn 2 forks S1 into S2 and persists cp2 (S2).
+  const sm2 = SessionManager.open(sessionFile, sessionDir)
+  const m2 = mountOnSm(sm2)
+  await m2.handlers.get('session_start')({ reason: 'resume' }, m2.ctx)
+  const u2Id = sm2.appendMessage(makeUserMsg('turn 2', 3))
+  const res2 = await m2.reg
+    .streamSimple(
+      model,
+      { messages: [sysWithEcho, ...convertToLlm(sm2.buildSessionContext().messages)] },
+      { sessionId: sm2.getSessionId() },
+    )
+    .result()
+  assert.equal(res2.stopReason, 'stop')
+  assert.equal(m2.trace.newCount, 0, 'Turn 2 after restart must fork S1, zero session/new')
+  assert.deepEqual(m2.trace.forks, [s1])
+  const a2Id = sm2.appendMessage({
+    ...makeAssistantMsg('', { timestamp: 4 }),
+    content: res2.content,
+    usage: res2.usage,
+  })
+  await m2.handlers.get('agent_settled')({ aborted: false }, m2.ctx)
+  const cpEntries2 = sm2
+    .getEntries()
+    .filter((e) => e.type === 'custom' && e.customType === 'pi-agy-checkpoint')
+  assert.equal(cpEntries2.length, 2)
+  const cp2 = cpEntries2[1].data
+  assert.equal(cp2.anchorEntryId, a2Id)
+  const s2 = cp2.acpSessionId
+  assert.notEqual(s2, s1)
+  await m2.shutdown('quit')
+
+  // 3. Latest cp2 (S2) occupied by another live owner -> falls back to earlier cp1 (S1) via fork, zero session/new.
+  assert.equal(claimLiveSession(home, s2, 'feedface00000001'), true)
+  const smOcc = SessionManager.open(sessionFile, sessionDir)
+  const mOcc = mountOnSm(smOcc)
+  await mOcc.handlers.get('session_start')({ reason: 'resume' }, mOcc.ctx)
+  smOcc.appendMessage(makeUserMsg('turn 3 occupied', 5))
+  const resOcc = await mOcc.reg
+    .streamSimple(
+      model,
+      { messages: [sysWithEcho, ...convertToLlm(smOcc.buildSessionContext().messages)] },
+      { sessionId: smOcc.getSessionId() },
+    )
+    .result()
+  assert.equal(resOcc.stopReason, 'stop')
+  assert.equal(mOcc.trace.newCount, 0, 'occupied latest checkpoint must fork earlier cp1, zero session/new')
+  assert.deepEqual(mOcc.trace.forks, [s1])
+  const occPrompt = promptText(mOcc.trace.prompts[0])
+  assert.equal(occPrompt.includes('turn 1'), false, 'must NOT replay turn 1 already covered by cp1')
+  assert.equal(occPrompt.includes('turn 2'), true, 'must replay only uncovered tail turn 2 after cp1')
+  assert.equal(occPrompt.includes('turn 3 occupied'), true)
+  await mOcc.shutdown('quit')
+  releaseLiveSession(home, s2, 'feedface00000001')
+
+  // 4. Only modifying or deleting cp2.knownTools while keeping S2.db and S2.tools.json intact -> rejects cp2, forks S1, zero session/new.
+  const s2DbBytes = readFileSync(join(home, 'agy', 'conversations', `${s2}.db`))
+  const s2SidecarBytes = readFileSync(join(home, 'agy', 'conversations', `${s2}.tools.json`))
+  const rawLines = readFileSync(sessionFile, 'utf8').trim().split('\n')
+  const cp2LineIdx = rawLines.findIndex((line) => line.includes(`"acpSessionId":"${s2}"`))
+  assert.ok(cp2LineIdx > 0)
+  const parsedCp2Entry = JSON.parse(rawLines[cp2LineIdx])
+
+  const mutatedFile = join(sessionDir, 'tampered-knowntools.jsonl')
+  const mutatedEntry = {
+    ...parsedCp2Entry,
+    data: { ...parsedCp2Entry.data, knownTools: { echo: '0'.repeat(64) } },
+  }
+  writeFileSync(
+    mutatedFile,
+    `${rawLines.map((l, i) => (i === cp2LineIdx ? JSON.stringify(mutatedEntry) : l)).join('\n')}\n`,
+  )
+  const smMut = SessionManager.open(mutatedFile, sessionDir)
+  const mMut = mountOnSm(smMut)
+  await mMut.handlers.get('session_start')({ reason: 'resume' }, mMut.ctx)
+  assert.deepEqual(
+    mMut.runtime.branchStates.get(smMut.getSessionId())?.candidates.map((c) => c.acpSessionId),
+    [s1],
+  )
+  smMut.appendMessage(makeUserMsg('turn 3 mutated knowntools', 6))
+  const resMut = await mMut.reg
+    .streamSimple(
+      model,
+      { messages: [sysWithEcho, ...convertToLlm(smMut.buildSessionContext().messages)] },
+      { sessionId: smMut.getSessionId() },
+    )
+    .result()
+  assert.equal(resMut.stopReason, 'stop')
+  assert.equal(mMut.trace.newCount, 0)
+  assert.deepEqual(mMut.trace.forks, [s1])
+  await mMut.shutdown('quit')
+
+  const deletedFile = join(sessionDir, 'deleted-knowntools.jsonl')
+  const deletedData = { ...parsedCp2Entry.data }
+  delete deletedData.knownTools
+  writeFileSync(
+    deletedFile,
+    `${rawLines.map((l, i) => (i === cp2LineIdx ? JSON.stringify({ ...parsedCp2Entry, data: deletedData }) : l)).join('\n')}\n`,
+  )
+  const smDel = SessionManager.open(deletedFile, sessionDir)
+  const mDel = mountOnSm(smDel)
+  await mDel.handlers.get('session_start')({ reason: 'resume' }, mDel.ctx)
+  assert.deepEqual(
+    mDel.runtime.branchStates.get(smDel.getSessionId())?.candidates.map((c) => c.acpSessionId),
+    [s1],
+  )
+  smDel.appendMessage(makeUserMsg('turn 3 deleted knowntools', 7))
+  const resDel = await mDel.reg
+    .streamSimple(
+      model,
+      { messages: [sysWithEcho, ...convertToLlm(smDel.buildSessionContext().messages)] },
+      { sessionId: smDel.getSessionId() },
+    )
+    .result()
+  assert.equal(resDel.stopReason, 'stop')
+  assert.equal(mDel.trace.newCount, 0)
+  assert.deepEqual(mDel.trace.forks, [s1])
+  await mDel.shutdown('quit')
+  assert.deepEqual(readFileSync(join(home, 'agy', 'conversations', `${s2}.db`)), s2DbBytes)
+  assert.deepEqual(readFileSync(join(home, 'agy', 'conversations', `${s2}.tools.json`)), s2SidecarBytes)
+
+  // 5. Real SessionManager tree -> clone (fork AT a1 vs BEFORE a1), branch_summary, context_edit, compaction.
+  const parentForFork = SessionManager.open(sessionFile, sessionDir)
+  const forkAtFile = parentForFork.createBranchedSession(a1Id)
+  assert.ok(forkAtFile)
+  const smForkAt = SessionManager.open(forkAtFile, sessionDir)
+  const mForkAt = mountOnSm(smForkAt)
+  await mForkAt.handlers.get('session_start')(
+    { reason: 'fork', previousSessionFile: sessionFile },
+    mForkAt.ctx,
+  )
+  smForkAt.appendMessage(makeUserMsg('after fork at a1', 8))
+  const resForkAt = await mForkAt.reg
+    .streamSimple(
+      model,
+      { messages: [sysWithEcho, ...convertToLlm(smForkAt.buildSessionContext().messages)] },
+      { sessionId: smForkAt.getSessionId() },
+    )
+    .result()
+  assert.equal(resForkAt.stopReason, 'stop')
+  assert.equal(mForkAt.trace.newCount, 0, 'fork at a1 must import cp1 from parent and fork S1')
+  assert.deepEqual(mForkAt.trace.forks, [s1])
+  await mForkAt.shutdown('quit')
+
+  const parentForBefore = SessionManager.open(sessionFile, sessionDir)
+  const forkBeforeFile = parentForBefore.createBranchedSession(u1Id)
+  assert.ok(forkBeforeFile)
+  const smForkBefore = SessionManager.open(forkBeforeFile, sessionDir)
+  const mForkBefore = mountOnSm(smForkBefore)
+  await mForkBefore.handlers.get('session_start')(
+    { reason: 'fork', previousSessionFile: sessionFile },
+    mForkBefore.ctx,
+  )
+  const resForkBefore = await mForkBefore.reg
+    .streamSimple(
+      model,
+      { messages: [sysWithEcho, ...convertToLlm(smForkBefore.buildSessionContext().messages)] },
+      { sessionId: smForkBefore.getSessionId() },
+    )
+    .result()
+  assert.equal(resForkBefore.stopReason, 'stop')
+  assert.equal(mForkBefore.trace.newCount, 1, 'fork before a1 has no checkpoint -> single session/new')
+  assert.equal(mForkBefore.trace.forks.length, 0)
+  await mForkBefore.shutdown('quit')
+
+  // Branch summary under a1 keeps cp1 valid and forks S1; context_edit on a2 invalidates cp2 and forks S1; compaction triggers single full replay.
+  const treeFile = join(sessionDir, 'tree-branch-ops.jsonl')
+  copyFileSync(sessionFile, treeFile)
+  const smTree = SessionManager.open(treeFile, sessionDir)
+  const mTree = mountOnSm(smTree)
+  await mTree.handlers.get('session_start')({ reason: 'resume' }, mTree.ctx)
+  smTree.branchWithSummary(a1Id, 'summary from turn 2')
+  await mTree.handlers.get('session_tree')({}, mTree.ctx)
+  smTree.appendMessage(makeUserMsg('after branch summary', 9))
+  const resTreeSum = await mTree.reg
+    .streamSimple(
+      model,
+      { messages: [sysWithEcho, ...convertToLlm(smTree.buildSessionContext().messages)] },
+      { sessionId: smTree.getSessionId() },
+    )
+    .result()
+  assert.equal(resTreeSum.stopReason, 'stop')
+  assert.equal(mTree.trace.newCount, 0, 'branch_summary under a1 still forks S1')
+  assert.deepEqual(mTree.trace.forks, [s1])
+
+  // Switch to cp2 branch and edit a2 -> turn_start invalidates cp2 and preserves cp1 (forks S1).
+  smTree.branch(cpEntries2[1].id)
+  smTree.appendContextEdit(a2Id, { content: [{ type: 'text', text: 'edited a2' }] })
+  await mTree.handlers.get('turn_start')({}, mTree.ctx)
+  smTree.appendMessage(makeUserMsg('after edit a2', 10))
+  const resEdit = await mTree.reg
+    .streamSimple(
+      model,
+      { messages: [sysWithEcho, ...convertToLlm(smTree.buildSessionContext().messages)] },
+      { sessionId: smTree.getSessionId() },
+    )
+    .result()
+  assert.equal(resEdit.stopReason, 'stop')
+  assert.equal(mTree.trace.newCount, 0, 'edit on a2 invalidates cp2 while falling back to cp1 (S1)')
+  assert.deepEqual(mTree.trace.forks, [s1, s1])
+
+  // Compaction invalidates pre-compaction checkpoints -> single session/new full replay.
+  smTree.appendCompaction('compacted summary', u2Id, 100)
+  await mTree.handlers.get('session_compact')({}, mTree.ctx)
+  smTree.appendMessage(makeUserMsg('after compaction', 11))
+  const resCompact = await mTree.reg
+    .streamSimple(
+      model,
+      { messages: [sysWithEcho, ...convertToLlm(smTree.buildSessionContext().messages)] },
+      { sessionId: smTree.getSessionId() },
+    )
+    .result()
+  assert.equal(resCompact.stopReason, 'stop')
+  assert.equal(mTree.trace.newCount, 1, 'compaction invalidates pre-compaction checkpoints -> single session/new')
+  await mTree.shutdown('quit')
+
+  // 6. Latest cp2 (S2) DB corrupt on disk -> falls back to earlier cp1 (S1) via fork, zero session/new.
+  const s2DbPath = join(home, 'agy', 'conversations', `${s2}.db`)
+  rmSync(`${s2DbPath}-wal`, { force: true })
+  rmSync(`${s2DbPath}-shm`, { force: true })
+  writeFileSync(s2DbPath, 'corrupt-sqlite-header')
+  const smCorrupt = SessionManager.open(sessionFile, sessionDir)
+  const mCorrupt = mountOnSm(smCorrupt)
+  await mCorrupt.handlers.get('session_start')({ reason: 'resume' }, mCorrupt.ctx)
+  smCorrupt.appendMessage(makeUserMsg('turn 3 corrupt s2', 12))
+  const resCorrupt = await mCorrupt.reg
+    .streamSimple(
+      model,
+      { messages: [sysWithEcho, ...convertToLlm(smCorrupt.buildSessionContext().messages)] },
+      { sessionId: smCorrupt.getSessionId() },
+    )
+    .result()
+  assert.equal(resCorrupt.stopReason, 'stop')
+  assert.equal(mCorrupt.trace.newCount, 0, 'corrupt latest DB must fork earlier valid cp1, zero session/new')
+  assert.deepEqual(mCorrupt.trace.forks, [s1])
+  const corruptPrompt = promptText(mCorrupt.trace.prompts[0])
+  assert.equal(corruptPrompt.includes('turn 1'), false, 'corrupt latest DB fallback must NOT replay covered turn 1')
+  assert.equal(corruptPrompt.includes('turn 2'), true)
+  await mCorrupt.shutdown('quit')
+
+  // 7. Control: all candidates invalid (S1.db also corrupt) -> single session/new full replay.
+  const s1DbPath = join(home, 'agy', 'conversations', `${s1}.db`)
+  rmSync(`${s1DbPath}-wal`, { force: true })
+  rmSync(`${s1DbPath}-shm`, { force: true })
+  writeFileSync(s1DbPath, 'corrupt-sqlite-header')
+  const smAllBad = SessionManager.open(sessionFile, sessionDir)
+  const mAllBad = mountOnSm(smAllBad)
+  await mAllBad.handlers.get('session_start')({ reason: 'resume' }, mAllBad.ctx)
+  smAllBad.appendMessage(makeUserMsg('turn 3 all invalid', 13))
+  const resAllBad = await mAllBad.reg
+    .streamSimple(
+      model,
+      { messages: [sysWithEcho, ...convertToLlm(smAllBad.buildSessionContext().messages)] },
+      { sessionId: smAllBad.getSessionId() },
+    )
+    .result()
+  assert.equal(resAllBad.stopReason, 'stop')
+  assert.equal(mAllBad.trace.newCount, 1, 'all candidates invalid must fall back to single session/new full replay')
+  assert.equal(mAllBad.trace.forks.length, 0)
+  assert.equal(mAllBad.trace.resumes.length, 0)
+  const allBadPrompt = promptText(mAllBad.trace.prompts[0])
+  assert.equal(allBadPrompt.includes('<conversation_history>'), true)
+  assert.equal(allBadPrompt.includes('turn 1'), true)
+  assert.equal(allBadPrompt.includes('turn 2'), true)
+  await mAllBad.shutdown('quit')
 })

@@ -18,6 +18,7 @@ import type { AcpPromptResult, AcpSessionUpdate } from './acp-process.ts'
 import type { BridgeToolResult } from './mcp-bridge.ts'
 import {
   classifyFailure,
+  failureSpecificityRank,
   type ClassifiedFailure,
   type SegmentState,
   type SessionCursors,
@@ -80,38 +81,7 @@ export interface SegmentObservation {
 }
 
 function errorSpecificityRank(err: LlmError): number {
-  switch (err.kind) {
-    case 'disposed':
-      return 10
-    case 'auth':
-      return 9
-    case 'permission_denied':
-      return 8
-    case 'quota':
-      return 7
-    case 'invalid_thinking_signature':
-    case 'stale_session':
-      return 6
-    case 'context_window':
-      return 5
-    case 'invalid_image':
-    case 'invalid_payload':
-    case 'invalid_request':
-    case 'model_not_found':
-    case 'config_error':
-      return 4
-    case 'rate_limit':
-    case 'server_unavailable':
-    case 'transient_not_found':
-      return 3
-    case 'timeout':
-      return 2
-    case 'network_error':
-    case 'stream_incomplete':
-      return 1
-    default:
-      return 0
-  }
+  return failureSpecificityRank(err.kind)
 }
 
 function isSameCauseError(a: LlmError, b: LlmError): boolean {
@@ -297,11 +267,31 @@ export function settleSegment(obs: SegmentObservation): SegmentSettlement {
   }
 
   // 2. Unrecovered step_type=17, RPC failure, stream disconnect, stall/timeout, or ended post-publication handoff.
-  const hiddenLlm =
+  const normalizeReachedModel404 = (
+    err: LlmError | undefined,
+  ): LlmError | undefined => {
+    if (
+      !reachedModel ||
+      err === undefined ||
+      err.kind !== 'model_not_found'
+    ) {
+      return err
+    }
+    return new LlmError(
+      'Antigravity upstream stream returned 404 after reaching the model',
+      'SERVER',
+      {
+        kind: 'transient_not_found',
+        disposition: 'transient',
+      },
+    )
+  }
+  const hiddenLlm = normalizeReachedModel404(
     obs.turnData?.hiddenError !== undefined
       ? toLlmError(obs.turnData.hiddenError)
-      : undefined
-  const normalizedRpcError =
+      : undefined,
+  )
+  const normalizedRpcError = normalizeReachedModel404(
     obs.rpcError !== undefined &&
     (obs.rpcError.kind === 'aborted' ||
       obs.rpcError.code === 'ABORTED' ||
@@ -311,11 +301,12 @@ export function settleSegment(obs: SegmentObservation): SegmentSettlement {
           'TRANSPORT',
           { kind: 'stream_incomplete', disposition: 'transient' },
         )
-      : obs.rpcError
+      : obs.rpcError,
+  )
   const specificError = pickMoreSpecificError([
     hiddenLlm,
     normalizedRpcError,
-    obs.stallError,
+    normalizeReachedModel404(obs.stallError),
   ])
   if (specificError !== undefined) {
     return {

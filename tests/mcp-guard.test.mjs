@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { getEventListeners, once } from 'node:events'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { request } from 'node:http'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { PassThrough, Writable } from 'node:stream'
 import { fileURLToPath } from 'node:url'
 import { agentLoop } from '@earendil-works/pi-agent-core'
@@ -46,21 +47,67 @@ function makePiTools(executed) {
   }))
 }
 
+function encodeVarint(n) {
+  const out = []
+  let v = BigInt(n)
+  while (v >= 0x80n) {
+    out.push(Number((v & 0x7fn) | 0x80n))
+    v >>= 7n
+  }
+  out.push(Number(v))
+  return Buffer.from(out)
+}
+
+function encodePlannerStep(text, stopReason) {
+  const textBuf = Buffer.from(text, 'utf8')
+  const parts = []
+  if (textBuf.length > 0) {
+    parts.push(Buffer.from([0x0a]), encodeVarint(textBuf.length), textBuf)
+  }
+  parts.push(Buffer.from([0x60]), encodeVarint(stopReason))
+  return Buffer.concat(parts)
+}
+
+function encodeUserInputStep(text) {
+  const textBuf = Buffer.from(text, 'utf8')
+  return Buffer.concat([Buffer.from([0x0a]), encodeVarint(textBuf.length), textBuf])
+}
+
+function encodeExecMeta(stepIdx) {
+  return Buffer.concat([
+    Buffer.from([0x08, 0x04, 0x18]),
+    encodeVarint(stepIdx),
+  ])
+}
+
 function createScriptedRuntime(t, onPrompt, configOverrides = {}) {
   const home = mkdtempSync(join(tmpdir(), 'pi-mcp-guard-'))
   t.after(() => rmSync(home, { recursive: true, force: true }))
   let sessionCount = 0
   let currentMcp
+  const convDir = join(home, 'agy', 'conversations')
   const spawnAcp = () => {
     const stdout = new PassThrough()
     const exited = deferred()
     let sid
+    let stepSeq = 0
+    let execSeq = 0
+    let metaSeq = 0
     const send = (msg) => stdout.write(`${JSON.stringify(msg)}\n`)
     const handlers = {
       initialize: (req) =>
         send({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, capabilities: {} } }),
       'session/new': (req) => {
         sid = `sid-${++sessionCount}`
+        stepSeq = 0
+        execSeq = 0
+        metaSeq = 0
+        mkdirSync(convDir, { recursive: true })
+        const db = new DatabaseSync(join(convDir, `${sid}.db`))
+        db.exec(
+          'CREATE TABLE IF NOT EXISTS gen_metadata (idx integer PRIMARY KEY, data blob, size integer NOT NULL DEFAULT 0); CREATE TABLE IF NOT EXISTS steps (idx integer PRIMARY KEY, step_type integer NOT NULL, status integer NOT NULL DEFAULT 3, has_subtrajectory integer NOT NULL DEFAULT 0, metadata blob, error_details blob, task_details blob, step_payload blob); CREATE TABLE IF NOT EXISTS executor_metadata (idx integer PRIMARY KEY, data blob);',
+        )
+        db.close()
         currentMcp = req.params.mcpServers[0]
         send({
           jsonrpc: '2.0',
@@ -80,18 +127,53 @@ function createScriptedRuntime(t, onPrompt, configOverrides = {}) {
       'session/set_config_option': (req) =>
         send({ jsonrpc: '2.0', id: req.id, result: { configOptions: [] } }),
       'session/prompt': (req) => {
+        let answerText = ''
         const ctx = {
           sid,
           mcp: currentMcp,
           prompt: req.params.prompt,
-          update: (sessionUpdate) =>
+          update: (sessionUpdate) => {
+            if (
+              sessionUpdate?.sessionUpdate === 'agent_message_chunk' &&
+              sessionUpdate.content?.type === 'text'
+            ) {
+              answerText += sessionUpdate.content.text
+            }
             send({
               jsonrpc: '2.0',
               method: 'session/update',
               params: { sessionId: sid, update: sessionUpdate },
-            }),
-          finish: (stopReason = 'end_turn') =>
-            send({ jsonrpc: '2.0', id: req.id, result: { stopReason } }),
+            })
+          },
+          finish: (stopReason = 'end_turn') => {
+            const dbPath = join(convDir, `${sid}.db`)
+            if (existsSync(dbPath)) {
+              const db = new DatabaseSync(dbPath)
+              const promptText = req.params.prompt
+                .filter((b) => b.type === 'text')
+                .map((b) => b.text)
+                .join('')
+              const uiIdx = stepSeq++
+              db.prepare(
+                'INSERT INTO steps (idx, step_type, status, has_subtrajectory, step_payload) VALUES (?, 14, 3, 0, ?)',
+              ).run(uiIdx, encodeUserInputStep(promptText))
+              const prIdx = stepSeq++
+              const sr = stopReason === 'max_tokens' ? 3 : stopReason === 'cancelled' ? 10 : 2
+              db.prepare(
+                'INSERT INTO steps (idx, step_type, status, has_subtrajectory, step_payload) VALUES (?, 15, 3, 0, ?)',
+              ).run(prIdx, encodePlannerStep(answerText, sr))
+              db.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, 0)').run(
+                metaSeq++,
+                Buffer.alloc(0),
+              )
+              db.prepare('INSERT INTO executor_metadata (idx, data) VALUES (?, ?)').run(
+                execSeq++,
+                encodeExecMeta(prIdx),
+              )
+              db.close()
+            }
+            send({ jsonrpc: '2.0', id: req.id, result: { stopReason } })
+          },
         }
         void Promise.resolve(onPrompt(ctx)).catch((err) =>
           send({ jsonrpc: '2.0', id: req.id, error: { code: -32000, message: err.message } }),
