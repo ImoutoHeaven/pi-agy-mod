@@ -859,7 +859,7 @@ test('touchSessionDb refreshes mtime, pruneStaleSessionArtifacts honors preserve
   assert.equal(touchSessionDb(home, 'reused-1', new Date(nowMs)), true)
 
   const caseDb = join(convDir, 'Pinned-Case.db')
-  const caseSidecar = join(convDir, 'pinned-case.tools.json')
+  const caseSidecar = join(convDir, 'Pinned-Case.tools.json')
   const orphanAged = join(convDir, 'orphan-aged.tools.json')
   const orphanPreserved = join(convDir, 'Orphan-Keep.tools.json')
   writeFileSync(caseDb, 'pinned-case')
