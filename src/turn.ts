@@ -59,6 +59,12 @@ export class AcpTurn {
   lastStepIdx: number | null = null
   /** Whether the active prompt segment emitted assistant text or invoked a tool. */
   segmentHasOutput = false
+  /** Whether the active prompt segment received any non-empty thinking chunk. */
+  segmentHasThinking = false
+  /** Whether the active prompt segment invoked any MCP tool. */
+  segmentHasToolCall = false
+  /** Prefix of filtered text received in the active segment (for harness banner vs. substantive output detection even when `guard()` preempts buffered chunks on failure). */
+  segmentTextSample = ''
   /** Number of model calls inside the active segment (>= 1). */
   segmentCalls = 1
   /** Number of `max_tokens` continuations sent in this turn. */
@@ -70,6 +76,7 @@ export class AcpTurn {
   /** Resolves when the underlying `session/prompt` RPC settles (`true` on resolve, `false` on error). */
   promptSettled = deferred<boolean>()
 
+  private static readonly SEGMENT_TEXT_SAMPLE_LIMIT = 1_024
   private readonly textFilter = new StreamTextFilter()
   private activeSegment = 0
   private terminal:
@@ -99,7 +106,7 @@ export class AcpTurn {
       if (text.length > 0) {
         const clean = this.textFilter.push(text)
         if (clean.length > 0) {
-          this.segmentHasOutput = true
+          this.recordSegmentText(clean)
           this.events.push({ type: 'text', text: clean })
         }
       }
@@ -107,7 +114,10 @@ export class AcpTurn {
     }
     if (update.sessionUpdate === 'agent_thought_chunk') {
       const text = update.content?.type === 'text' ? (update.content.text ?? '') : ''
-      if (text.length > 0) this.events.push({ type: 'thought', text })
+      if (text.length > 0) {
+        this.segmentHasThinking = true
+        this.events.push({ type: 'thought', text })
+      }
       return
     }
     if (update.sessionUpdate === 'usage_update') {
@@ -134,6 +144,7 @@ export class AcpTurn {
     }
     this.lastActivityAtMs = performance.now()
     this.segmentHasOutput = true
+    this.segmentHasToolCall = true
     this.flushText()
     this.textFilter.reset()
     const id = `call_${randomBytes(12).toString('hex')}`
@@ -167,6 +178,7 @@ export class AcpTurn {
     const call = this.parked.get(callId)
     if (call === undefined) return false
     this.parked.delete(callId)
+    this.resetSegmentOutput()
     call.result.resolve(result)
     return true
   }
@@ -184,7 +196,7 @@ export class AcpTurn {
 
   /** Claim ownership of the active `session/prompt` RPC and return its token. */
   claimSegment(): number {
-    this.segmentHasOutput = false
+    this.resetSegmentOutput()
     return ++this.activeSegment
   }
 
@@ -198,10 +210,24 @@ export class AcpTurn {
     this.usage = accumulateRawUsage(this.usage, usage)
   }
 
+  private resetSegmentOutput(): void {
+    this.segmentHasOutput = false
+    this.segmentHasThinking = false
+    this.segmentHasToolCall = false
+    this.segmentTextSample = ''
+  }
+
+  private recordSegmentText(text: string): void {
+    this.segmentHasOutput = true
+    if (this.segmentTextSample.length <= AcpTurn.SEGMENT_TEXT_SAMPLE_LIMIT) {
+      this.segmentTextSample += text
+    }
+  }
+
   private resetSegment(): void {
     this.flushText()
     this.textFilter.reset()
-    this.segmentHasOutput = false
+    this.resetSegmentOutput()
     this.segmentCalls = 1
     this.lastSegmentUsage = undefined
     this.contextTokens = undefined
@@ -223,7 +249,7 @@ export class AcpTurn {
   private flushText(): void {
     const remaining = this.textFilter.flush()
     if (remaining.length > 0) {
-      this.segmentHasOutput = true
+      this.recordSegmentText(remaining)
       this.events.push({ type: 'text', text: remaining })
     }
   }

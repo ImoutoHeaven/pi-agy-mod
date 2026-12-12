@@ -1386,12 +1386,20 @@ export class AntigravityRuntime {
                   2_000,
                 )
               }
+              const effectiveTextSample =
+                attempt.emittedTextSample.length > 0
+                  ? attempt.emittedTextSample
+                  : (turnRef?.segmentTextSample ?? '')
               const hasSubstantiveOutput =
                 attempt.emittedToolCall ||
-                (attempt.emittedTextSample.length > 0 &&
-                  (attempt.emittedTextSample.length >
+                (turnRef?.segmentHasToolCall ?? false) ||
+                (effectiveTextSample.length > 0 &&
+                  (effectiveTextSample.length >
                     HARNESS_BANNER_SAMPLE_LIMIT ||
-                    !HARNESS_ERROR_BANNER_RE.test(attempt.emittedTextSample)))
+                    !HARNESS_ERROR_BANNER_RE.test(effectiveTextSample)))
+              const emittedReasoning =
+                attempt.emittedReasoning ||
+                (turnRef?.segmentHasThinking ?? false)
               if (outcome === 'completed') {
                 conv.failedTurn = undefined
               } else {
@@ -1406,7 +1414,7 @@ export class AntigravityRuntime {
                     (conv.turn === undefined ||
                       (conv.turn.failure !== undefined && promptSettled))) ||
                     (outcome === 'aborted' &&
-                      !attempt.emittedReasoning &&
+                      !emittedReasoning &&
                       promptSettled))
                 if (canPreserveSession) {
                   if (
