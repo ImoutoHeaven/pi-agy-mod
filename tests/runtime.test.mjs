@@ -1645,9 +1645,9 @@ test('user abort while waiting for delayed mid-turn steer aborts cleanly without
 })
 
 test('turnInactivityTimeoutMs aborts stalled prompts with TIMEOUT but pauses during parked tool execution', async (t) => {
-  const { runtime } = makeRuntime(t, {
-    config: { turnInactivityTimeoutMs: 120 },
-  })
+  // Allow real ACP/MCP round trips on busy runners, then park longer than that budget.
+  const turnInactivityTimeoutMs = 1_000
+  const { runtime } = makeRuntime(t, { config: { turnInactivityTimeoutMs } })
   // 1. Genuine stall (WAIT_CANCEL produces no output) -> TIMEOUT error
   await assert.rejects(
     () =>
@@ -1663,7 +1663,7 @@ test('turnInactivityTimeoutMs aborts stalled prompts with TIMEOUT but pauses dur
     (err) => err?.code === 'TIMEOUT' && /stalled/i.test(err.message),
   )
 
-  // 2. Parked tool call: waiting 220ms (> 120ms inactivity timeout) while Pi runs the tool must NOT stall.
+  // 2. Time spent executing the tool must not count against the resumed prompt.
   const tool = { name: 'bash', description: 'Run.', parameters: { type: 'object' } }
   const step1 = await collect(
     runtime.stream({
@@ -1677,7 +1677,7 @@ test('turnInactivityTimeoutMs aborts stalled prompts with TIMEOUT but pauses dur
   )
   const callBlock = step1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')
   assert.ok(callBlock)
-  await new Promise((r) => setTimeout(r, 220))
+  await new Promise((r) => setTimeout(r, turnInactivityTimeoutMs + 100))
   const step2 = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
