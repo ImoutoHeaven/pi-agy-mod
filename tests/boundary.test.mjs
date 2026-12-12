@@ -1166,3 +1166,145 @@ test('CP5 r2 #400.1 boundary: same-chunk config_option_update after set_config_o
   await h.session.prompt('turn 3 recover argon')
   assert.equal(h.readFakeAgyLog().at(-1)?.model, 'gemini-4-argon')
 })
+
+test('CP5 #418.1 boundary: same-chunk session/new update and max_tokens continuation config gate', async (t) => {
+  let injectAfterNew = false
+  let injectBeforeMaxTok = false
+  const h = await createBoundaryHarness(t, {
+    transformStdoutChunk: (text) => {
+      if (!injectAfterNew && !injectBeforeMaxTok) return text
+      const lines = text.split('\n')
+      const out = []
+      for (const line of lines) {
+        if (!line.trim()) {
+          out.push(line)
+          continue
+        }
+        try {
+          const msg = JSON.parse(line)
+          if (
+            injectAfterNew &&
+            typeof msg.result?.sessionId === 'string' &&
+            Array.isArray(msg.result?.configOptions)
+          ) {
+            injectAfterNew = false
+            out.push(line)
+            out.push(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: msg.result.sessionId,
+                  update: {
+                    sessionUpdate: 'config_option_update',
+                    configOptions: [
+                      {
+                        id: 'model',
+                        currentValue: 'gemini-4-neon',
+                        options: [
+                          { value: 'gemini-4-argon', name: 'Gemini 4 Argon' },
+                          { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+                        ],
+                      },
+                      {
+                        id: 'thought_level',
+                        currentValue: 'low',
+                        options: [
+                          { value: 'low', name: 'Low' },
+                          { value: 'medium', name: 'Medium' },
+                          { value: 'high', name: 'High' },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              }),
+            )
+            continue
+          }
+          if (injectBeforeMaxTok && msg.result?.stopReason === 'max_tokens') {
+            injectBeforeMaxTok = false
+            const sid = h.acpTrace.prompts.at(-1)?.sessionId
+            assert.ok(sid)
+            out.push(
+              JSON.stringify({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: sid,
+                  update: {
+                    sessionUpdate: 'config_option_update',
+                    configOptions: [
+                      {
+                        id: 'model',
+                        currentValue: 'gemini-4-neon',
+                        options: [
+                          { value: 'gemini-4-argon', name: 'Gemini 4 Argon' },
+                          { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+                        ],
+                      },
+                      {
+                        id: 'thought_level',
+                        currentValue: 'low',
+                        options: [
+                          { value: 'low', name: 'Low' },
+                          { value: 'medium', name: 'Medium' },
+                          { value: 'high', name: 'High' },
+                        ],
+                      },
+                    ],
+                  },
+                },
+              }),
+            )
+          }
+        } catch {}
+        out.push(line)
+      }
+      return out.join('\n')
+    },
+  })
+
+  // 1. session/new chunk [result(argon/medium), config_option_update(neon/low)] when requesting argon/high:
+  //    must NOT skip config writes; explicitly writes argon + high before prompt.
+  h.session.setThinkingLevel('high')
+  injectAfterNew = true
+  await h.session.prompt('turn 1 after open drift')
+  const sid1 = h.acpTrace.prompts.at(-1).sessionId
+  assert.ok(
+    h.acpTrace.configs.some((c) => c.sessionId === sid1 && c.configId === 'model' && c.value === 'gemini-4-argon'),
+    'must explicitly write argon after same-chunk config_option_update to neon',
+  )
+  assert.ok(
+    h.acpTrace.configs.some((c) => c.sessionId === sid1 && c.configId === 'thought_level' && c.value === 'high'),
+    'must explicitly write high after same-chunk config_option_update to low',
+  )
+  assert.equal(h.readFakeAgyLog().at(-1)?.model, 'gemini-4-argon')
+  assert.equal(h.readFakeAgyLog().at(-1)?.level, 'high')
+
+  // 2. max_tokens receives config_option_update(neon/low) right before stopReason=max_tokens:
+  //    must NOT dispatch CONTINUE_PROMPT; isolates sid1 and recovers onto sid2 via fork on next turn.
+  injectBeforeMaxTok = true
+  const promptsBeforeT2 = h.acpTrace.prompts.length
+  await h.session.prompt('turn 2 maxtok drift\nMAXTOK')
+  assert.equal(
+    h.acpTrace.prompts.length - promptsBeforeT2,
+    1,
+    'CONTINUE_PROMPT must not run after config_option_update drift',
+  )
+  const maxTokErr = h.session.state.messages.filter((m) => m.role === 'assistant').at(-1)
+  assert.equal(maxTokErr?.stopReason, 'error')
+
+  const opensBeforeT3 = h.acpTrace.opens.length
+  await h.session.prompt('turn 3 recover after maxtok drift')
+  assert.equal(h.extensionErrors.length, 0)
+  const forkOpens = h.acpTrace.opens.slice(opensBeforeT3)
+  assert.equal(forkOpens[0]?.method, 'session/fork')
+  assert.equal(forkOpens[0]?.sourceSessionId, sid1)
+  const sid2 = forkOpens[0]?.sessionId
+  assert.ok(sid2 && sid2 !== sid1)
+  assert.equal(h.readFakeAgyLog().at(-1)?.session, sid2)
+  assert.equal(h.readFakeAgyLog().at(-1)?.model, 'gemini-4-argon')
+  assert.equal(h.readFakeAgyLog().at(-1)?.level, 'high')
+  assert.equal(h.acpTrace.prompts.at(-1).text.includes('turn 1 after open drift'), false)
+})

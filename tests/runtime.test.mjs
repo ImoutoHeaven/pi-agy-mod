@@ -1039,7 +1039,12 @@ test('invalid session replies stop the worker before binding a listener', async 
     const owner = {}
     proc.listeners = new Map([['busy', owner]])
     proc.peer = { isClosed: false }
-    proc.link = () => ({ request: async () => result })
+    proc.link = () => ({
+      request: async (_m, _p, opts) => {
+        opts?.onResult?.(result)
+        return result
+      },
+    })
     proc.stop = () => { proc.stopped = true }
     await assert.rejects(proc[method]({ sessionId: 'requested' }), /Invalid session ID/)
     assert.equal(proc.stopped, true)
@@ -8789,7 +8794,10 @@ test('CP3b §4: actual ACP disconnect while parked halts permanently via streamP
 })
 
 test('CP3b §4: branch committed/completed proof preserves completed-but-folded/edited, ignores inherited half, and keeps disconnect halt on same-leaf re-sync', async (t) => {
-  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_REALISTIC_STEPS: '1' } })
+  const { runtime } = makeRuntime(t, {
+    config: { parkSettleMs: DEFAULT_CONFIG.parkSettleMs },
+    env: { FAKE_AGY_REALISTIC_STEPS: '1' },
+  })
   const tools = [{ name: 'bash', description: 'Run', parameters: { type: 'object' } }]
 
   const parkTwo = async (sessionId) => {
@@ -8968,7 +8976,10 @@ test('CP3b §4: branch committed/completed proof preserves completed-but-folded/
 })
 
 test('CP3b §4: onPayload tool call mutation, steer revalidation failure, and false per-item deliverToolResult block advancement', async (t) => {
-  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_REALISTIC_STEPS: '1' } })
+  const { runtime } = makeRuntime(t, {
+    config: { parkSettleMs: DEFAULT_CONFIG.parkSettleMs },
+    env: { FAKE_AGY_REALISTIC_STEPS: '1' },
+  })
   const tools = [{ name: 'bash', description: 'Run', parameters: { type: 'object' } }]
   const piModel = {
     id: 'gemini-4-argon',
@@ -9151,6 +9162,7 @@ test('CP3b §4 & #196: >2 consecutive parked batches reuse single live ACP sessi
   t.after(() => rmSync(logDir, { recursive: true, force: true }))
   const logFile = join(logDir, 'prompts.jsonl')
   const { runtime, home } = makeRuntime(t, {
+    config: { parkSettleMs: DEFAULT_CONFIG.parkSettleMs },
     env: { FAKE_AGY_LOG: logFile, FAKE_AGY_REALISTIC_STEPS: '1' },
   })
   const tools = [
@@ -13996,4 +14008,386 @@ test('CP5 r2 #400.1: same-chunk config_option_update preserves wire order over a
     'subsequent A request must write model=A rather than reusing stale cached A',
   )
   assert.deepEqual(prompted.at(-1), { model: 'gemini-4-argon', level: 'high' })
+})
+
+test('CP5 #418.1: same-chunk config_option_update on session/new/resume/fork+truncate and CONTINUE_PROMPT config gate', async (t) => {
+  const { PassThrough, Writable } = await import('node:stream')
+  const home = mkdtempSync(join(tmpdir(), 'pi-agy-open-ingress-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+
+  const makeOpts = (modelVal, levelVal) => [
+    {
+      id: 'model',
+      category: 'model',
+      type: 'select',
+      currentValue: modelVal,
+      options: [
+        { value: 'gemini-4-argon', name: 'Gemini 4 Argon' },
+        { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+      ],
+    },
+    {
+      id: 'thought_level',
+      category: 'thought_level',
+      type: 'select',
+      currentValue: levelVal,
+      options: [
+        { value: 'low', name: 'Low' },
+        { value: 'medium', name: 'Medium' },
+        { value: 'high', name: 'High' },
+      ],
+    },
+  ]
+
+  const createMinimalDb = (sid, stepCount = 1) => {
+    const convDir = join(home, 'agy', 'conversations')
+    mkdirSync(convDir, { recursive: true })
+    const db = new DatabaseSync(join(convDir, `${sid}.db`))
+    try {
+      db.exec(
+        'CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, has_subtrajectory INTEGER NOT NULL DEFAULT 0, metadata BLOB, error_details BLOB, task_details BLOB, step_payload BLOB);' +
+          'CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL, size INTEGER NOT NULL DEFAULT 0);' +
+          'CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);',
+      )
+      for (let i = 0; i < stepCount; i++) {
+        db.prepare(
+          'INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)',
+        ).run(i, i === 0 ? 14 : 15, 3, Buffer.from([0x0a, 0x02, 0x6f, 0x6b]))
+      }
+    } finally {
+      db.close()
+    }
+  }
+
+  let seq = 0
+  let currentModel = 'gemini-4-argon'
+  let currentLevel = 'high'
+  let injectOnOpen = false
+  let forkDirtySuffix = false
+  let maxTokDriftMode = 'none' // 'none' | 'model_and_effort' | 'effort_only'
+  const prompted = []
+  const configWrites = []
+  const opens = []
+  let activeProc
+
+  const runtime = new AntigravityRuntime({
+    config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false },
+    spawnAcp: () => {
+      const stdout = new PassThrough()
+      const exited = Promise.withResolvers()
+      const write = (payload) => stdout.write(`${JSON.stringify(payload)}\n`)
+      const stdin = new Writable({
+        write(chunk, _enc, done) {
+          for (const line of String(chunk).split('\n').filter(Boolean)) {
+            const req = JSON.parse(line)
+            if (req.method === 'initialize') {
+              write({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1 } })
+            } else if (
+              req.method === 'session/new' ||
+              req.method === 'session/resume' ||
+              req.method === 'session/fork'
+            ) {
+              const sid =
+                req.method === 'session/resume'
+                  ? req.params.sessionId
+                  : `s-ing-${++seq}`
+              opens.push([req.method, sid])
+              if (req.method === 'session/new') {
+                createMinimalDb(sid, 0)
+              } else if (req.method === 'session/fork') {
+                const src = join(home, 'agy', 'conversations', `${req.params.sessionId}.db`)
+                const dst = join(home, 'agy', 'conversations', `${sid}.db`)
+                writeFileSync(dst, readFileSync(src))
+                if (forkDirtySuffix) {
+                  forkDirtySuffix = false
+                  const db = new DatabaseSync(dst)
+                  try {
+                    db.prepare(
+                      'INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)',
+                    ).run(9, 15, 3, Buffer.from([0x0a, 0x05, 0x64, 0x69, 0x72, 0x74, 0x79]))
+                  } finally {
+                    db.close()
+                  }
+                }
+              }
+              currentModel = 'gemini-4-argon'
+              currentLevel = 'high'
+              const resLine = JSON.stringify({
+                jsonrpc: '2.0',
+                id: req.id,
+                result: { sessionId: sid, configOptions: makeOpts('gemini-4-argon', 'high') },
+              })
+              if (injectOnOpen) {
+                injectOnOpen = false
+                currentModel = 'gemini-4-neon'
+                currentLevel = 'low'
+                const updLine = JSON.stringify({
+                  jsonrpc: '2.0',
+                  method: 'session/update',
+                  params: {
+                    sessionId: sid,
+                    update: {
+                      sessionUpdate: 'config_option_update',
+                      configOptions: makeOpts('gemini-4-neon', 'low'),
+                    },
+                  },
+                })
+                // Single stdout chunk: [session/{new,resume,fork} result A/high, config_option_update B/low].
+                stdout.write(`${resLine}\n${updLine}\n`)
+              } else {
+                stdout.write(`${resLine}\n`)
+              }
+            } else if (req.method === 'session/set_config_option') {
+              configWrites.push([req.params.sessionId, req.params.configId, req.params.value])
+              if (req.params.configId === 'model') currentModel = req.params.value
+              if (req.params.configId === 'thought_level') currentLevel = req.params.value
+              write({
+                jsonrpc: '2.0',
+                id: req.id,
+                result: { configOptions: makeOpts(currentModel, currentLevel) },
+              })
+            } else if (req.method === 'session/prompt') {
+              const sid = req.params.sessionId
+              const text = req.params.prompt.filter((b) => b.type === 'text').map((b) => b.text).join('')
+              prompted.push({ sid, text, model: currentModel, level: currentLevel })
+              if (maxTokDriftMode !== 'none') {
+                const modeNow = maxTokDriftMode
+                maxTokDriftMode = 'none'
+                write({
+                  jsonrpc: '2.0',
+                  method: 'session/update',
+                  params: {
+                    sessionId: sid,
+                    update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'partial-' } },
+                  },
+                })
+                if (modeNow === 'model_and_effort') {
+                  currentModel = 'gemini-4-neon'
+                  currentLevel = 'low'
+                } else {
+                  currentLevel = 'low'
+                }
+                write({
+                  jsonrpc: '2.0',
+                  method: 'session/update',
+                  params: {
+                    sessionId: sid,
+                    update: {
+                      sessionUpdate: 'config_option_update',
+                      configOptions: makeOpts(currentModel, currentLevel),
+                    },
+                  },
+                })
+                write({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'max_tokens' } })
+                done()
+                return
+              }
+              write({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: sid,
+                  update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `ok:${currentModel}:${currentLevel}` } },
+                },
+              })
+              write({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } })
+            } else if (req.method === 'session/close') {
+              write({ jsonrpc: '2.0', id: req.id, result: {} })
+            }
+          }
+          done()
+        },
+      })
+      return {
+        stdin,
+        stdout,
+        exited: exited.promise,
+        stderrTail: () => '',
+        terminate: () => exited.resolve({ code: 0, signal: null }),
+      }
+    },
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+    log: { info() {}, warn() {} },
+    onModelsChanged() {},
+  })
+  t.after(async () => {
+    await runtime.dispose()
+  })
+
+  // 1a. session/new chunk [result(A/high), update(B/low)] when requesting A/high -> must write A/high, NOT run on B/low!
+  injectOnOpen = true
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 't1' }] }
+  const r1 = await collect(
+    runtime.stream({ model: 'gemini-4-argon', reasoningEffort: 'high', sessionId: 'S-OPEN-ING', system: 'Sys.', messages: [u1] }),
+  )
+  assert.equal(r1.at(-1)?.reason.kind, 'stop')
+  assert.deepEqual(prompted.at(-1), { sid: 's-ing-1', text: 't1', model: 'gemini-4-argon', level: 'high' })
+  assert.deepEqual(configWrites.slice(0, 2), [
+    ['s-ing-1', 'model', 'gemini-4-argon'],
+    ['s-ing-1', 'thought_level', 'high'],
+  ])
+  const conv = runtime.conversations.get('S-OPEN-ING')
+  activeProc = conv.session.process
+
+  // 1b. session/new chunk [result(A/high), update(B/low)] when requesting B/low -> skips writes and runs on B/low.
+  injectOnOpen = true
+  const writesBefore1b = configWrites.length
+  const r1b = await collect(
+    runtime.stream({ model: 'gemini-4-neon', reasoningEffort: 'low', sessionId: 'S-OPEN-ING-B', system: 'Sys.', messages: [u1] }),
+  )
+  assert.equal(r1b.at(-1)?.reason.kind, 'stop')
+  assert.equal(configWrites.length, writesBefore1b, 'retained B/low matches requested B/low without redundant writes')
+  assert.deepEqual(prompted.at(-1), { sid: 's-ing-2', text: 't1', model: 'gemini-4-neon', level: 'low' })
+
+  // 1c. session/resume chunk [result(A/high), update(B/low)] when requesting A/high -> must rewrite A/high!
+  await runtime.parkOrCloseIdleSession(conv)
+  assert.equal(conv.session, undefined)
+  injectOnOpen = true
+  const writesBefore1c = configWrites.length
+  const r1c = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      reasoningEffort: 'high',
+      sessionId: 'S-OPEN-ING',
+      system: 'Sys.',
+      messages: [u1, makeOwnAssistant('a1', r1), { id: 'u2', role: 'user', content: [{ type: 'text', text: 't2' }] }],
+    }),
+  )
+  assert.equal(r1c.at(-1)?.reason.kind, 'stop')
+  assert.ok(configWrites.slice(writesBefore1c).some(([, id, val]) => id === 'model' && val === 'gemini-4-argon'))
+  assert.equal(prompted.at(-1).sid, 's-ing-1')
+  assert.equal(prompted.at(-1).model, 'gemini-4-argon')
+  assert.equal(prompted.at(-1).level, 'high')
+  assert.ok(prompted.at(-1).text.includes('t2'))
+
+  // 1d. fork + truncate clears pre-truncate fork update so stale B/low does not leak onto resumed clean session.
+  const db1 = new DatabaseSync(join(home, 'agy', 'conversations', 's-ing-1.db'))
+  try {
+    db1.prepare('DELETE FROM steps').run()
+    db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)').run(0, 14, 3, Buffer.from([0x0a, 0x02, 0x6f, 0x6b]))
+    db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, ?, ?)').run(1, 15, 3, Buffer.from([0x0a, 0x02, 0x6f, 0x6b]))
+  } finally {
+    db1.close()
+  }
+  const traj1d = computeSessionTrajectoryDigests(home, 's-ing-1', [
+    { lastStepIdx: 1, lastGenMetaIdx: -1, lastExecMetaIdx: -1 },
+  ])[0]
+  assert.ok(traj1d?.ok)
+  const a1Msg = makeOwnAssistant('a1', r1)
+  // Build anchored checkpoint over [u1, a1] with verified trajectory digest from s-ing-1.
+  const reqMsgs1d = [
+    u1,
+    { role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [{ type: 'text', text: 'ok:gemini-4-argon:high' }] },
+  ]
+  const projDigest1d = computeCheckpointProjectionDigest({
+    systemHash: digest('Sys.'),
+    branchPayloadDigest: computeBranchPayloadDigest([reqMsgs1d[0]], reqMsgs1d[1], 'antigravity-acp', new Set()),
+    toolsDigest: digest([]),
+    knownTools: {},
+    anchorEntryId: 'a1',
+  })
+  const cpForkAnchored = {
+    version: 1,
+    acpSessionId: 's-ing-1',
+    lastStepIdx: 1,
+    lastGenMetaIdx: -1,
+    lastExecMetaIdx: -1,
+    systemHash: digest('Sys.'),
+    knownIds: [
+      messagePrefixKey(reqMsgs1d[0], 0, 'antigravity-acp'),
+    ],
+    issuedIds: [],
+    advertisedTools: [],
+    toolsDigest: digest([]),
+    knownTools: {},
+    anchorEntryId: 'a1',
+    projectionDigest: projDigest1d,
+    trajectoryDigest: traj1d.proof.digest,
+    model: 'gemini-4-argon',
+    effort: 'high',
+    hasHistory: false,
+  }
+  conv.lastCleanCheckpoint = cpForkAnchored
+  conv.snapshot = undefined
+  stageAnchoredCheckpoint(runtime, 'S-OPEN-ING', cpForkAnchored, [u1, a1Msg])
+  await runtime.isolateSession(conv, activeProc, 's-ing-1')
+  // Force forkTruncateAndResume to receive [fork(A/high), update(B/low)] on fork, then close+truncate+resume(A/high).
+  injectOnOpen = true
+  forkDirtySuffix = true
+  const opensBefore1d = opens.length
+  const writesBefore1d = configWrites.length
+  const r1d = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      reasoningEffort: 'high',
+      sessionId: 'S-OPEN-ING',
+      system: 'Sys.',
+      messages: [u1, a1Msg, { id: 'u2', role: 'user', content: [{ type: 'text', text: 't2-fork' }] }],
+    }),
+  )
+  assert.equal(r1d.at(-1)?.reason.kind, 'stop')
+  assert.deepEqual(
+    opens.slice(opensBefore1d).map(([m]) => m),
+    ['session/fork', 'session/resume'],
+  )
+  assert.equal(configWrites.length, writesBefore1d, 'post-truncate resume A/high must not inherit pre-truncate B/low')
+  assert.equal(prompted.at(-1).model, 'gemini-4-argon')
+  assert.equal(prompted.at(-1).level, 'high')
+  assert.equal(activeProc.listeners.has('s-ing-1'), false, 'closed fork/isolated listener must not remain bound')
+
+  // 2a. CONTINUE_PROMPT config gate: A/high max_tokens receives B/low update immediately before max_tokens -> fails closed & isolates, zero CONTINUE_PROMPT.
+  const a1d = makeOwnAssistant('a1d', r1d)
+  const forkSid = conv.session.sessionId
+  maxTokDriftMode = 'model_and_effort'
+  const promptsBefore2a = prompted.length
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          reasoningEffort: 'high',
+          sessionId: 'S-OPEN-ING',
+          system: 'Sys.',
+          messages: [u1, a1Msg, { id: 'u2', role: 'user', content: [{ type: 'text', text: 't2-fork' }] }, a1d, { id: 'u3', role: 'user', content: [{ type: 'text', text: 't3-maxtok' }] }],
+        }),
+      ),
+    (err) => err?.code === 'TRANSPORT' && err?.kind === 'stream_incomplete',
+  )
+  assert.equal(prompted.length - promptsBefore2a, 1, 'CONTINUE_PROMPT must NOT be dispatched after B/low drift')
+  assert.equal(runtime.isolatedSids.has(forkSid), true)
+  assert.equal(conv.needsRebuild, true)
+  assert.equal(conv.session, undefined)
+  assert.equal(activeProc.listeners.has(forkSid), false)
+
+  // 2b. Effort-only drift (A/high -> A/low before max_tokens) also blocks CONTINUE_PROMPT & isolates.
+  const r2bSetup = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      reasoningEffort: 'high',
+      sessionId: 'S-OPEN-ING-EFF',
+      system: 'Sys.',
+      messages: [u1],
+    }),
+  )
+  assert.equal(r2bSetup.at(-1)?.reason.kind, 'stop')
+  const convEff = runtime.conversations.get('S-OPEN-ING-EFF')
+  const effSid = convEff.session.sessionId
+  maxTokDriftMode = 'effort_only'
+  const promptsBefore2b = prompted.length
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          reasoningEffort: 'high',
+          sessionId: 'S-OPEN-ING-EFF',
+          system: 'Sys.',
+          messages: [u1, makeOwnAssistant('ae', r2bSetup), { id: 'ue', role: 'user', content: [{ type: 'text', text: 'te-maxtok' }] }],
+        }),
+      ),
+    (err) => err?.code === 'TRANSPORT' && err?.kind === 'stream_incomplete',
+  )
+  assert.equal(prompted.length - promptsBefore2b, 1, 'CONTINUE_PROMPT must NOT be dispatched after effort drift')
+  assert.equal(runtime.isolatedSids.has(effSid), true)
+  assert.equal(convEff.session, undefined)
 })

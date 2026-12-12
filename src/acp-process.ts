@@ -323,18 +323,25 @@ export class AcpProcess {
     listener: AcpSessionListener,
     timeoutMs: number,
   ): Promise<AcpSessionResult> {
-    const result = await this.link().request<AcpSessionResult>(method, params, { timeoutMs })
-    if (
-      !isValidSessionId(result?.sessionId) ||
-      [...this.listeners.keys()].some((id) => sameSessionName(id, result.sessionId)) ||
-      (method === 'session/resume' && result.sessionId !== params.sessionId)
-    ) {
-      this.stop()
-      throw new Error(`Invalid session ID returned by ${method}`)
-    }
-    // JsonRpcPeer can resolve a buffered reply before stop; leave its rollback to the owner.
-    if (this.alive) this.listeners.set(result.sessionId, listener)
-    return result
+    return this.link().request<AcpSessionResult>(method, params, {
+      timeoutMs,
+      onResult: (raw) => {
+        const res = raw as AcpSessionResult | undefined
+        if (
+          !res ||
+          !isValidSessionId(res.sessionId) ||
+          [...this.listeners.keys()].some((id) =>
+            sameSessionName(id, res.sessionId),
+          ) ||
+          (method === 'session/resume' && res.sessionId !== params.sessionId)
+        ) {
+          this.stop()
+          throw new Error(`Invalid session ID returned by ${method}`)
+        }
+        // JsonRpcPeer can resolve a buffered reply before stop; leave its rollback to the owner.
+        if (this.alive) this.listeners.set(res.sessionId, listener)
+      },
+    })
   }
 
   /**

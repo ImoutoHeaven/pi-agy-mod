@@ -1126,6 +1126,7 @@ export function inspectCommittedBranch(
 
   const minEditedAtIdx = new Array<number>(branch.length).fill(Number.POSITIVE_INFINITY)
   let minEditedTargetIdx = Number.POSITIVE_INFINITY
+  let hasUnknownRewriteTarget = false
   for (let i = branch.length - 1; i > compactionIdx; i--) {
     const entry = branch[i]!
     if (entry.type === 'context_edit') {
@@ -1134,6 +1135,7 @@ export function inspectCommittedBranch(
           ? branchIndexById.get(entry.targetId)
           : undefined
       if (targetIdx === undefined) {
+        hasUnknownRewriteTarget = true
         minEditedAtIdx[i] = -1
         break
       }
@@ -1287,7 +1289,7 @@ export function inspectCommittedBranch(
   }
 
   const toolAnchors: ToolAnchorEvidence[] = []
-  if (!hasRewriteAfterLastAssistant && scan !== undefined) {
+  if (!hasUnknownRewriteTarget && scan !== undefined) {
     for (let i = branch.length - 1; i > compactionIdx; i--) {
       const bound = minEditedAtIdx[i]!
       if (bound < 0) break

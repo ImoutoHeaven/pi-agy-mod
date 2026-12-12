@@ -2345,3 +2345,210 @@ test('#367.8: clean publication rejects truncated DB or replaced valid sidecar b
   await runScenario('truncate_db')
   await runScenario('replace_sidecar_valid_list')
 })
+
+test('#418.2: editing only failed tail before agent_settled preserves unaffected verified tool prefix across restart while rejecting prefix edits, compaction, and unknown targets', async (t) => {
+  // 1. Positive regression: tail-only context_edit before agent_settled (retry disabled) publishes recovery-ref
+  //    before resetting, blocks clean capture, preserves idempotence, and restarts with only edited tail.
+  const h1 = await createRecoveryHarness(t, { retryEnabled: false })
+  const sm1 = h1.session.sessionManager
+  let tailEditedBeforeSettle = false
+  const unsub1 = h1.session.subscribe((ev) => {
+    if (ev.type === 'agent_end' && !tailEditedBeforeSettle) {
+      const errAssistant = sm1
+        .getEntries()
+        .findLast((e) => e.type === 'message' && e.message.role === 'assistant')
+      assert.ok(errAssistant)
+      sm1.appendContextEdit(errAssistant.id, {
+        content: [{ type: 'text', text: 'edited partial' }],
+      })
+      tailEditedBeforeSettle = true
+    }
+  })
+
+  await h1.session.prompt(
+    'INPLACE_CALL calc_tool {"value":"guard"}\nSTEP 17 UNAVAILABLE (code 503): err after batch\nSTOP end_turn',
+  )
+  unsub1()
+  assert.equal(tailEditedBeforeSettle, true)
+  assert.equal(h1.extensionErrors.length, 0)
+  assert.equal(h1.toolExecCounts.get('calc_tool'), 1)
+
+  const entries1 = sm1.getEntries()
+  const tr1 = entries1.find((e) => e.type === 'message' && e.message.role === 'toolResult')
+  assert.ok(tr1)
+  assert.equal(
+    entries1.filter((e) => e.type === 'custom' && e.customType === CHECKPOINT_ENTRY_TYPE).length,
+    0,
+    'rewrite must keep clean checkpoint capture blocked',
+  )
+  const refs1 = entries1.filter(
+    (e) => e.type === 'custom' && e.customType === RECOVERY_REF_ENTRY_TYPE,
+  )
+  assert.equal(refs1.length, 1, 'tail-only edit before agent_settled must publish recovery-ref')
+  const parsedRef = parseSessionRecoveryRef(refs1[0].data)
+  assert.ok(parsedRef)
+  assert.equal(parsedRef.anchorEntryId, tr1.id)
+  assert.equal(parsedRef.coveredCount, 3)
+  const acpSid1 = h1.acpTrace.opens[0].sessionId
+  assert.equal(parsedRef.acpSessionId, acpSid1)
+
+  const insp1 = inspectCommittedBranch(sm1, PROVIDER)
+  assert.equal(insp1.anchorEvidence, undefined)
+  assert.equal(insp1.toolAnchors.length, 1)
+  assert.equal(insp1.toolAnchors[0].anchorEntryId, tr1.id)
+  assert.equal(insp1.recoveryRefs.length, 1)
+
+  // Idempotent on repeated agent_settled.
+  await h1.session.extensionRunner.emit({ type: 'agent_settled', aborted: false })
+  assert.equal(
+    sm1.getEntries().filter((e) => e.type === 'custom' && e.customType === RECOVERY_REF_ENTRY_TYPE).length,
+    1,
+  )
+  assert.equal(
+    sm1.getEntries().filter((e) => e.type === 'custom' && e.customType === CHECKPOINT_ENTRY_TYPE).length,
+    0,
+  )
+
+  const sessionFile = sm1.getSessionFile()
+  assert.ok(sessionFile)
+  await h1.agentRuntime.dispose()
+
+  // Actual restart forks acpSid1 without replaying user+call+result and sends only the edited tail.
+  const h2 = await createRecoveryHarness(t, {
+    home: h1.home,
+    agentDir: h1.agentDir,
+    sessionDir: h1.sessionDir,
+    workDir: h1.workDir,
+    sessionManager: SessionManager.open(sessionFile, h1.sessionDir),
+    sessionStartEvent: { type: 'session_start', reason: 'resume' },
+  })
+  await h2.session.prompt('SAY after-edited-tail')
+  assert.equal(h2.extensionErrors.length, 0)
+  assert.equal(h2.toolExecCounts.get('calc_tool'), undefined, 'restart must not re-run tool')
+  assert.deepEqual(
+    h2.acpTrace.opens.map((o) => o.method),
+    ['session/fork', 'session/resume'],
+  )
+  assert.equal(h2.acpTrace.opens[0].sourceSessionId, acpSid1)
+  assert.equal(h2.acpTrace.prompts[0].text.includes('INPLACE_CALL calc_tool'), false)
+  assert.equal(h2.acpTrace.prompts[0].text.includes('neutral:calc_tool:guard'), false)
+  assert.equal(h2.acpTrace.prompts[0].text.includes('edited partial'), true)
+  assert.equal(h2.acpTrace.prompts[0].text.includes('after-edited-tail'), true)
+  await h2.agentRuntime.dispose()
+
+  // 2. Negative controls before agent_settled: prefix edit (u1 / a1 / tr1) and compaction
+  //    must reject toolAnchors and publish zero recovery-refs or checkpoints; unknown target also rejects.
+  for (const mode of ['edit_user', 'edit_assistant', 'edit_tool_result', 'compaction']) {
+    const hNeg = await createRecoveryHarness(t, { retryEnabled: false })
+    const smNeg = hNeg.session.sessionManager
+    let injected = false
+    const unsubNeg = hNeg.session.subscribe((ev) => {
+      if (ev.type === 'agent_end' && !injected) {
+        injected = true
+        const es = smNeg.getEntries()
+        const u1 = es.find((e) => e.type === 'message' && e.message.role === 'user')
+        const a1 = es.find(
+          (e) =>
+            e.type === 'message' &&
+            e.message.role === 'assistant' &&
+            e.message.stopReason === 'toolUse',
+        )
+        const tr = es.find((e) => e.type === 'message' && e.message.role === 'toolResult')
+        assert.ok(u1 && a1 && tr)
+        if (mode === 'edit_user') {
+          smNeg.appendContextEdit(u1.id, { content: [{ type: 'text', text: 'edited u1' }] })
+        } else if (mode === 'edit_assistant') {
+          smNeg.appendContextEdit(a1.id, { content: [{ type: 'text', text: 'edited a1' }] })
+        } else if (mode === 'edit_tool_result') {
+          smNeg.appendContextEdit(tr.id, { content: [{ type: 'text', text: 'edited tr1' }] })
+        } else {
+          smNeg.appendCompaction('compacted', tr.id, 100)
+        }
+      }
+    })
+    await hNeg.session.prompt(
+      'INPLACE_CALL calc_tool {"value":"guard"}\nSTEP 17 UNAVAILABLE (code 503): err after batch\nSTOP end_turn',
+    )
+    unsubNeg()
+    assert.equal(injected, true, `${mode}: pre-settle rewrite must run`)
+    const inspNeg = inspectCommittedBranch(smNeg, PROVIDER)
+    assert.equal(inspNeg.anchorEvidence, undefined, `${mode}: clean anchor blocked`)
+    assert.equal(inspNeg.toolAnchors.length, 0, `${mode}: toolAnchors must be rejected`)
+    assert.equal(inspNeg.recoveryRefs.length, 0, `${mode}: recoveryRefs must be empty`)
+    assert.equal(
+      smNeg
+        .getEntries()
+        .filter(
+          (e) =>
+            e.type === 'custom' &&
+            (e.customType === RECOVERY_REF_ENTRY_TYPE ||
+              e.customType === CHECKPOINT_ENTRY_TYPE),
+        ).length,
+      0,
+      `${mode}: must publish zero recovery-refs or checkpoints`,
+    )
+    await hNeg.agentRuntime.dispose()
+  }
+
+  // Unknown context_edit targetId (e.g. corrupt/orphan targetId) also rejects toolAnchors (both trailing and pre-anchor).
+  const baseBranch = sm1.getBranch().filter((e) => e.type === 'message')
+  const unknownTrailing = {
+    id: 'edit-unknown-trailing',
+    parentId: baseBranch.at(-1)?.id ?? null,
+    type: 'context_edit',
+    timestamp: new Date().toISOString(),
+    targetId: 'missing-target-id',
+    replacement: { content: [{ type: 'text', text: 'unknown' }] },
+  }
+  const inspUnknownTrailing = inspectCommittedBranch(
+    {
+      getSessionId: () => sm1.getSessionId(),
+      getLeafId: () => unknownTrailing.id,
+      getEntries: () => [...baseBranch, unknownTrailing],
+      getBranch: () => [...baseBranch, unknownTrailing],
+    },
+    PROVIDER,
+  )
+  assert.equal(inspUnknownTrailing.anchorEvidence, undefined)
+  assert.equal(inspUnknownTrailing.toolAnchors.length, 0)
+  const unknownLeading = {
+    id: 'edit-unknown-leading',
+    parentId: baseBranch[0]?.id ?? null,
+    type: 'context_edit',
+    timestamp: new Date().toISOString(),
+    targetId: 'missing-target-id',
+    replacement: { content: [{ type: 'text', text: 'unknown' }] },
+  }
+  const leadingBranch = [baseBranch[0], unknownLeading, ...baseBranch.slice(1)]
+  const inspUnknownLeading = inspectCommittedBranch(
+    {
+      getSessionId: () => sm1.getSessionId(),
+      getLeafId: () => baseBranch.at(-1)?.id ?? null,
+      getEntries: () => leadingBranch,
+      getBranch: () => leadingBranch,
+    },
+    PROVIDER,
+  )
+  assert.equal(inspUnknownLeading.anchorEvidence, undefined)
+  assert.equal(inspUnknownLeading.toolAnchors.length, 0)
+
+  // 3. Earlier Turn 1 edit/rebuild before Turn 2 batch B2 must NOT block later Turn 2 toolAnchors / recovery-ref.
+  const hOldEdit = await createRecoveryHarness(t, { retryEnabled: false })
+  const smOldEdit = hOldEdit.session.sessionManager
+  await hOldEdit.session.prompt('SAY turn1-before-edit')
+  const u0 = smOldEdit.getEntries().find((e) => e.type === 'message' && e.message.role === 'user')
+  assert.ok(u0)
+  smOldEdit.appendContextEdit(u0.id, { content: [{ type: 'text', text: 'rebuilt u0' }] })
+  await hOldEdit.session.prompt(
+    'INPLACE_CALL calc_tool {"value":"b2-after-old-edit"}\nSTEP 17 UNAVAILABLE (code 503): err\nSTOP end_turn',
+  )
+  const inspOldEdit = inspectCommittedBranch(smOldEdit, PROVIDER)
+  const trB2 = smOldEdit.getEntries().find((e) => e.type === 'message' && e.message.role === 'toolResult')
+  assert.ok(trB2)
+  assert.equal(inspOldEdit.toolAnchors.length, 1)
+  assert.equal(inspOldEdit.toolAnchors[0].anchorEntryId, trB2.id)
+  assert.equal(inspOldEdit.recoveryRefs.length, 1)
+  assert.equal(inspOldEdit.recoveryRefs[0].anchorEntryId, trB2.id)
+  assert.equal(inspOldEdit.recoveryRefs[0].coveredCount, 5)
+  await hOldEdit.agentRuntime.dispose()
+})

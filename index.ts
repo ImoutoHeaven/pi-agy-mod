@@ -546,18 +546,55 @@ export default function (
     const hasUnhandledRewrite =
       rewriteId !== undefined &&
       (!sid || lastHandledRewriteId.get(sid) !== rewriteId)
+    const canTryToolRef =
+      Boolean(sid) &&
+      ctx?.model?.provider === config.provider &&
+      typeof pi.appendEntry === 'function' &&
+      typeof current.captureRecoveryRef === 'function' &&
+      inspection.toolAnchors.length > 0
+    const tryPublishRecoveryRef = (): boolean => {
+      if (!canTryToolRef || !sid) return false
+      const ref = current.captureRecoveryRef(sid, inspection)
+      if (ref === undefined) return false
+      const alreadyOnBranch = inspection.recoveryRefs.some(
+        (existing) =>
+          checkpointDedupKey(existing, existing.anchorEntryId) ===
+          checkpointDedupKey(ref, ref.anchorEntryId),
+      )
+      const marker = checkpointDedupKey(ref, ref.anchorEntryId)
+      if (alreadyOnBranch || lastPersistedRecoveryRef.get(sid) === marker) {
+        lastPersistedRecoveryRef.set(sid, marker)
+        current.confirmRecoveryRefPublished?.(sid, ref)
+        return false
+      }
+      pi.appendEntry(RECOVERY_REF_ENTRY_TYPE, ref)
+      lastPersistedRecoveryRef.set(sid, marker)
+      current.confirmRecoveryRefPublished?.(sid, ref)
+      inspectionCacheBySession.delete(sid)
+      return true
+    }
     if (hasUnhandledRewrite || inspection.hasRewriteAfterLastAssistant) {
       if (sid) {
         lastPersistedCheckpoint.delete(sid)
-        lastPersistedRecoveryRef.delete(sid)
-      }
-      if (hasUnhandledRewrite) {
-        if (sid && rewriteId !== undefined) {
-          lastHandledRewriteId.set(sid, rewriteId)
+        if (hasUnhandledRewrite) {
+          lastPersistedRecoveryRef.delete(sid)
         }
+        let syncedInPlace = false
+        if (canTryToolRef) {
+          current.syncBranchState(sid, inspection.state)
+          syncedInPlace = !tryPublishRecoveryRef()
+        }
+        if (hasUnhandledRewrite) {
+          if (rewriteId !== undefined) {
+            lastHandledRewriteId.set(sid, rewriteId)
+          }
+          boundaryReset = resetAndSyncBranch(current, sid, ctx?.sessionManager)
+        } else if (!syncedInPlace) {
+          const refreshed = inspectSessionBranch(sid, ctx?.sessionManager)
+          current.syncBranchState(sid, refreshed.state)
+        }
+      } else if (hasUnhandledRewrite) {
         boundaryReset = resetAndSyncBranch(current, sid, ctx?.sessionManager)
-      } else if (sid) {
-        current.syncBranchState(sid, inspection.state)
       }
     } else {
       if (sid) current.syncBranchState(sid, inspection.state)
@@ -594,33 +631,9 @@ export default function (
           }
         }
       }
-      if (
-        !capturedClean &&
-        sid &&
-        ctx?.model?.provider === config.provider &&
-        typeof pi.appendEntry === 'function' &&
-        inspection.toolAnchors.length > 0
-      ) {
-        const ref = current.captureRecoveryRef(sid, inspection)
-        if (ref !== undefined) {
-          const alreadyOnBranch = inspection.recoveryRefs.some(
-            (existing) =>
-              checkpointDedupKey(existing, existing.anchorEntryId) ===
-              checkpointDedupKey(ref, ref.anchorEntryId),
-          )
-          const marker = checkpointDedupKey(ref, ref.anchorEntryId)
-          if (alreadyOnBranch || lastPersistedRecoveryRef.get(sid) === marker) {
-            lastPersistedRecoveryRef.set(sid, marker)
-            current.confirmRecoveryRefPublished?.(sid, ref)
-          } else {
-            pi.appendEntry(RECOVERY_REF_ENTRY_TYPE, ref)
-            lastPersistedRecoveryRef.set(sid, marker)
-            current.confirmRecoveryRefPublished?.(sid, ref)
-            inspectionCacheBySession.delete(sid)
-            const updated = inspectSessionBranch(sid, ctx?.sessionManager)
-            current.syncBranchState(sid, updated.state)
-          }
-        }
+      if (!capturedClean && sid && tryPublishRecoveryRef()) {
+        const updated = inspectSessionBranch(sid, ctx?.sessionManager)
+        current.syncBranchState(sid, updated.state)
       }
     }
     if (!ctx.hasUI || ctx.model?.provider !== config.provider) {

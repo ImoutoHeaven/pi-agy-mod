@@ -2724,6 +2724,22 @@ export class AntigravityRuntime {
                     { kind: 'stream_incomplete', disposition: 'transient' },
                   )
                 }
+                try {
+                  self.verifySessionEffectiveConfig(
+                    session,
+                    options.model,
+                    asEffort(options.reasoningEffort),
+                  )
+                } catch {
+                  conv.needsRebuild = true
+                  self.isolatedSids.add(session.sessionId)
+                  p.detachListener(session.sessionId)
+                  throw new LlmError(
+                    'Antigravity ACP session config drifted before max_tokens continuation.',
+                    'TRANSPORT',
+                    { kind: 'stream_incomplete', disposition: 'transient' },
+                  )
+                }
                 self.launchPromptSegment(conv, turn, p, session, [
                   { type: 'text', text: CONTINUE_PROMPT },
                 ])
@@ -6626,6 +6642,7 @@ export class AntigravityRuntime {
         }
       }
       listener: AcpSessionListener
+      resetPendingConfig?: () => void
     },
     forkState: {
       forkedSid: string | undefined
@@ -6634,7 +6651,7 @@ export class AntigravityRuntime {
     },
     assertValid?: () => void,
   ): Promise<AcpSessionResult> {
-    const { cwd, mcpServers, _meta, listener } = ctx
+    const { cwd, mcpServers, _meta, listener, resetPendingConfig } = ctx
     assertValid?.()
     const forked = await this.openClaimed(proc, sourceSid, 'fork', () =>
       proc.forkSession(
@@ -6643,7 +6660,12 @@ export class AntigravityRuntime {
         SESSION_TIMEOUT_MS,
       ),
     )
-    await this.claimCreatedSession(proc, forked.sessionId)
+    try {
+      await this.claimCreatedSession(proc, forked.sessionId)
+    } catch (error) {
+      proc.detachListener(forked.sessionId)
+      throw error
+    }
     forkState.forkedSid = forked.sessionId
     forkState.forkedClosed = false
     assertValid?.()
@@ -6687,6 +6709,8 @@ export class AntigravityRuntime {
       forkState.openCompleted = true
       return forked
     }
+    proc.detachListener(forked.sessionId)
+    resetPendingConfig?.()
     const closed = await proc.closeSession(forked.sessionId)
     if (!closed) {
       throw new Error('Failed to close forked session before truncation')
@@ -6842,6 +6866,7 @@ export class AntigravityRuntime {
           }
         }
         listener: AcpSessionListener
+        resetPendingConfig: () => void
       }) => Promise<AcpSessionResult>
     },
   ): Promise<void> {
@@ -6947,10 +6972,22 @@ export class AntigravityRuntime {
               },
             }
           : undefined
+      let pendingConfigOptions: AcpConfigOption[] | undefined
+      let openingClosed = false
       const listener: AcpSessionListener = {
         onUpdate: (update: AcpSessionUpdate) => {
           const session = conv.session
-          if (!session || session.tenantKey !== tenantKey) return
+          if (!session || session.tenantKey !== tenantKey) {
+            if (
+              !openingClosed &&
+              session === undefined &&
+              update.sessionUpdate === 'config_option_update' &&
+              Array.isArray(update.configOptions)
+            ) {
+              pendingConfigOptions = update.configOptions
+            }
+            return
+          }
           if (
             update.sessionUpdate === 'config_option_update' &&
             Array.isArray(update.configOptions)
@@ -6988,8 +7025,18 @@ export class AntigravityRuntime {
       let active: AcpSessionResult
       try {
         options.assertValid?.()
-        active = await options.open({ cwd, mcpServers, _meta, listener })
+        active = await options.open({
+          cwd,
+          mcpServers,
+          _meta,
+          listener,
+          resetPendingConfig: () => {
+            pendingConfigOptions = undefined
+          },
+        })
       } catch (error) {
+        openingClosed = true
+        pendingConfigOptions = undefined
         if (exposeMcp) {
           this.tenants.delete(tenantKey)
           this.bridge.forgetTenant(tenantKey)
@@ -7004,7 +7051,7 @@ export class AntigravityRuntime {
         if (this.lifecycle === 'active' && !proc.hasExited && proc.alive) {
           if (
             this.catalog.observe(
-              active.configOptions,
+              pendingConfigOptions ?? active.configOptions,
               active.models?.availableModels,
               active._meta?.antigravity?.tier,
             )
@@ -7024,6 +7071,8 @@ export class AntigravityRuntime {
         proc.hasExited ||
         !proc.alive
       ) {
+        openingClosed = true
+        pendingConfigOptions = undefined
         if (exposeMcp) {
           this.tenants.delete(tenantKey)
           this.bridge.forgetTenant(tenantKey)
@@ -7102,6 +7151,17 @@ export class AntigravityRuntime {
           effort: options.fallbackEffort,
         },
       )
+      if (pendingConfigOptions !== undefined) {
+        try {
+          this.applySessionConfigOptions(
+            openedSession,
+            pendingConfigOptions,
+            'update',
+          )
+        } catch {
+          this.host.log.warn('runtime: config_option_update observer failed')
+        }
+      }
       conv.session = openedSession
     } finally {
       if (addedSlot) this.pendingSessionSlots.delete(conv.key)
@@ -7138,7 +7198,12 @@ export class AntigravityRuntime {
           listener,
           SESSION_TIMEOUT_MS,
         )
-        await this.claimCreatedSession(proc, created.sessionId)
+        try {
+          await this.claimCreatedSession(proc, created.sessionId)
+        } catch (error) {
+          proc.detachListener(created.sessionId)
+          throw error
+        }
         return created
       },
     })
