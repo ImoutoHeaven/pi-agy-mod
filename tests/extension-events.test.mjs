@@ -1207,7 +1207,7 @@ test('extension thinkingLevelMap exposes xhigh and max only when offered and inv
     const replies = {
       initialize: {
         protocolVersion: 1,
-        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.23' },
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.29' },
         agentCapabilities: { promptCapabilities: { image: false, audio: false } },
       },
       'session/new': {
@@ -1269,7 +1269,7 @@ test('extension thinkingLevelMap exposes xhigh and max only when offered and inv
   }
   const h = mountExtension(t, {
     model: { provider, id: 'gemini-4-argon', name: 'Gemini 4 Argon' },
-    runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
     spawnAcp,
   })
   assert.equal(
@@ -1335,7 +1335,7 @@ test('non-forced refreshModels skips spawning agy when catalog.json matches the 
     const replies = {
       initialize: {
         protocolVersion: 1,
-        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.23' },
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.29' },
         agentCapabilities: { promptCapabilities: { image: true } },
       },
       'session/new': {
@@ -1381,7 +1381,7 @@ test('non-forced refreshModels skips spawning agy when catalog.json matches the 
   const h = mountExtension(t, {
     runCommand: async () => {
       commands++
-      return { code: 0, stdout: '1.5.23', stderr: '' }
+      return { code: 0, stdout: '1.5.29', stderr: '' }
     },
     spawnAcp,
   })
@@ -1428,7 +1428,7 @@ test('/agy-acp refresh supports TUI loader cancellation and surfaces errors clea
             id,
             result: {
               protocolVersion: 1,
-              agentInfo: { name: 'Antigravity ACP Server', version: '1.5.23' },
+              agentInfo: { name: 'Antigravity ACP Server', version: '1.5.29' },
               agentCapabilities: { promptCapabilities: { image: true } },
             },
           })}\n`,
@@ -1487,7 +1487,7 @@ test('/agy-acp refresh supports TUI loader cancellation and surfaces errors clea
       }),
   ]
   const h = harness(t, {
-    runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
     spawnAcp: () => spawnFactories.shift()(),
   })
   let loader = { dispose() {} }
@@ -1542,7 +1542,7 @@ test('streamSimple and refreshModels wait for in-flight reset, honor abort, and 
             id,
             result: {
               protocolVersion: 1,
-              agentInfo: { name: 'Antigravity ACP Server', version: '1.5.23' },
+              agentInfo: { name: 'Antigravity ACP Server', version: '1.5.29' },
               agentCapabilities: { promptCapabilities: { image: true } },
             },
           })}\n`,
@@ -1607,7 +1607,7 @@ test('streamSimple and refreshModels wait for in-flight reset, honor abort, and 
     }
   }
   const h = harness(t, {
-    runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
     spawnAcp,
   })
   const model = {
@@ -1705,7 +1705,7 @@ test('pre-aborted streamSimple settles parked session turn and delivers finish(a
             id: req.id,
             result: {
               protocolVersion: 1,
-              agentInfo: { name: 'Antigravity ACP Server', version: '1.5.23' },
+              agentInfo: { name: 'Antigravity ACP Server', version: '1.5.29' },
               agentCapabilities: { promptCapabilities: { image: true } },
             },
           })}\n`,
@@ -1780,7 +1780,7 @@ test('pre-aborted streamSimple settles parked session turn and delivers finish(a
     }
   }
   const h = harness(t, {
-    runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
     spawnAcp,
   })
   const model = {
@@ -1856,7 +1856,7 @@ function makeFakeResetChild(sessionId, modelOption) {
         id: req.id,
         result: {
           protocolVersion: 1,
-          agentInfo: { name: 'Antigravity ACP Server', version: '1.5.23' },
+          agentInfo: { name: 'Antigravity ACP Server', version: '1.5.29' },
           agentCapabilities: { promptCapabilities: { image: true } },
         },
       }),
@@ -1938,7 +1938,7 @@ test('/agy-acp status, quota, and refresh wait on an in-flight reset while offli
   const usageCalls = []
   const runCommand = async (argv) => {
     const replies = {
-      '--version': () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
+      '--version': () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
       usage: () => {
         usageCalls.push(argv)
         return usageOutput(liveGroups())
@@ -2035,7 +2035,7 @@ test('/agy-acp status, quota, and refresh waiting on reset honor TUI loader canc
     createRuntime: gatedDisposeFactory(enteredDispose, releaseDispose),
     runCommand: async (argv) => {
       const replies = {
-        '--version': () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
+        '--version': () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
         usage: () => {
           usageCalls.push(argv)
           return usageOutput(liveGroups())
@@ -2634,7 +2634,7 @@ test('untracked sessionId and cacheRetention: none sharing mainSid run ephemeral
           id: req.id,
           result: {
             protocolVersion: 1,
-            agentInfo: { name: 'Antigravity ACP Server', version: '1.5.23' },
+            agentInfo: { name: 'Antigravity ACP Server', version: '1.5.29' },
             agentCapabilities: { promptCapabilities: { image: true } },
           },
         }),
@@ -2716,7 +2716,7 @@ test('untracked sessionId and cacheRetention: none sharing mainSid run ephemeral
     },
     {
       requireDoorstop: false,
-      runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
+      runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
       spawnAcp,
       createRuntime: (runtimeHost) => {
         runtime = new AntigravityRuntime(runtimeHost)
@@ -2843,7 +2843,7 @@ test('agent_settled skipping captureCheckpoint due to trailing boundary compacti
           id: req.id,
           result: {
             protocolVersion: 1,
-            agentInfo: { name: 'Antigravity ACP Server', version: '1.5.23' },
+            agentInfo: { name: 'Antigravity ACP Server', version: '1.5.29' },
             agentCapabilities: { promptCapabilities: { image: true } },
           },
         }),
@@ -2928,7 +2928,7 @@ test('agent_settled skipping captureCheckpoint due to trailing boundary compacti
     },
     {
       requireDoorstop: false,
-      runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
+      runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
       spawnAcp,
       createRuntime: (runtimeHost) => {
         runtime = new AntigravityRuntime(runtimeHost)

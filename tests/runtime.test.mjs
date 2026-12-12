@@ -18,9 +18,15 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DatabaseSync } from 'node:sqlite'
+import {
+  isContextOverflow,
+  isRetryableAssistantError,
+} from '@earendil-works/pi-ai'
 import { AcpProcess } from '../src/acp-process.ts'
 import { CONTEXT_WINDOW_1M, DEFAULT_CONFIG } from '../src/config.ts'
+import { EMPTY_INPUT_CONTINUATION } from '../src/history.ts'
 import { CALL_TOOL_NAME, consumeToolDelta, toBridgeTools } from '../src/mcp-bridge.ts'
+import { streamPi } from '../src/pi-stream.ts'
 import { AntigravityRuntime, parseSessionCheckpoint } from '../src/runtime.ts'
 import {
   claimLiveSession,
@@ -71,7 +77,7 @@ function makeRuntime(t, overrides = {}) {
     },
     runCommand: async (argv) => ({
       code: 0,
-      stdout: argv.includes('--version') ? '1.5.25\n' : '{}',
+      stdout: argv.includes('--version') ? '1.5.29\n' : '{}',
       stderr: '',
     }),
     log: { info: () => {}, warn: () => {} },
@@ -854,7 +860,7 @@ test('failed mid-turn steer cancels the prior prompt, fails cleanly, and rebuild
           messages: steerDeliveryMessages(callId, 'STEER_ERR'),
         }),
       ),
-    /synthetic steer error/,
+    (err) => err?.code === 'PROVIDER_ERROR',
   )
 
   assert.equal(
@@ -2619,7 +2625,7 @@ test('ephemeral failing before openSessionWithTenant cleans conversation and pre
             messages: [{ id: 'u2', role: 'user', content: [{ type: 'text', text: 'fail' }] }],
           }),
         ),
-      /preflight boom/,
+      (err) => err?.code === 'PROVIDER_ERROR',
     )
   } finally {
     ensureMock.mock.restore()
@@ -2726,7 +2732,7 @@ test('dispose({ preserveArtifacts: false }) defers deletion on hung stopAndWait 
         for (const line of String(chunk).split('\n').filter(Boolean)) {
           const req = JSON.parse(line)
           if (req.method === 'initialize') {
-            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentInfo: { name: 'fake', version: '1.5.25' } } })}\n`)
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentInfo: { name: 'fake', version: '1.5.29' } } })}\n`)
           } else if (req.method === 'session/new') {
             const convDir = join(home, 'agy', 'conversations')
             mkdirSync(convDir, { recursive: true })
@@ -2748,7 +2754,7 @@ test('dispose({ preserveArtifacts: false }) defers deletion on hung stopAndWait 
         stderrTail: () => '',
       }
     },
-    runCommand: async () => ({ code: 0, stdout: '1.5.25', stderr: '' }),
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
     log: { info: () => {}, warn: () => {} },
     onModelsChanged: () => {},
   })
@@ -3287,7 +3293,7 @@ test('restoreFromCheckpoint mid-restore crash cleans forkedSid.db, dead-proc buf
           for (const line of String(chunk).split('\n').filter(Boolean)) {
             const req = JSON.parse(line)
             if (req.method === 'initialize') {
-              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentInfo: { name: 'fake', version: '1.5.25' } } })}\n`)
+              stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentInfo: { name: 'fake', version: '1.5.29' } } })}\n`)
             } else if (req.method === 'session/new') {
               const sid = phase === 'turn1' ? 's-src' : 's-fresh'
               const convDir = join(home, 'agy', 'conversations')
@@ -3329,7 +3335,7 @@ test('restoreFromCheckpoint mid-restore crash cleans forkedSid.db, dead-proc buf
           stderrTail: () => '',
         }
       },
-      runCommand: async () => ({ code: 0, stdout: '1.5.25', stderr: '' }),
+      runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
       log: { info: () => {}, warn: () => {} },
       onModelsChanged: () => {},
     })
@@ -3379,7 +3385,7 @@ test('restoreFromCheckpoint mid-restore crash cleans forkedSid.db, dead-proc buf
         })
         return { stdin, stdout, exited: childExited.promise, terminate() {}, stderrTail: () => '' }
       },
-      runCommand: async () => ({ code: 0, stdout: '1.5.25', stderr: '' }),
+      runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
       log: { info: () => {}, warn: () => {} },
       onModelsChanged: () => {},
     })
@@ -4045,5 +4051,418 @@ test('user follow-up after mode=prompt rollback does not drop the failed user pr
   } finally {
     convCorrupt.session.sessionId = origCorruptSid
     emptyPromptMock.mock.restore()
+  }
+})
+
+test('lossless multimodal replay preserves user and tool result images, partial assistant order, and explicit tool continuation', async (t) => {
+  const { runtime } = makeRuntime(t)
+  const promptSpy = t.mock.method(AcpProcess.prototype, 'prompt')
+
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'setup' }] }
+  const a1 = {
+    id: 'a1',
+    role: 'assistant',
+    source: { kind: 'model', provider: 'antigravity-acp' },
+    content: [{ type: 'text', text: 'ready' }],
+  }
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-MM-REPLAY',
+      system: 'Sys.',
+      messages: [u1],
+    }),
+  )
+  const cp1 = runtime.captureCheckpoint('S-MM-REPLAY')
+  assert.ok(cp1)
+
+  // Replay after checkpoint with failed multimodal U2 -> preserved partial -> U3
+  const u2 = {
+    id: 'u2',
+    role: 'user',
+    content: [
+      { type: 'text', text: 'inspect screen' },
+      { type: 'image', data: 'VTJfSU1H', mimeType: 'image/png' },
+    ],
+  }
+  const a2Partial = {
+    id: 'a2-partial',
+    role: 'assistant',
+    source: { kind: 'model', provider: 'other-provider' },
+    content: [{ type: 'text', text: 'partial observation' }],
+  }
+  const u3 = {
+    id: 'u3',
+    role: 'user',
+    content: [{ type: 'text', text: 'finish up' }],
+  }
+
+  // Trigger checkpoint restore via a fresh runtime staging cp1.
+  const home = runtime.status().home
+  await runtime.dispose({ preserveArtifacts: true })
+  const { runtime: runtime2 } = makeRuntime(t, { home })
+  try {
+    runtime2.stageCheckpoint('S-MM-REPLAY', cp1)
+
+    await collect(
+      runtime2.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-MM-REPLAY',
+        system: 'Sys.',
+        messages: [u1, a1, u2, a2Partial, u3],
+      }),
+    )
+
+    const replayBlocks = promptSpy.mock.calls.at(-1).arguments[1]
+    assert.deepEqual(replayBlocks, [
+      {
+        type: 'text',
+        text: 'The <conversation_history> block below summarizes the turns since your last checkpoint; continue from the latest user input.\n\n',
+      },
+      { type: 'text', text: '<conversation_history>\n<user>\ninspect screen\n' },
+      { type: 'image', data: 'VTJfSU1H', mimeType: 'image/png' },
+      {
+        type: 'text',
+        text: '\n</user>\n\n<assistant>\npartial observation\n</assistant>\n</conversation_history>\n\n',
+      },
+      { type: 'text', text: 'finish up' },
+    ])
+
+    // Fresh opening ending at a complete tool-result group containing an image emits
+    // lossless <tool_result> image blocks + EMPTY_INPUT_CONTINUATION.
+    const tc = {
+      type: 'tool-call',
+      id: 'call-img-1',
+      name: 'screenshot',
+      arguments: '{}',
+    }
+    const aTool = {
+      id: 'a-tool',
+      role: 'assistant',
+      source: { kind: 'model', provider: 'antigravity-acp' },
+      content: [tc],
+    }
+    const tImg = {
+      id: 't-img',
+      role: 'tool',
+      toolCallId: 'call-img-1',
+      content: [
+        { type: 'text', text: 'captured' },
+        { type: 'image', data: 'VE9PTF9JTUc=', mimeType: 'image/webp' },
+      ],
+    }
+    await collect(
+      runtime2.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-MM-TOOL',
+        system: 'Sys.',
+        messages: [u1, aTool, tImg],
+      }),
+    )
+    const toolReplayBlocks = promptSpy.mock.calls.at(-1).arguments[1]
+    assert.deepEqual(toolReplayBlocks, [
+      {
+        type: 'text',
+        text: '<conversation_history>\n<user>\nsetup\n</user>\n\n<tool_call id="call-img-1" name="screenshot">\n{}\n</tool_call>\n\n<tool_result id="call-img-1">\ncaptured\n',
+      },
+      { type: 'image', data: 'VE9PTF9JTUc=', mimeType: 'image/webp' },
+      {
+        type: 'text',
+        text: '\n</tool_result>\n</conversation_history>\n\n',
+      },
+      { type: 'text', text: EMPTY_INPUT_CONTINUATION },
+    ])
+
+    // Fresh opening ending at a preserved partial assistant does NOT invent Continue. or EMPTY_INPUT_CONTINUATION.
+    await collect(
+      runtime2.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-PARTIAL-ONLY',
+        system: 'Sys.',
+        messages: [u2, a2Partial],
+      }),
+    )
+    const partialBlocks = promptSpy.mock.calls.at(-1).arguments[1]
+    assert.deepEqual(partialBlocks, [
+      { type: 'text', text: '<conversation_history>\n<user>\ninspect screen\n' },
+      { type: 'image', data: 'VTJfSU1H', mimeType: 'image/png' },
+      {
+        type: 'text',
+        text: '\n</user>\n\n<assistant>\npartial observation\n</assistant>\n</conversation_history>',
+      },
+    ])
+  } finally {
+    await runtime2.dispose()
+  }
+})
+
+test('empty input without tool continuation rejects with INVALID_REQUEST instead of inventing Continue.', async (t) => {
+  const { runtime } = makeRuntime(t)
+  const newSpy = t.mock.method(AcpProcess.prototype, 'newSession')
+  const promptSpy = t.mock.method(AcpProcess.prototype, 'prompt')
+
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-EMPTY-FRESH',
+          system: 'Sys.',
+          messages: [{ id: 'u-empty', role: 'user', content: [] }],
+        }),
+      ),
+    (err) =>
+      err?.code === 'INVALID_REQUEST' &&
+      err?.kind === 'empty_request' &&
+      err?.disposition === 'permanent' &&
+      /no prompt content/i.test(err.message),
+  )
+  const piEmptyStream = streamPi(
+    runtime,
+    {
+      id: 'gemini-4-argon',
+      provider: 'antigravity-acp',
+      api: 'antigravity-acp',
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    },
+    { messages: [{ role: 'user', timestamp: 1, content: [] }] },
+    { sessionId: 'S-EMPTY-PI' },
+  )
+  for await (const _ of piEmptyStream) {
+    // drain
+  }
+  const piEmptyMsg = await piEmptyStream.result()
+  assert.equal(piEmptyMsg.stopReason, 'error')
+  assert.match(piEmptyMsg.errorMessage, /empty request/i)
+  assert.equal(isRetryableAssistantError(piEmptyMsg), false)
+  assert.equal(isContextOverflow(piEmptyMsg), false)
+  assert.equal(newSpy.mock.callCount(), 0)
+  assert.equal(promptSpy.mock.callCount(), 0)
+
+  // Live session delta also rejects empty user input without prompting or advancing knownIds.
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-EMPTY-LIVE',
+      system: 'Sys.',
+      messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    }),
+  )
+  const conv = runtime.conversations.get('S-EMPTY-LIVE')
+  const prevKnown = [...conv.knownIds]
+  const promptsBefore = promptSpy.mock.callCount()
+  await assert.rejects(
+    () =>
+      collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: 'S-EMPTY-LIVE',
+          system: 'Sys.',
+          messages: [
+            { id: 'u1', role: 'user', content: [{ type: 'text', text: 'hi' }] },
+            {
+              id: 'a1',
+              role: 'assistant',
+              source: { kind: 'model', provider: 'antigravity-acp' },
+              content: [{ type: 'text', text: 'hello' }],
+            },
+            { id: 'u2-empty', role: 'user', content: [{ type: 'text', text: '' }] },
+          ],
+        }),
+      ),
+    (err) => err?.code === 'INVALID_REQUEST',
+  )
+  assert.equal(promptSpy.mock.callCount(), promptsBefore)
+  assert.deepEqual(conv.knownIds, prevKnown)
+})
+
+test('image capability rejection checks covered prefix first and rejects uncovered images before session open', async (t) => {
+  const home = mkdtempSync(join(tmpdir(), 'pi-agy-img-cap-'))
+  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+
+  const u1Img = {
+    id: 'u1',
+    role: 'user',
+    content: [
+      { type: 'text', text: 'turn 1 image' },
+      { type: 'image', data: 'QUJD', mimeType: 'image/png' },
+    ],
+  }
+  const a1 = {
+    id: 'a1',
+    role: 'assistant',
+    source: { kind: 'model', provider: 'antigravity-acp' },
+    content: [{ type: 'text', text: 'echo:turn 1 image' }],
+  }
+
+  // Runtime 1 (image-capable) establishes a checkpoint covering u1Img.
+  const { runtime: r1 } = makeRuntime(t, { home })
+  await collect(
+    r1.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-IMG-CAP',
+      system: 'Sys.',
+      messages: [u1Img],
+    }),
+  )
+  const cp1 = r1.captureCheckpoint('S-IMG-CAP')
+  assert.ok(cp1)
+  await r1.dispose({ preserveArtifacts: true })
+
+  // Runtime 2 runs with promptCapabilities.image = false.
+  const { runtime: r2 } = makeRuntime(t, {
+    home,
+    env: { FAKE_AGY_IMAGE: '0' },
+  })
+  try {
+    const newSpy = t.mock.method(AcpProcess.prototype, 'newSession')
+    const forkSpy = t.mock.method(AcpProcess.prototype, 'forkSession')
+    const promptSpy = t.mock.method(AcpProcess.prototype, 'prompt')
+
+    // Uncovered new image in fresh request rejects BEFORE session/new.
+    await assert.rejects(
+      () =>
+        collect(
+          r2.stream({
+            model: 'gemini-4-argon',
+            sessionId: 'S-IMG-NEW',
+            system: 'Sys.',
+            messages: [u1Img],
+          }),
+        ),
+      (err) =>
+        err?.code === 'INVALID_REQUEST' &&
+        err?.kind === 'invalid_image' &&
+        err?.disposition === 'permanent' &&
+        /does not support image/i.test(err.message),
+    )
+    // Leading system image after onPayload cannot silently drop image.
+    await assert.rejects(
+      () =>
+        collect(
+          r2.stream({
+            model: 'gemini-4-argon',
+            sessionId: 'S-SYS-IMG',
+            messages: [
+              {
+                id: 's0',
+                role: 'system',
+                content: [
+                  { type: 'text', text: 'Sys.' },
+                  { type: 'image', data: 'QUJD', mimeType: 'image/png' },
+                ],
+              },
+              { id: 'u1-txt', role: 'user', content: [{ type: 'text', text: 'hi' }] },
+            ],
+          }),
+        ),
+      (err) =>
+        err?.code === 'INVALID_REQUEST' &&
+        err?.kind === 'invalid_image' &&
+        err?.disposition === 'permanent' &&
+        /system/i.test(err.message),
+    )
+
+    // streamPi exposes explicit image rejection message (non-retryable, non-overflow) for both paths.
+    const piModel = {
+      id: 'gemini-4-argon',
+      provider: 'antigravity-acp',
+      api: 'antigravity-acp',
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    }
+    const runPi = async (messages, onPayload) => {
+      const s = streamPi(r2, piModel, { messages }, { sessionId: 'S-PI-IMG', onPayload })
+      for await (const _ of s) {
+        // drain
+      }
+      return s.result()
+    }
+    const piUncovered = await runPi([
+      {
+        role: 'user',
+        timestamp: 1,
+        content: [{ type: 'image', data: 'QUJD', mimeType: 'image/png' }],
+      },
+    ])
+    assert.equal(piUncovered.stopReason, 'error')
+    assert.match(piUncovered.errorMessage, /image/i)
+    assert.equal(isRetryableAssistantError(piUncovered), false)
+    assert.equal(isContextOverflow(piUncovered), false)
+
+    const piSystemImg = await runPi(
+      [{ role: 'user', timestamp: 1, content: [{ type: 'text', text: 'hi' }] }],
+      (payload) => ({
+        ...payload,
+        messages: [
+          {
+            role: 'system',
+            content: [{ type: 'image', data: 'QUJD', mimeType: 'image/png' }],
+          },
+          ...payload.messages,
+        ],
+      }),
+    )
+    assert.equal(piSystemImg.stopReason, 'error')
+    assert.match(piSystemImg.errorMessage, /image/i)
+    assert.equal(isRetryableAssistantError(piSystemImg), false)
+    assert.equal(isContextOverflow(piSystemImg), false)
+
+    assert.equal(newSpy.mock.callCount(), 0)
+    assert.equal(promptSpy.mock.callCount(), 0)
+
+    // Staged checkpoint covers u1Img: an uncovered image in u2 rejects before fork/new
+    // while preserving staged checkpoint, then text-only u2 succeeds via checkpoint fork!
+    r2.stageCheckpoint('S-IMG-CAP', cp1)
+    await assert.rejects(
+      () =>
+        collect(
+          r2.stream({
+            model: 'gemini-4-argon',
+            sessionId: 'S-IMG-CAP',
+            system: 'Sys.',
+            messages: [
+              u1Img,
+              a1,
+              {
+                id: 'u2-bad',
+                role: 'user',
+                content: [{ type: 'image', data: 'WFla', mimeType: 'image/png' }],
+              },
+            ],
+          }),
+        ),
+      (err) =>
+        err?.code === 'INVALID_REQUEST' &&
+        err?.kind === 'invalid_image' &&
+        err?.disposition === 'permanent' &&
+        /does not support image/i.test(err.message),
+    )
+    assert.equal(forkSpy.mock.callCount(), 0)
+    assert.equal(newSpy.mock.callCount(), 0)
+
+    const okChunks = await collect(
+      r2.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-IMG-CAP',
+        system: 'Sys.',
+        messages: [
+          u1Img,
+          a1,
+          {
+            id: 'u2-text',
+            role: 'user',
+            content: [{ type: 'text', text: 'text follow-up after covered image' }],
+          },
+        ],
+      }),
+    )
+    assert.equal(okChunks.at(-1)?.reason.kind, 'stop')
+    assert.equal(forkSpy.mock.callCount(), 1)
+    assert.equal(newSpy.mock.callCount(), 0)
+    assert.deepEqual(promptSpy.mock.calls.at(-1).arguments[1], [
+      { type: 'text', text: 'text follow-up after covered image' },
+    ])
+  } finally {
+    await r2.dispose()
   }
 })

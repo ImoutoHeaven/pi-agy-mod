@@ -240,12 +240,8 @@ export class AcpProcess {
       ({ code, signal }) => {
         this.childExited = true
         try {
-          let tail = ''
-          try {
-            tail = child.stderrTail().trim().split('\n').slice(-5).join(' | ')
-          } catch {}
           const error = new Error(
-            `agy acp exited (code=${code ?? 'null'} signal=${signal ?? 'null'})${tail ? `: ${tail}` : ''}`,
+            `agy acp exited (code=${code ?? 'null'} signal=${signal ?? 'null'})`,
           )
           peer.close(error)
           this.fail(error)

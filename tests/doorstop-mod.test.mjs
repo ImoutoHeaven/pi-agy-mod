@@ -69,7 +69,7 @@ function fakeHost(home, overrides = {}) {
         stderrTail: () => stderr,
       }
     },
-    runCommand: async () => ({ code: 0, stdout: '1.5.25\n', stderr: '' }),
+    runCommand: async () => ({ code: 0, stdout: '1.5.29\n', stderr: '' }),
     log: { info: () => {}, warn: () => {} },
     onModelsChanged: () => {},
   }
@@ -295,6 +295,8 @@ test('bridgeSystemPrompt and MCP descriptors neutralize Pi wording and gate <con
       content: [{ type: 'tool-call', id: 'c1', name: 'read_file', arguments: '{}' }],
     },
   ])
+    .map((b) => (b.type === 'text' ? b.text : ''))
+    .join('')
   assert.ok(transcript.includes('name="read_file"'))
   assert.ok(!transcript.includes('mcp_host_'))
 

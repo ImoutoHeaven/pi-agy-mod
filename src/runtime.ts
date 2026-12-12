@@ -16,7 +16,6 @@ import { LlmError } from './protocol.ts'
 import type {
   ContentBlock,
   GenerateOptions,
-  LlmErrorCode,
   RequestMessage,
   StreamChunk,
 } from './protocol.ts'
@@ -87,14 +86,9 @@ import {
   type PreflightResult,
 } from './preflight.ts'
 import {
-  AUTH_RE,
-  CONTEXT_WINDOW_RE,
-  INVALID_ARGUMENT_RE,
-  isExplicitQuotaError,
-  isTransientServerError,
-  PERMISSION_DENIED_RE,
-  RATE_LIMIT_RE,
   claimLiveSession,
+  classifyFailure,
+  formatSafeFailureDiagnostic,
   isSessionLiveInOtherOwner,
   readSessionCursors,
   readSessionToolsSidecar,
@@ -106,7 +100,7 @@ import {
   touchSessionDb,
   truncateSessionDb,
   writeSessionToolsSidecar,
-  type HiddenTurnError,
+  type ClassifiedFailure,
   type SessionCursors,
   type SessionTurnData,
   type TruncateSessionCursors,
@@ -764,7 +758,10 @@ export class AntigravityRuntime {
 
   async *stream(options: GenerateOptions): AsyncGenerator<StreamChunk> {
     if (this.lifecycle !== 'active') {
-      throw new LlmError('Antigravity ACP runtime is disposed.', 'PROVIDER_ERROR')
+      throw new LlmError('Antigravity ACP runtime is disposed.', 'PROVIDER_ERROR', {
+        kind: 'disposed',
+        disposition: 'permanent',
+      })
     }
     const ephemeral = options.ephemeral === true || !options.sessionId
     const key = ephemeral
@@ -855,6 +852,16 @@ export class AntigravityRuntime {
           distinctDeliveryIds.size === conv.turn.parked.size &&
           delivery.tools.every((m) => conv.turn!.parked.has(m.toolCallId))
         ) {
+          const steerInputBlocks =
+            delivery.trailing.length > 0 ? inputPrompt(delivery.trailing) : []
+          if (steerInputBlocks.length > 0) {
+            try {
+              this.assertSendableBlocks(steerInputBlocks)
+            } catch (err) {
+              conv.needsRebuild = true
+              throw err
+            }
+          }
           attempt.resumedParkedTurn = true
           turnRef = conv.turn
           chosenEffort = conv.session.effort ?? this.host.config.defaultEffort
@@ -862,8 +869,7 @@ export class AntigravityRuntime {
           conv.knownIds = historyIds
           attempt.updatedKnownIds = true
           const toolDelta = consumeToolDelta(conv.session, tools)
-          const steerBlocks: AcpPromptBlock[] =
-            delivery.trailing.length > 0 ? inputPrompt(delivery.trailing) : []
+          const steerBlocks: AcpPromptBlock[] = [...steerInputBlocks]
           if (toolDelta.length > 0) {
             steerBlocks.unshift({
               type: 'text',
@@ -971,6 +977,7 @@ export class AntigravityRuntime {
             delta = this.deltaInput(conv, systemHash, split.messages, historyIds)
           }
 
+          let precomputedDeltaBlocks: AcpPromptBlock[] | undefined
           if (!ephemeral && delta === undefined && conv.session === undefined) {
             const resumable = this.resumableSessions.get(key)
             if (resumable !== undefined) {
@@ -986,6 +993,7 @@ export class AntigravityRuntime {
                 this.resumableSessions.delete(key)
                 this.removeUncheckpointedArtifacts(resumable.sessionId)
               } else {
+                precomputedDeltaBlocks = this.projectDeltaBlocks(resumeDelta)
                 await this.ensureCapacity(key)
                 try {
                   const resumableRollback =
@@ -1078,7 +1086,6 @@ export class AntigravityRuntime {
             const staged = !ephemeral
               ? this.stagedCheckpoints.get(key)
               : undefined
-            if (staged !== undefined) this.stagedCheckpoints.delete(key)
             const candidate = !ephemeral
               ? (staged ??
                 (!conv.poisonedSignature
@@ -1097,6 +1104,9 @@ export class AntigravityRuntime {
                     historyIds,
                   )
                 : undefined
+            if (staged !== undefined && candidate === staged) {
+              this.stagedCheckpoints.delete(key)
+            }
             if (restored !== undefined) {
               attempt.usedDeltaSession = true
               attempt.priorKnownTools = restored.priorKnownTools
@@ -1114,12 +1124,9 @@ export class AntigravityRuntime {
               )
             }
           } else {
+            blocks = precomputedDeltaBlocks ?? this.projectDeltaBlocks(delta)
             attempt.usedDeltaSession = true
             attempt.retryingParkedDelivery = delta.kind === 'continuation'
-            blocks =
-              delta.kind === 'continuation'
-                ? [{ type: 'text', text: RETRY_TOOL_CONTINUATION_PROMPT }]
-                : inputPrompt(delta.messages)
             attempt.priorKnownTools = new Map(conv.session!.knownTools)
             const toolDelta = consumeToolDelta(conv.session!, tools)
             if (toolDelta.length > 0) {
@@ -1143,13 +1150,15 @@ export class AntigravityRuntime {
               asEffort(options.reasoningEffort),
             )
           } catch (error) {
-            if (
-              error instanceof JsonRpcRemoteError &&
-              error.rpc.code === -32002
-            ) {
-              conv.needsRebuild = true
-            }
-            throw error
+            const mapped = mapError(error, {
+              reachedModel: false,
+              runtimeDisposing: this.lifecycle !== 'active',
+            })
+            if (mapped.needsRebuild) conv.needsRebuild = true
+            if (mapped.poisonedSignature) conv.poisonedSignature = true
+            this.recordRetryCooldown(options.model, mapped)
+            this.logClassifiedFailure(mapped, error, 'rpc:config')
+            throw mapped
           }
           const preCursors = readSessionCursors(this.home, session.sessionId)
           attempt.prePromptCursors = preCursors
@@ -1578,7 +1587,11 @@ export class AntigravityRuntime {
       }
     } catch (err) {
       outcome = 'error'
-      throw mapError(err)
+      const mapped = mapError(err, {
+        runtimeDisposing: this.lifecycle !== 'active',
+      })
+      if (mapped !== err) this.logClassifiedFailure(mapped, err, 'stream')
+      throw mapped
     } finally {
       this.activeStreams--
       if (!ephemeral) {
@@ -1626,16 +1639,25 @@ export class AntigravityRuntime {
       })
       .catch((error) => {
         if (!turn.isCurrentSegment(segmentToken)) return
-        if (
-          error instanceof JsonRpcRemoteError &&
-          error.rpc.code === -32002 &&
-          conv.session === session
-        ) {
+        const reachedModel =
+          turn.segmentHasOutput ||
+          turn.segmentHasThinking ||
+          turn.segmentHasToolCall
+        const mapped = mapError(error, {
+          reachedModel,
+          runtimeDisposing: this.lifecycle !== 'active',
+        })
+        if (mapped.needsRebuild && conv.session === session) {
           conv.needsRebuild = true
         }
+        if (mapped.poisonedSignature && conv.session === session) {
+          conv.poisonedSignature = true
+        }
+        this.recordRetryCooldown(session.model, mapped)
+        this.logClassifiedFailure(mapped, error, 'rpc:prompt')
         if (!turn.isActive) return
         if (segmentToken > 1 && proc.alive) proc.cancel(session.sessionId)
-        turn.fail(mapError(error))
+        turn.fail(mapped)
       })
       .finally(() => {
         settled.resolve(settledOk)
@@ -1679,8 +1701,10 @@ export class AntigravityRuntime {
       if (hidden.kind === 'invalid_thinking_signature') {
         conv.poisonedSignature = true
       }
-      this.recordRetryCooldown(session.model, hidden)
-      throw toHiddenLlmError(hidden)
+      const mapped = toLlmError(hidden)
+      this.recordRetryCooldown(session.model, mapped)
+      this.logClassifiedFailure(mapped, undefined, 'sqlite_step')
+      throw mapped
     }
     if (
       checkStepsError &&
@@ -1691,6 +1715,7 @@ export class AntigravityRuntime {
       throw new LlmError(
         'Antigravity produced no output and session DB could not be read',
         'PROVIDER_ERROR',
+        { kind: 'session_db_unreadable', disposition: 'permanent' },
       )
     }
     return result
@@ -1811,6 +1836,12 @@ export class AntigravityRuntime {
     systemHash: string,
   ): Promise<AcpPromptBlock[]> {
     const { history, input } = splitTrailingInput(split.messages)
+    const blocks = replayPrompt(history, input)
+    this.assertSendableBlocks(blocks)
+    const hasHistory =
+      history.length > 0 &&
+      blocks[0]?.type === 'text' &&
+      blocks[0].text.startsWith('<conversation_history>')
     await this.ensureCapacity(key)
     const prevCheckpoint = conv.lastCleanCheckpoint
     try {
@@ -1821,7 +1852,7 @@ export class AntigravityRuntime {
         proc,
         split.system,
         undefined,
-        history.length > 0,
+        hasHistory,
       )
     } catch (error) {
       if (
@@ -1839,7 +1870,7 @@ export class AntigravityRuntime {
     conv.systemHash = systemHash
     conv.needsRebuild = false
     conv.poisonedSignature = false
-    return replayPrompt(history, input)
+    return blocks
   }
 
   private buildCheckpoint(conv: Conversation): SessionCheckpoint | undefined {
@@ -1941,13 +1972,19 @@ export class AntigravityRuntime {
       const { history: tailHistory, input: tailInput } =
         splitTrailingInput(rest)
       blocks = replayPrompt(tailHistory, tailInput)
-      if (!checkpoint.hasHistory) {
+      if (
+        !checkpoint.hasHistory &&
+        blocks.length > 0 &&
+        blocks[0]!.type === 'text' &&
+        blocks[0]!.text.startsWith('<conversation_history>')
+      ) {
         blocks.unshift({
           type: 'text',
           text: 'The <conversation_history> block below summarizes the turns since your last checkpoint; continue from the latest user input.\n\n',
         })
       }
     }
+    this.assertSendableBlocks(blocks)
 
     await this.ensureCapacity(conv.key)
     const forkState = {
@@ -2394,11 +2431,16 @@ export class AntigravityRuntime {
           this.deferSessionCleanup(proc, active.sessionId)
         }
       }
+      if (this.lifecycle !== 'active') {
+        throw new LlmError('Antigravity ACP runtime is disposed.', 'PROVIDER_ERROR', {
+          kind: 'disposed',
+          disposition: 'permanent',
+        })
+      }
       throw new LlmError(
-        this.lifecycle !== 'active'
-          ? 'Antigravity ACP runtime is disposed.'
-          : 'ACP process exited while opening session.',
-        'PROVIDER_ERROR',
+        'Antigravity network error: ACP worker exited while opening session.',
+        'TRANSPORT',
+        { disposition: 'transient' },
       )
     }
 
@@ -2762,7 +2804,18 @@ export class AntigravityRuntime {
           if (conv.session?.process === proc) {
             const sid = conv.session.sessionId
             const hadActiveTurn = conv.inUse || conv.turn?.isActive === true
-            conv.turn?.fail(new LlmError(error.message, 'PROVIDER_ERROR'))
+            const reachedModel =
+              conv.turn !== undefined &&
+              (conv.turn.segmentHasOutput ||
+                conv.turn.segmentHasThinking ||
+                conv.turn.segmentHasToolCall)
+            const mapped = mapError(error, {
+              reachedModel,
+              runtimeDisposing:
+                this.lifecycle !== 'active' || this.shutdown.signal.aborted,
+            })
+            this.logClassifiedFailure(mapped, error, 'worker_exit')
+            conv.turn?.fail(mapped)
             const resumable = !hadActiveTurn
               ? this.snapshotResumable(conv)
               : undefined
@@ -2938,6 +2991,35 @@ export class AntigravityRuntime {
       this.bridge.forgetTenant(conv.session.tenantKey)
       conv.session = undefined
     }
+  }
+
+  private assertSendableBlocks(blocks: readonly AcpPromptBlock[]): void {
+    if (blocks.length === 0) {
+      throw new LlmError(
+        'Request has no prompt content or tool continuation to send.',
+        'INVALID_REQUEST',
+        { kind: 'empty_request', disposition: 'permanent' },
+      )
+    }
+    if (
+      !this.catalog.inputModalities().includes('image') &&
+      blocks.some((b) => b.type === 'image')
+    ) {
+      throw new LlmError(
+        'Target model does not support image input required by the prompt.',
+        'INVALID_REQUEST',
+        { kind: 'invalid_image', disposition: 'permanent' },
+      )
+    }
+  }
+
+  private projectDeltaBlocks(delta: DeltaResolution): AcpPromptBlock[] {
+    if (delta.kind === 'continuation') {
+      return [{ type: 'text', text: RETRY_TOOL_CONTINUATION_PROMPT }]
+    }
+    const blocks = inputPrompt(delta.messages)
+    this.assertSendableBlocks(blocks)
+    return blocks
   }
 
   private deltaInput(
@@ -3338,20 +3420,41 @@ export class AntigravityRuntime {
     return conv
   }
 
+  private logClassifiedFailure(
+    mapped: LlmError,
+    rawError: unknown,
+    source: string,
+  ): void {
+    const rpcCode =
+      rawError instanceof JsonRpcRemoteError ? rawError.rpc.code : undefined
+    const method =
+      rawError instanceof JsonRpcRemoteError ? rawError.method : undefined
+    this.host.log.warn(
+      formatSafeFailureDiagnostic(mapped, {
+        source,
+        rpcCode,
+        method,
+      }),
+    )
+  }
+
   private recordRetryCooldown(
     model: string | undefined,
-    hidden: HiddenTurnError,
+    error: {
+      readonly code?: LlmError['code']
+      readonly retryAfterSeconds?: number
+    },
   ): void {
     if (
       model === undefined ||
-      (hidden.kind !== 'rate_limit' && hidden.kind !== 'server_unavailable') ||
-      hidden.retryAfterSeconds === undefined ||
-      hidden.retryAfterSeconds <= 0
+      (error.code !== 'RATE_LIMIT' && error.code !== 'SERVER') ||
+      error.retryAfterSeconds === undefined ||
+      error.retryAfterSeconds <= 0
     ) {
       return
     }
     const delayMs = Math.min(
-      Math.ceil(hidden.retryAfterSeconds * 1000),
+      Math.ceil(error.retryAfterSeconds * 1000),
       MAX_RETRY_COOLDOWN_MS,
     )
     const deadline = this.monotonicNow() + delayMs
@@ -3541,53 +3644,72 @@ function toBridgeToolResult(
   return { content, ...(msg.isError === true ? { isError: true } : {}) }
 }
 
-const HIDDEN_ERROR_CODES: Record<HiddenTurnError['kind'], LlmErrorCode> = {
-  quota: 'QUOTA',
-  auth: 'AUTH',
-  permission_denied: 'SERVER',
-  context_window: 'CONTEXT_WINDOW_EXCEEDED',
-  invalid_thinking_signature: 'PROVIDER_ERROR',
-  rate_limit: 'RATE_LIMIT',
-  server_unavailable: 'SERVER',
-  transient_not_found: 'SERVER',
-  model_not_found: 'UNKNOWN_MODEL',
-  invalid_request: 'INVALID_REQUEST',
-  network_error: 'TRANSPORT',
-  unknown_step_error: 'PROVIDER_ERROR',
+function toLlmError(classified: ClassifiedFailure): LlmError {
+  return new LlmError(classified.message, classified.code, {
+    kind: classified.kind,
+    disposition: classified.disposition,
+    ...(classified.retryAfterSeconds !== undefined
+      ? { retryAfterSeconds: classified.retryAfterSeconds }
+      : {}),
+    ...(classified.resetTimestamp !== undefined
+      ? { resetTimestamp: classified.resetTimestamp }
+      : {}),
+    ...(classified.needsRebuild !== undefined
+      ? { needsRebuild: classified.needsRebuild }
+      : {}),
+    ...(classified.poisonedSignature !== undefined
+      ? { poisonedSignature: classified.poisonedSignature }
+      : {}),
+  })
 }
 
-function toHiddenLlmError(hidden: HiddenTurnError): LlmError {
-  return new LlmError(hidden.message, HIDDEN_ERROR_CODES[hidden.kind])
+export interface MapErrorContext {
+  readonly reachedModel?: boolean
+  readonly runtimeDisposing?: boolean
 }
 
-export function mapError(err: unknown): LlmError {
+export function mapError(err: unknown, context?: MapErrorContext): LlmError {
   if (err instanceof LlmError) return err
-  const msg = err instanceof Error ? err.message : String(err)
-  if (/\b(timed?\s*out|timeout|deadline\s+exceeded)\b/i.test(msg)) {
-    return new LlmError(msg, 'TIMEOUT')
+  if (err instanceof SessionBlockedError) {
+    return new LlmError(err.message, 'PROVIDER_ERROR', {
+      disposition: 'permanent',
+    })
   }
-  if (/\bcontext\s+cancel(?:ed|led)\b/i.test(msg)) {
-    return new LlmError(msg, 'TRANSPORT')
-  }
-  if (err instanceof Error && err.name === 'AbortError') {
-    return new LlmError(msg, 'ABORTED')
+  if (err instanceof JsonRpcRemoteError) {
+    return toLlmError(
+      classifyFailure({
+        source: 'rpc',
+        rpc: {
+          method: err.method,
+          code: err.rpc.code,
+          message: err.rpc.message,
+          data: err.rpc.data,
+        },
+        reachedModel: context?.reachedModel,
+        runtimeDisposing: context?.runtimeDisposing,
+      }),
+    )
   }
   if (err instanceof JsonRpcClosedError) {
-    return new LlmError(msg, 'PROVIDER_ERROR')
+    return toLlmError(
+      classifyFailure({
+        source: 'transport',
+        message: err.message,
+        isClosedError: true,
+        reachedModel: context?.reachedModel,
+        runtimeDisposing: context?.runtimeDisposing,
+      }),
+    )
   }
-  if (CONTEXT_WINDOW_RE.test(msg)) {
-    return new LlmError(msg, 'CONTEXT_WINDOW_EXCEEDED')
-  }
-  if (isExplicitQuotaError(msg)) return new LlmError(msg, 'QUOTA')
-  if (RATE_LIMIT_RE.test(msg)) return new LlmError(msg, 'RATE_LIMIT')
-  if (isTransientServerError(msg)) return new LlmError(msg, 'SERVER')
-  if (AUTH_RE.test(msg)) {
-    const hint = msg.includes('agy acp --login')
-      ? msg
-      : `${msg} (sign in with \`agy\` or \`agy acp --login\`)`
-    return new LlmError(hint, 'AUTH')
-  }
-  if (PERMISSION_DENIED_RE.test(msg)) return new LlmError(msg, 'SERVER')
-  if (INVALID_ARGUMENT_RE.test(msg)) return new LlmError(msg, 'INVALID_REQUEST')
-  return new LlmError(msg, 'PROVIDER_ERROR')
+  const msg = err instanceof Error ? err.message : String(err)
+  const errorName = err instanceof Error ? err.name : undefined
+  return toLlmError(
+    classifyFailure({
+      source: 'error',
+      errorName,
+      message: msg,
+      reachedModel: context?.reachedModel,
+      runtimeDisposing: context?.runtimeDisposing,
+    }),
+  )
 }

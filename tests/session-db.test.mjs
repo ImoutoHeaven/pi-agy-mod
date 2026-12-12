@@ -15,12 +15,14 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { isRetryableAssistantError } from '@earendil-works/pi-ai'
+import { isContextOverflow, isRetryableAssistantError } from '@earendil-works/pi-ai'
 import { prepareHome } from '../src/preflight.ts'
 import {
   claimLiveSession,
+  classifyFailure,
   classifyStepErrorPayload,
   extractContextWindowMetadata,
+  formatSafeFailureDiagnostic,
   hasAnyLiveSessionOwner,
   isSessionLiveInOtherOwner,
   MAX_TOOLS_SIDECAR_BYTES,
@@ -182,13 +184,13 @@ test('classifyStepErrorPayload classifies QUOTA_EXHAUSTED in both JSON and proto
   assert.equal(modifiedRateLimit3?.kind, 'rate_limit')
   assert.equal(modifiedRateLimit3?.code, 'RATE_LIMIT')
 
-  // Context/token window limits classify as CONTEXT_WINDOW_EXCEEDED rather than QUOTA.
+  // Confirmed context window limits classify as CONTEXT_WINDOW_EXCEEDED; generic "token limit" does not.
   const ctxLimit = classifyStepErrorPayload('context window limit reached', false)
   assert.equal(ctxLimit?.kind, 'context_window')
   assert.equal(ctxLimit?.code, 'CONTEXT_WINDOW_EXCEEDED')
   const tokLimit = classifyStepErrorPayload('token limit reached', false)
-  assert.equal(tokLimit?.kind, 'context_window')
-  assert.equal(tokLimit?.code, 'CONTEXT_WINDOW_EXCEEDED')
+  assert.equal(tokLimit?.kind, 'unknown_step_error')
+  assert.equal(tokLimit?.code, 'PROVIDER_ERROR')
 
   // RPM "quota metric" rate-limit errors must not misclassify as QUOTA.
   const rpmQuotaMetric = classifyStepErrorPayload(
@@ -205,7 +207,9 @@ test('classifyStepErrorPayload classifies both INVALID_THINKING_SIGNATURE varian
   assert.deepEqual(classifyStepErrorPayload(variant1, false), {
     kind: 'invalid_thinking_signature',
     code: 'PROVIDER_ERROR',
+    disposition: 'stale_session',
     needsRebuild: true,
+    poisonedSignature: true,
     message:
       'Antigravity rejected an invalid thinking signature; rebuilding session on the next turn',
   })
@@ -215,7 +219,9 @@ test('classifyStepErrorPayload classifies both INVALID_THINKING_SIGNATURE varian
   assert.deepEqual(classifyStepErrorPayload(variant2, true), {
     kind: 'invalid_thinking_signature',
     code: 'PROVIDER_ERROR',
+    disposition: 'stale_session',
     needsRebuild: true,
+    poisonedSignature: true,
     message:
       'Antigravity rejected an invalid thinking signature; rebuilding session on the next turn',
   })
@@ -242,6 +248,7 @@ test('classifyStepErrorPayload classifies structured 429/RESOURCE_EXHAUSTED and 
     {
       kind: 'model_not_found',
       code: 'UNKNOWN_MODEL',
+      disposition: 'permanent',
       message: 'Antigravity model is unavailable (404 NOT_FOUND)',
     },
   )
@@ -250,6 +257,7 @@ test('classifyStepErrorPayload classifies structured 429/RESOURCE_EXHAUSTED and 
     {
       kind: 'transient_not_found',
       code: 'SERVER',
+      disposition: 'transient',
       message:
         'Antigravity upstream stream returned 404 after reaching the model',
     },
@@ -278,8 +286,9 @@ test('classifyStepErrorPayload classifies INVALID_ARGUMENT (code 400) image and 
   const corruptPngPayload =
     'Agent execution terminated due to error. INVALID_ARGUMENT (code 400): Unable to process input image. HTTP 400 Bad Request'
   assert.deepEqual(classifyStepErrorPayload(corruptPngPayload, false), {
-    kind: 'invalid_request',
+    kind: 'invalid_image',
     code: 'INVALID_REQUEST',
+    disposition: 'permanent',
     message:
       'Antigravity rejected the request (400 INVALID_ARGUMENT): Unable to process input image',
   })
@@ -289,6 +298,7 @@ test('classifyStepErrorPayload classifies INVALID_ARGUMENT (code 400) image and 
     {
       kind: 'invalid_request',
       code: 'INVALID_REQUEST',
+      disposition: 'permanent',
       message: 'Antigravity rejected the request (400 INVALID_ARGUMENT)',
     },
   )
@@ -322,7 +332,9 @@ test('classifyStepErrorPayload classifies hidden 400 context overflow, 401/UNAUT
   )
   assert.equal(hiddenOverflow?.kind, 'context_window')
   assert.equal(hiddenOverflow?.code, 'CONTEXT_WINDOW_EXCEEDED')
-  assert.match(hiddenOverflow?.message ?? '', /maximum number of tokens/)
+  assert.equal(hiddenOverflow?.disposition, 'context_overflow')
+  assert.match(hiddenOverflow?.message ?? '', /^context_length_exceeded:/)
+  assert.doesNotMatch(hiddenOverflow?.message ?? '', /1048576/)
 
   // Context overflow mentioning "capacity" must classify as CONTEXT_WINDOW_EXCEEDED, not RATE_LIMIT.
   const ctxCapacity = classifyStepErrorPayload(
@@ -335,7 +347,7 @@ test('classifyStepErrorPayload classifies hidden 400 context overflow, 401/UNAUT
   // Deadline timeout mentioning "context" must not misclassify as context overflow.
   assert.equal(
     classifyStepErrorPayload('context deadline exceeded', false)?.kind,
-    'network_error',
+    'timeout',
   )
 
   const auth401 = classifyStepErrorPayload(
@@ -357,8 +369,9 @@ test('classifyStepErrorPayload classifies hidden 400 context overflow, 401/UNAUT
     false,
   )
   assert.equal(perm403?.kind, 'permission_denied')
-  assert.equal(perm403?.code, 'SERVER')
-  assert.match(perm403?.message ?? '', /Account is not enabled for this preview model/)
+  assert.equal(perm403?.code, 'PERMISSION_DENIED')
+  assert.equal(perm403?.disposition, 'permanent')
+  assert.doesNotMatch(perm403?.message ?? '', /preview model/)
 
   const overloaded = classifyStepErrorPayload(
     'upstream backend overloaded, please retry shortly',
@@ -1052,12 +1065,9 @@ test('classifyStepErrorPayload classifies network/transport errors, native trunc
     'read tcp 10.0.0.2:54321->142.250.1.1:443: wsarecv: An existing connection was forcibly closed',
     'read tcp: connection reset by peer',
     'write tcp: broken pipe',
-    'Post "https://example.invalid": i/o timeout',
-    'net/http: TLS handshake timeout',
     'http2: client connection lost',
     'stream error: stream ID 1; RST_STREAM',
     'dial tcp 142.250.1.1:443: connect: connection refused',
-    'context deadline exceeded',
     'rpc error: code = Canceled desc = context canceled',
     'stream terminated unexpectedly',
   ]
@@ -1065,6 +1075,7 @@ test('classifyStepErrorPayload classifies network/transport errors, native trunc
     const classified = classifyStepErrorPayload(sample, true)
     assert.equal(classified?.kind, 'network_error', sample)
     assert.equal(classified?.code, 'TRANSPORT', sample)
+    assert.equal(classified?.disposition, 'transient', sample)
     assert.equal(
       isRetryableAssistantError({
         stopReason: 'error',
@@ -1072,6 +1083,25 @@ test('classifyStepErrorPayload classifies network/transport errors, native trunc
       }),
       true,
       `Pi must auto-retry network_error for: ${sample}`,
+    )
+  }
+
+  for (const timeoutSample of [
+    'Post "https://example.invalid": i/o timeout',
+    'net/http: TLS handshake timeout',
+    'context deadline exceeded',
+  ]) {
+    const classified = classifyStepErrorPayload(timeoutSample, true)
+    assert.equal(classified?.kind, 'timeout', timeoutSample)
+    assert.equal(classified?.code, 'TIMEOUT', timeoutSample)
+    assert.equal(classified?.disposition, 'transient', timeoutSample)
+    assert.equal(
+      isRetryableAssistantError({
+        stopReason: 'error',
+        errorMessage: classified?.message,
+      }),
+      true,
+      `Pi must auto-retry timeout for: ${timeoutSample}`,
     )
   }
 
@@ -1088,19 +1118,18 @@ test('classifyStepErrorPayload classifies network/transport errors, native trunc
     const classified = classifyStepErrorPayload(truncation, false)
     assert.equal(classified?.kind, 'context_window', truncation)
     assert.equal(classified?.code, 'CONTEXT_WINDOW_EXCEEDED', truncation)
+    assert.equal(isContextOverflow({ stopReason: 'error', errorMessage: classified?.message }), true)
   }
 
-  // Unclassified step_type=17 payloads strip agy's "terminated" boilerplate and do NOT trigger Pi auto-retry.
+  // Unclassified step_type=17 payloads do NOT leak raw payload text and do NOT trigger Pi auto-retry.
   const unknown = classifyStepErrorPayload(
-    'Agent execution terminated due to error. Invalid custom plugin manifest',
+    'Agent execution terminated due to error. Invalid custom plugin manifest 500 unterminated',
     false,
   )
   assert.equal(unknown?.kind, 'unknown_step_error')
   assert.equal(unknown?.code, 'PROVIDER_ERROR')
-  assert.equal(
-    unknown?.message,
-    'Antigravity step failed: Invalid custom plugin manifest',
-  )
+  assert.equal(unknown?.disposition, 'permanent')
+  assert.doesNotMatch(unknown?.message ?? '', /plugin manifest|500|unterminated/i)
   assert.equal(
     isRetryableAssistantError({
       stopReason: 'error',
@@ -1185,5 +1214,262 @@ test('resolveStepRollbackCursors preserves completed MCP_TOOL steps and fails cl
   assert.equal(
     resolveStepRollbackCursors(home, '../outside', { nextMetaIdx: 0, lastStepIdx: -1, lastExecMetaIdx: -1 }),
     null,
+  )
+})
+
+test('classifyFailure unifies RPC code/data, priority over wrapper transient words, 503/gRPC Unavailable, generic limits, and safe diagnostics', () => {
+  // 1. RPC code/data parity with SQLite step_type=17.
+  const rpcQuota = classifyFailure({
+    source: 'rpc',
+    rpc: {
+      code: -32000,
+      message: 'request failed',
+      data: {
+        error: {
+          code: 429,
+          status: 'RESOURCE_EXHAUSTED',
+          details: [
+            {
+              reason: 'QUOTA_EXHAUSTED',
+              metadata: {
+                quotaResetTimeStamp: '2026-12-12T12:00:00Z',
+                quotaResetDelay: '15m',
+              },
+            },
+          ],
+        },
+        prompt: 'SECRET_USER_PROMPT',
+        apiKey: 'sk-secret-value-123456',
+      },
+    },
+  })
+  assert.equal(rpcQuota.kind, 'quota')
+  assert.equal(rpcQuota.code, 'QUOTA')
+  assert.equal(rpcQuota.disposition, 'permanent')
+  assert.equal(rpcQuota.resetTimestamp, '2026-12-12T12:00:00Z')
+  assert.equal(rpcQuota.retryAfterSeconds, 900)
+  assert.doesNotMatch(rpcQuota.message, /SECRET_USER_PROMPT|sk-secret/)
+
+  const rpc503 = classifyFailure({
+    source: 'rpc',
+    rpc: {
+      code: -32000,
+      message: 'upstream call failed',
+      data: { code: 503, status: 'UNAVAILABLE', retryDelay: '7s' },
+    },
+  })
+  assert.equal(rpc503.kind, 'server_unavailable')
+  assert.equal(rpc503.code, 'SERVER')
+  assert.equal(rpc503.disposition, 'transient')
+  assert.equal(rpc503.retryAfterSeconds, 7)
+
+  const rpcStale = classifyFailure({
+    source: 'rpc',
+    rpc: { code: -32002, message: 'Session not found' },
+  })
+  assert.equal(rpcStale.kind, 'stale_session')
+  assert.equal(rpcStale.disposition, 'stale_session')
+  assert.equal(rpcStale.needsRebuild, true)
+
+  const rpc404Before = classifyFailure({
+    source: 'rpc',
+    reachedModel: false,
+    rpc: { code: 404, message: 'not found', data: { status: 'NOT_FOUND' } },
+  })
+  assert.equal(rpc404Before.kind, 'model_not_found')
+  assert.equal(rpc404Before.code, 'UNKNOWN_MODEL')
+  assert.equal(rpc404Before.disposition, 'permanent')
+
+  const rpc404After = classifyFailure({
+    source: 'rpc',
+    reachedModel: true,
+    rpc: { code: -32000, message: 'stream failed', data: { code: 404, status: 'NOT_FOUND' } },
+  })
+  assert.equal(rpc404After.kind, 'transient_not_found')
+  assert.equal(rpc404After.code, 'SERVER')
+  assert.equal(rpc404After.disposition, 'transient')
+
+  // 2. Deterministic auth / permission / hard quota / overflow / 400 beat transient wrapper words.
+  assert.equal(
+    classifyFailure({
+      source: 'sqlite_step',
+      payload: '500 INTERNAL wrapper: EOF: HTTP 401 UNAUTHENTICATED',
+    }).code,
+    'AUTH',
+  )
+  assert.equal(
+    classifyFailure({
+      source: 'sqlite_step',
+      payload: '503 UNAVAILABLE wrapper: overloaded: HTTP 403 PERMISSION_DENIED',
+    }).code,
+    'PERMISSION_DENIED',
+  )
+  assert.equal(
+    classifyFailure({
+      source: 'sqlite_step',
+      payload: 'timeout EOF wrapper: Prepaid balance exhausted',
+    }).code,
+    'QUOTA',
+  )
+  assert.equal(
+    classifyFailure({
+      source: 'sqlite_step',
+      payload: 'connection reset: could not convert a single message before hitting truncation',
+    }).code,
+    'CONTEXT_WINDOW_EXCEEDED',
+  )
+  assert.equal(
+    classifyFailure({
+      source: 'sqlite_step',
+      payload: '500 INTERNAL wrapper: timeout: HTTP 400 INVALID_ARGUMENT: Unable to process input image',
+    }).code,
+    'INVALID_REQUEST',
+  )
+  assert.equal(
+    classifyFailure({
+      source: 'rpc',
+      rpc: { code: -32602, message: '503 UNAVAILABLE timeout EOF wrapper: invalid params' },
+    }).code,
+    'INVALID_REQUEST',
+  )
+  const cfgErr = classifyFailure({
+    source: 'error',
+    message: 'missing dbghelp.dll: timeout 503 EOF',
+  })
+  assert.equal(cfgErr.code, 'PROVIDER_ERROR')
+  assert.equal(cfgErr.kind, 'config_error')
+  assert.equal(cfgErr.disposition, 'permanent')
+
+  // Generic 413 transport size alone is NOT context overflow; only confirmed model input budget is overflow.
+  for (const payload413 of [
+    'HTTP 413 Request Entity Too Large',
+    'HTTP 413: message too long',
+    'HTTP 413: input too long (maximum upload size 8 MiB)',
+    'HTTP 413: input exceeds maximum upload size of 8 MiB',
+    '413 decoded body exceeds 50331648 bytes',
+  ]) {
+    const res413 = classifyFailure({ source: 'sqlite_step', payload: payload413 })
+    assert.equal(res413.code, 'INVALID_REQUEST', payload413)
+    assert.equal(res413.disposition, 'permanent', payload413)
+  }
+  assert.equal(
+    classifyFailure({
+      source: 'error',
+      message: 'rpc error: code = DeadlineExceeded desc = deadline exceeded',
+    }).code,
+    'TIMEOUT',
+  )
+  for (const short429Msg of [
+    'HTTP 429 quota exceeded per minute',
+    '429 concurrent quota exceeded',
+    'HTTP 429: Quota exceeded for generate_content_requests_per_minute',
+    '429 RESOURCE_EXHAUSTED: tokens-per-minute quota exceeded',
+  ]) {
+    assert.equal(
+      classifyFailure({ source: 'error', message: short429Msg }).code,
+      'RATE_LIMIT',
+      short429Msg,
+    )
+  }
+  assert.equal(
+    classifyFailure({
+      source: 'error',
+      message: 'connection interrupted',
+    }).code,
+    'TRANSPORT',
+  )
+  // Case-insensitive HTTP 404 Not Found respects reachedModel without matching lowercase "not found".
+  assert.equal(
+    classifyFailure({ source: 'error', message: 'http 404 not found', reachedModel: false }).code,
+    'UNKNOWN_MODEL',
+  )
+  assert.equal(
+    classifyFailure({ source: 'error', message: '404 Not Found', reachedModel: true }).code,
+    'SERVER',
+  )
+  assert.equal(
+    classifyFailure({ source: 'error', message: 'file not found', reachedModel: true }).code,
+    'PROVIDER_ERROR',
+  )
+  // Numeric prefixes (5001, 4290, 4001, 4040, 4010, 4030) must not match status codes.
+  for (const prefixJson of [
+    '{"code":5001}',
+    '{"code":4290}',
+    '{"code":4001}',
+    '{"code":4040}',
+    '{"code":4010}',
+    '{"code":4030}',
+  ]) {
+    const res = classifyFailure({ source: 'sqlite_step', payload: prefixJson })
+    assert.equal(res.code, 'PROVIDER_ERROR', prefixJson)
+    assert.equal(res.disposition, 'permanent', prefixJson)
+  }
+  assert.equal(
+    classifyFailure({ source: 'rpc', rpc: { code: 413, message: 'payload too large' } }).code,
+    'INVALID_REQUEST',
+  )
+  assert.equal(
+    classifyFailure({
+      source: 'sqlite_step',
+      payload: '413 prompt is too long: 213462 tokens > 200000 maximum',
+    }).code,
+    'CONTEXT_WINDOW_EXCEEDED',
+  )
+
+  // 3. 503 took too long, gRPC Unavailable, RPC timeout, unexpected worker exit, and non-matching generic wording.
+  assert.equal(
+    classifyFailure({ source: 'sqlite_step', payload: '503 took too long' }).code,
+    'SERVER',
+  )
+  assert.equal(
+    classifyFailure({
+      source: 'sqlite_step',
+      payload: 'rpc error: code = Unavailable desc = upstream reset',
+    }).code,
+    'SERVER',
+  )
+  assert.equal(
+    classifyFailure({
+      source: 'error',
+      message: 'session/prompt: no response within 120000ms',
+    }).code,
+    'TIMEOUT',
+  )
+  assert.equal(
+    classifyFailure({
+      source: 'transport',
+      message: 'agy acp exited (code=1 signal=null): Bearer topsecret_token_value',
+      isClosedError: true,
+    }).code,
+    'TRANSPORT',
+  )
+  for (const nonOverflow of [
+    'operation took too long',
+    'token limit reached',
+    'row 500 failed with unterminated string',
+  ]) {
+    const res = classifyFailure({ source: 'sqlite_step', payload: nonOverflow })
+    assert.equal(res.code, 'PROVIDER_ERROR', nonOverflow)
+    assert.equal(res.disposition, 'permanent', nonOverflow)
+    assert.doesNotMatch(res.message, /500|unterminated|too long|token limit/i)
+  }
+
+  // 4. Safe diagnostics contain only bounded metadata, preserve colon-qualified sources, and reject unsafe strings.
+  const diag = formatSafeFailureDiagnostic(rpcQuota, {
+    source: 'rpc:config',
+    method: 'session/prompt',
+    rpcCode: -32000,
+  })
+  assert.match(diag, /code=QUOTA/)
+  assert.match(diag, /disposition=permanent/)
+  assert.match(diag, /source=rpc:config/)
+  assert.match(diag, /method=session\/prompt/)
+  assert.match(diag, /rpcCode=-32000/)
+  assert.equal(
+    formatSafeFailureDiagnostic(rpcQuota, {
+      source: 'bad source with prompt',
+      method: 'Bearer secret_method',
+    }),
+    'failure code=QUOTA kind=quota disposition=permanent retryAfter=900s',
   )
 })

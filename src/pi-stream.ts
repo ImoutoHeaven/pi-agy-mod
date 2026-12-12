@@ -16,12 +16,15 @@ import type {
 } from '@earendil-works/pi-ai'
 import type {
   ContentBlock,
+  FailureDisposition,
+  FailureKind,
   GenerateOptions,
   LlmErrorCode,
   RequestMessage,
   StreamChunk,
 } from './protocol.ts'
 import { LlmError } from './protocol.ts'
+import { mapError } from './runtime.ts'
 import { digest, isRecord } from './util.ts'
 
 export function requestMessages(messages: Message[]): RequestMessage[] {
@@ -88,21 +91,146 @@ export function requestMessages(messages: Message[]): RequestMessage[] {
   })
 }
 
-function errorMessage(
-  message: string | undefined,
-  code?: LlmErrorCode,
-): string | undefined {
+const SAFE_TIMESTAMP_RE = /^[0-9T:\-.Z+]{4,64}$/
+
+const PI_ERROR_MESSAGES: Record<LlmErrorCode, string> = {
+  ABORTED: 'Request aborted',
+  AUTH: 'Antigravity authentication required (sign in with `agy` or `agy acp --login`)',
+  CONTEXT_WINDOW_EXCEEDED:
+    'context_length_exceeded: Antigravity context window exceeded',
+  EMPTY_RESPONSE: 'Antigravity returned an empty response',
+  INVALID_PAYLOAD: 'Antigravity rejected invalid payload',
+  INVALID_REQUEST: 'Antigravity rejected invalid request',
+  PERMISSION_DENIED: 'Antigravity permission denied (403 PERMISSION_DENIED)',
+  PROVIDER_ERROR: 'Antigravity provider failure',
+  QUOTA: 'Antigravity quota exceeded',
+  RATE_LIMIT: 'Antigravity rate limit exceeded',
+  REFUSAL: 'Antigravity refused the request',
+  SERVER: 'Antigravity upstream service unavailable',
+  TIMEOUT: 'Antigravity request timeout',
+  TRANSPORT: 'Antigravity network error',
+  UNKNOWN_MODEL: 'Antigravity model not found (404 NOT_FOUND)',
+}
+
+const PI_KIND_MESSAGES: Partial<Record<FailureKind, string>> = {
+  disposed: 'Antigravity ACP runtime is disposed.',
+  stream_incomplete:
+    'Antigravity network error: stream ended without a finish event',
+  transient_not_found:
+    'Antigravity upstream service unavailable (404 after reaching the model)',
+  invalid_thinking_signature:
+    'Antigravity rejected an invalid thinking signature',
+  session_db_unreadable: 'Antigravity session DB could not be read',
+  empty_request:
+    'Antigravity rejected empty request: no prompt content or tool continuation to send',
+  invalid_image:
+    'Antigravity rejected request: unsupported image or unable to process input image',
+}
+
+class PayloadValidationError extends LlmError {
+  constructor(message: string) {
+    super(message, 'INVALID_PAYLOAD', {
+      kind: 'invalid_payload',
+      disposition: 'permanent',
+    })
+  }
+}
+
+function formatDelaySuffix(options?: {
+  resetTimestamp?: string
+  retryAfterSeconds?: number
+}): string {
+  const details: string[] = []
   if (
-    code === 'CONTEXT_WINDOW_EXCEEDED' &&
-    !/context_length_exceeded/i.test(message ?? '')
-  )
-    return `context_length_exceeded: ${message ?? ''}`
+    options?.resetTimestamp !== undefined &&
+    SAFE_TIMESTAMP_RE.test(options.resetTimestamp)
+  ) {
+    details.push(`resets at ${options.resetTimestamp}`)
+  }
   if (
-    code === 'QUOTA' &&
-    !/quota exceeded|insufficient_quota/i.test(message ?? '')
-  )
-    return `quota exceeded: ${message ?? ''}`
-  return message
+    options?.retryAfterSeconds !== undefined &&
+    Number.isFinite(options.retryAfterSeconds) &&
+    options.retryAfterSeconds > 0
+  ) {
+    details.push(`retry in ${Number(options.retryAfterSeconds.toFixed(3))}s`)
+  }
+  return details.length > 0 ? ` (${details.join(', ')})` : ''
+}
+
+function formatPiErrorMessage(
+  code: LlmErrorCode,
+  options?: {
+    kind?: FailureKind
+    resetTimestamp?: string
+    retryAfterSeconds?: number
+  },
+): string {
+  const kindMsg =
+    options?.kind !== undefined ? PI_KIND_MESSAGES[options.kind] : undefined
+  if (kindMsg !== undefined) return kindMsg
+  const base = PI_ERROR_MESSAGES[code]
+  if (code === 'QUOTA' || code === 'RATE_LIMIT' || code === 'SERVER') {
+    return `${base}${formatDelaySuffix(options)}`
+  }
+  return base
+}
+
+function mapPiFailure(input: {
+  aborted: boolean
+  failure?: {
+    message: string
+    code: LlmErrorCode
+    kind?: FailureKind
+    disposition?: FailureDisposition
+  }
+  error?: unknown
+  isCallback?: boolean
+}): { reason: 'aborted' | 'error'; errorMessage: string | undefined } {
+  if (input.aborted) {
+    return {
+      reason: 'aborted',
+      errorMessage:
+        input.failure !== undefined || input.error !== undefined
+          ? 'Request aborted'
+          : undefined,
+    }
+  }
+  if (input.failure !== undefined) {
+    if (
+      input.failure.code === 'ABORTED' ||
+      input.failure.disposition === 'aborted'
+    ) {
+      return { reason: 'aborted', errorMessage: 'Request aborted' }
+    }
+    return {
+      reason: 'error',
+      errorMessage: formatPiErrorMessage(input.failure.code, {
+        kind: input.failure.kind,
+      }),
+    }
+  }
+  if (input.isCallback) {
+    return {
+      reason: 'error',
+      errorMessage: 'Antigravity extension callback failed',
+    }
+  }
+  const err = input.error
+  if (err instanceof PayloadValidationError) {
+    return { reason: 'error', errorMessage: err.message }
+  }
+  const mapped = mapError(err)
+  if (mapped.code === 'ABORTED' || mapped.disposition === 'aborted') {
+    return { reason: 'aborted', errorMessage: 'Request aborted' }
+  }
+  return {
+    reason: 'error',
+    errorMessage: formatPiErrorMessage(mapped.code, {
+      kind: mapped.kind,
+      resetTimestamp: mapped.resetTimestamp,
+      retryAfterSeconds: mapped.retryAfterSeconds,
+    }),
+  }
 }
 export interface StreamRuntime {
   stream(options: GenerateOptions): AsyncIterable<StreamChunk>
@@ -176,6 +304,7 @@ export function streamPi(
     stream.push({ type: 'error', reason, error: message })
   }
   void (async () => {
+    let inCallback = false
     try {
       const sessionId = options.sessionId
       const ephemeral =
@@ -208,51 +337,50 @@ export function streamPi(
       // onPayload may replace or mutate request content, but harness-owned routing/lifecycle
       // metadata (sessionId, signal, ephemeral) is always preserved. Omitting `tools` inherits
       // the original tools; passing `tools: []` explicitly disables them.
-      const replacement = await options.onPayload?.(request, model)
+      let replacement: unknown
+      if (options.onPayload !== undefined) {
+        inCallback = true
+        replacement = await options.onPayload(request, model)
+        inCallback = false
+      }
       const candidate: unknown = replacement !== undefined ? replacement : request
       if (!isRecord(candidate)) {
-        throw new LlmError(
+        throw new PayloadValidationError(
           'onPayload must return a payload object or undefined',
-          'INVALID_PAYLOAD',
         )
       }
       if (
         typeof candidate.model !== 'string' ||
         candidate.model.trim().length === 0
       ) {
-        throw new LlmError(
+        throw new PayloadValidationError(
           'onPayload replacement must include a non-empty string model',
-          'INVALID_PAYLOAD',
         )
       }
       if (!Array.isArray(candidate.messages)) {
-        throw new LlmError(
+        throw new PayloadValidationError(
           'onPayload replacement must include a messages array',
-          'INVALID_PAYLOAD',
         )
       }
       if (candidate.tools !== undefined && !Array.isArray(candidate.tools)) {
-        throw new LlmError(
+        throw new PayloadValidationError(
           'onPayload replacement tools must be an array when provided',
-          'INVALID_PAYLOAD',
         )
       }
       if (
         candidate.system !== undefined &&
         typeof candidate.system !== 'string'
       ) {
-        throw new LlmError(
+        throw new PayloadValidationError(
           'onPayload replacement system must be a string when provided',
-          'INVALID_PAYLOAD',
         )
       }
       if (
         candidate.reasoningEffort !== undefined &&
         typeof candidate.reasoningEffort !== 'string'
       ) {
-        throw new LlmError(
+        throw new PayloadValidationError(
           'onPayload replacement reasoningEffort must be a string when provided',
-          'INVALID_PAYLOAD',
         )
       }
       request = {
@@ -294,7 +422,11 @@ export function streamPi(
                 return
               }
             }
-            await options.onProviderStreamEvent?.(chunk, model)
+            if (options.onProviderStreamEvent !== undefined) {
+              inCallback = true
+              await options.onProviderStreamEvent(chunk, model)
+              inCallback = false
+            }
             break
           }
         }
@@ -303,10 +435,18 @@ export function streamPi(
           !(chunk.type === 'finish' && chunk.reason.kind === 'aborted')
         ) {
           // ACP has no HTTP headers; report a synthetic response before its first event.
-          await options.onResponse?.({ status: 200, headers: {} }, model)
+          if (options.onResponse !== undefined) {
+            inCallback = true
+            await options.onResponse({ status: 200, headers: {} }, model)
+            inCallback = false
+          }
           responseReported = true
         }
-        await options.onProviderStreamEvent?.(chunk, model)
+        if (options.onProviderStreamEvent !== undefined) {
+          inCallback = true
+          await options.onProviderStreamEvent(chunk, model)
+          inCallback = false
+        }
         if (chunk.type === 'finish') {
           continue
         }
@@ -400,17 +540,11 @@ export function streamPi(
         const reason = finish.reason.kind
         if (reason === 'aborted' || reason === 'error' || signal?.aborted) {
           scrubToolCalls(false)
-          const terminalReason =
-            reason === 'error' && !signal?.aborted ? 'error' : 'aborted'
-          publishError(
-            terminalReason,
-            terminalReason === 'aborted' && reason !== 'aborted'
-              ? 'Request aborted'
-              : errorMessage(
-                  finish.reason.failure?.message,
-                  finish.reason.failure?.code,
-                ),
-          )
+          const mapped = mapPiFailure({
+            aborted: reason === 'aborted' || signal?.aborted === true,
+            failure: finish.reason.failure,
+          })
+          publishError(mapped.reason, mapped.errorMessage)
         } else if (reason === 'tool-calls') {
           scrubToolCalls(false)
           publishError('error', 'Tool call batch had no valid tool calls')
@@ -420,17 +554,20 @@ export function streamPi(
         }
         return
       }
-      throw new Error('ACP stream ended without a finish event')
+      throw new LlmError(
+        'Antigravity network error: stream ended without a finish event',
+        'TRANSPORT',
+        { kind: 'stream_incomplete', disposition: 'transient' },
+      )
     } catch (error) {
       if (published) return
       scrubToolCalls(false)
-      publishError(
-        signal?.aborted ? 'aborted' : 'error',
-        errorMessage(
-          error instanceof Error ? error.message : String(error),
-          error instanceof LlmError ? error.code : undefined,
-        ),
-      )
+      const mapped = mapPiFailure({
+        aborted: signal?.aborted === true,
+        error,
+        isCallback: inCallback,
+      })
+      publishError(mapped.reason, mapped.errorMessage)
     } finally {
       stream.end()
     }

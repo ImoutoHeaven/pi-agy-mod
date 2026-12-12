@@ -43,8 +43,8 @@ import {
 
 /** Agent id installed in the isolated home. */
 export const BRIDGE_AGENT = 'host-bridge'
-/** Minimum official CLI version supported (`agy 1.5.23+`). */
-export const MIN_AGY_VERSION: readonly [number, number, number] = [1, 5, 23]
+/** Minimum official CLI version supported (`>= 1.5.29`). */
+export const MIN_AGY_VERSION: readonly [number, number, number] = [1, 5, 29]
 
 /** Output of one finished helper command. */
 export interface CommandOutput {

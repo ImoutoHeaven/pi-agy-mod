@@ -4,8 +4,10 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { PassThrough } from 'node:stream'
 import { streamPi, requestMessages } from '../src/pi-stream.ts'
 import { AntigravityRuntime, mapError } from '../src/runtime.ts'
+import { AcpProcess } from '../src/acp-process.ts'
 import { JsonRpcRemoteError } from '../src/jsonrpc.ts'
 import { LlmError } from '../src/protocol.ts'
 import { splitSystem, renderTranscript } from '../src/history.ts'
@@ -13,9 +15,17 @@ import {
   isContextOverflow,
   isRetryableAssistantError,
 } from '@earendil-works/pi-ai'
-import { calculateContextTokens } from '@earendil-works/pi-coding-agent'
+import {
+  calculateContextTokens,
+  createAgentSession,
+  DefaultResourceLoader,
+  ModelRuntime,
+  SessionManager,
+  SettingsManager,
+} from '@earendil-works/pi-coding-agent'
 import { DEFAULT_CONFIG } from '../src/config.ts'
 import { spawnAcp } from '../src/host.ts'
+import { classifyStepErrorPayload } from '../src/session-db.ts'
 const fakeAgy = join(dirname(fileURLToPath(import.meta.url)), 'fake-agy.mjs')
 const spawnFakeAcp = (argv, cwd) => spawnAcp([process.execPath, ...argv], cwd)
 const model = {
@@ -54,7 +64,7 @@ test('Pi to ACP tool loop, next turn, rewritten history, usage and images', asyn
   const runtime = new AntigravityRuntime({
     config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false },
     spawnAcp: spawnFakeAcp,
-    runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
     log: { info() {}, warn() {} },
     onModelsChanged() {},
   })
@@ -250,6 +260,8 @@ test('leading system sections stay in the prompt and empty tool updates disappea
   assert.match(split.system, /Second\n\nKeep it brief/)
   assert.doesNotMatch(split.system, /Updated system prompt section/)
   const transcript = renderTranscript(split.messages)
+    .map((b) => (b.type === 'text' ? b.text : ''))
+    .join('')
   assert.match(transcript, /Updated system prompt section "rules"/)
   assert.doesNotMatch(transcript, /<system_update>\s*<\/system_update>/)
 })
@@ -285,7 +297,7 @@ test('timeout and cancellation cannot masquerade as overflow; quota and overflow
   )
   assert.equal(
     mapError(new Error('token limit reached')).code,
-    'CONTEXT_WINDOW_EXCEEDED',
+    'PROVIDER_ERROR',
   )
   assert.equal(mapError(new Error('RESOURCE_EXHAUSTED')).code, 'RATE_LIMIT')
   assert.equal(
@@ -346,8 +358,8 @@ test('timeout and cancellation cannot masquerade as overflow; quota and overflow
   const perm403 = mapError(
     new Error('HTTP 403 PERMISSION_DENIED: Account lacks model access'),
   )
-  assert.equal(perm403.code, 'SERVER')
-  assert.match(perm403.message, /Account lacks model access/)
+  assert.equal(perm403.code, 'PERMISSION_DENIED')
+  assert.doesNotMatch(perm403.message, /Account lacks model access/)
   assert.equal(
     mapError(
       new Error(
@@ -377,11 +389,9 @@ test('timeout and cancellation cannot masquerade as overflow; quota and overflow
     },
     context(user('hi')),
   )
-  assert.equal(
-    prepaid.message.errorMessage,
-    'quota exceeded: session/prompt: Prepaid balance exhausted',
-  )
+  assert.equal(prepaid.message.errorMessage, 'Antigravity quota exceeded')
   assert.equal(isRetryableAssistantError(prepaid.message), false)
+  assert.equal(isContextOverflow(prepaid.message), false)
   const overflow = await result(
     {
       async *stream() {
@@ -392,9 +402,10 @@ test('timeout and cancellation cannot masquerade as overflow; quota and overflow
   )
   assert.equal(
     overflow.message.errorMessage,
-    'context_length_exceeded: Input is too large',
+    'context_length_exceeded: Antigravity context window exceeded',
   )
   assert.equal(isContextOverflow(overflow.message), true)
+  assert.equal(isRetryableAssistantError(overflow.message), false)
 
   const quota = await result(
     {
@@ -413,11 +424,9 @@ test('timeout and cancellation cannot masquerade as overflow; quota and overflow
     },
     context(user('hi')),
   )
-  assert.equal(
-    quota.message.errorMessage,
-    'quota exceeded: ResourceExhausted: weekly allowance',
-  )
+  assert.equal(quota.message.errorMessage, 'Antigravity quota exceeded')
   assert.equal(isRetryableAssistantError(quota.message), false)
+  assert.equal(isContextOverflow(quota.message), false)
 })
 
 test('an initial aborted finish does not report a synthetic successful response', async () => {
@@ -446,16 +455,19 @@ test('a direct provider callback failure closes the runtime iterator and abandon
   const runtime = new AntigravityRuntime({
     config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false },
     spawnAcp: spawnFakeAcp,
-    runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
     log: { info() {}, warn() {} },
     onModelsChanged() {},
   })
   try {
     const { message } = await result(runtime, context(system, user('CALL bash {"command":"pwd"}')), {
-      ...options, onProviderStreamEvent() { throw new Error('callback failed') },
+      ...options, onProviderStreamEvent() { throw new Error('callback failed 503 context_length_exceeded secret_leak') },
     })
     assert.equal(message.stopReason, 'error')
     assert.match(message.errorMessage, /callback failed/)
+    assert.doesNotMatch(message.errorMessage, /503|context_length_exceeded|secret_leak/)
+    assert.equal(isRetryableAssistantError(message), false)
+    assert.equal(isContextOverflow(message), false)
     assert.equal(runtime.status().activeTurns, 0)
     assert.equal(runtime.conversations.get(options.sessionId).turn, undefined)
   } finally {
@@ -515,7 +527,7 @@ test('streamPi aligns prompt usage with live context occupancy, prevents false o
   const runtime = new AntigravityRuntime({
     config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false },
     spawnAcp: spawnFakeAcp,
-    runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
     log: { info() {}, warn() {} },
     onModelsChanged() {},
   })
@@ -634,7 +646,7 @@ test('streamPi forwards xhigh and max reasoning levels and runtime clamps them t
   const runtime = new AntigravityRuntime({
     config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false },
     spawnAcp: spawnFakeAcp,
-    runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
     log: { info() {}, warn() {} },
     onModelsChanged() {},
   })
@@ -746,4 +758,648 @@ test('streamPi derives ephemeral from cacheRetention/disableContinuation and re-
     abortOpts,
   )
   assert.equal(abortedAfterMutate.message.stopReason, 'aborted')
+})
+
+test('streamPi enforces unified SQLite/RPC parity and real Pi retry/overflow predicates across exceptions and finish.failure', async () => {
+  const cases = [
+    {
+      name: '429 short-window rate limit',
+      sqlite: '{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","message":"Quota exceeded, retry shortly","details":[{"retryDelay":"10s"}]}}',
+      rpc: new JsonRpcRemoteError('session/prompt', {
+        code: -32000,
+        message: 'rate limit',
+        data: { code: 429, status: 'RESOURCE_EXHAUSTED', retryDelay: '10s' },
+      }),
+      reachedModel: false,
+      expectedCode: 'RATE_LIMIT',
+      retryable: true,
+      overflow: false,
+    },
+    {
+      name: '503 took too long',
+      sqlite: '503 took too long',
+      rpc: new JsonRpcRemoteError('session/prompt', {
+        code: -32000,
+        message: '503 took too long',
+      }),
+      reachedModel: false,
+      expectedCode: 'SERVER',
+      retryable: true,
+      overflow: false,
+    },
+    {
+      name: 'deadline / RPC timeout',
+      sqlite: 'context deadline exceeded',
+      rpc: new Error('session/prompt: no response within 120000ms'),
+      reachedModel: false,
+      expectedCode: 'TIMEOUT',
+      retryable: true,
+      overflow: false,
+    },
+    {
+      name: '404 before reaching model',
+      sqlite: 'HTTP 404 NOT_FOUND',
+      rpc: new JsonRpcRemoteError('session/prompt', {
+        code: 404,
+        message: 'not found',
+        data: { status: 'NOT_FOUND' },
+      }),
+      reachedModel: false,
+      expectedCode: 'UNKNOWN_MODEL',
+      retryable: false,
+      overflow: false,
+    },
+    {
+      name: '404 after reaching model',
+      sqlite: 'HTTP 404 NOT_FOUND',
+      rpc: new JsonRpcRemoteError('session/prompt', {
+        code: 404,
+        message: 'stream lost',
+        data: { status: 'NOT_FOUND' },
+      }),
+      reachedModel: true,
+      expectedCode: 'SERVER',
+      retryable: true,
+      overflow: false,
+    },
+    {
+      name: 'hard quota',
+      sqlite: '{"error":{"code":429,"status":"RESOURCE_EXHAUSTED","details":[{"reason":"QUOTA_EXHAUSTED","metadata":{"quotaResetDelay":"2h"}}]}}',
+      rpc: new JsonRpcRemoteError('session/prompt', {
+        code: -32000,
+        message: 'quota',
+        data: { status: 'RESOURCE_EXHAUSTED', details: [{ reason: 'QUOTA_EXHAUSTED', metadata: { quotaResetDelay: '2h' } }] },
+      }),
+      reachedModel: false,
+      expectedCode: 'QUOTA',
+      retryable: false,
+      overflow: false,
+    },
+    {
+      name: 'confirmed overflow / native truncation',
+      sqlite: 'agent executor error: could not convert a single message before hitting truncation',
+      rpc: new JsonRpcRemoteError('session/prompt', {
+        code: 400,
+        message: 'Input exceeds the maximum number of tokens',
+      }),
+      reachedModel: false,
+      expectedCode: 'CONTEXT_WINDOW_EXCEEDED',
+      retryable: false,
+      overflow: true,
+    },
+    {
+      name: '403 permission denied',
+      sqlite: '503 UNAVAILABLE wrapper: HTTP 403 PERMISSION_DENIED: secret',
+      rpc: new JsonRpcRemoteError('session/prompt', {
+        code: 403,
+        message: 'PERMISSION_DENIED: private account detail',
+      }),
+      reachedModel: false,
+      expectedCode: 'PERMISSION_DENIED',
+      retryable: false,
+      overflow: false,
+    },
+    {
+      name: 'unknown error containing 500 and unterminated',
+      sqlite: 'Agent execution terminated due to error. row 500 unterminated string',
+      rpc: new JsonRpcRemoteError('session/prompt', {
+        code: -32000,
+        message: 'row 500 unterminated string',
+      }),
+      reachedModel: false,
+      expectedCode: 'PROVIDER_ERROR',
+      retryable: false,
+      overflow: false,
+    },
+  ]
+
+  for (const c of cases) {
+    const fromSqlite = classifyStepErrorPayload(c.sqlite, c.reachedModel)
+    const fromRpc = mapError(c.rpc, { reachedModel: c.reachedModel })
+    assert.equal(fromSqlite?.code, c.expectedCode, `${c.name} sqlite code`)
+    assert.equal(fromRpc.code, c.expectedCode, `${c.name} rpc code`)
+
+    // 1. Thrown LlmError path
+    const viaThrow = await result(
+      {
+        async *stream() {
+          throw fromRpc
+        },
+      },
+      context(user('hi')),
+    )
+    assert.equal(viaThrow.message.stopReason, 'error', `${c.name} throw stopReason`)
+    assert.equal(
+      isRetryableAssistantError(viaThrow.message),
+      c.retryable,
+      `${c.name} throw isRetryableAssistantError (${viaThrow.message.errorMessage})`,
+    )
+    assert.equal(
+      isContextOverflow(viaThrow.message),
+      c.overflow,
+      `${c.name} throw isContextOverflow (${viaThrow.message.errorMessage})`,
+    )
+
+    // 2. finish.reason.failure path (even with poisoned raw failure.message)
+    const viaFinish = await result(
+      {
+        async *stream() {
+          yield {
+            type: 'finish',
+            reason: {
+              kind: 'error',
+              failure: {
+                code: c.expectedCode,
+                message: 'raw 500 unterminated ResourceExhausted secret_prompt',
+              },
+            },
+          }
+        },
+      },
+      context(user('hi')),
+    )
+    assert.equal(viaFinish.message.stopReason, 'error', `${c.name} finish stopReason`)
+    assert.doesNotMatch(viaFinish.message.errorMessage ?? '', /secret_prompt|unterminated/)
+    assert.equal(
+      isRetryableAssistantError(viaFinish.message),
+      c.retryable,
+      `${c.name} finish isRetryableAssistantError (${viaFinish.message.errorMessage})`,
+    )
+    assert.equal(
+      isContextOverflow(viaFinish.message),
+      c.overflow,
+      `${c.name} finish isContextOverflow (${viaFinish.message.errorMessage})`,
+    )
+  }
+
+  // Empty response (both thrown LlmError and finish.failure) is retryable.
+  for (const mode of ['throw', 'finish']) {
+    const emptyRes = await result(
+      {
+        async *stream() {
+          if (mode === 'throw') {
+            throw new LlmError('empty', 'EMPTY_RESPONSE')
+          }
+          yield {
+            type: 'finish',
+            reason: { kind: 'error', failure: { code: 'EMPTY_RESPONSE', message: 'empty' } },
+          }
+        },
+      },
+      context(user('hi')),
+    )
+    assert.equal(emptyRes.message.stopReason, 'error')
+    assert.equal(isRetryableAssistantError(emptyRes.message), true)
+    assert.equal(isContextOverflow(emptyRes.message), false)
+  }
+
+  // Generic 413 without confirmed token budget is INVALID_REQUEST, not context overflow;
+  // short-window 429, gRPC DeadlineExceeded, 404 case-insensitivity, numeric prefixes, and connection interruptions.
+  for (const checkCase of [
+    { msg: 'HTTP 413: message too long', expectedCode: 'INVALID_REQUEST', retryable: false, overflow: false },
+    { msg: 'HTTP 413: input too long (maximum upload size 8 MiB)', expectedCode: 'INVALID_REQUEST', retryable: false, overflow: false },
+    { msg: 'HTTP 413: input exceeds maximum upload size of 8 MiB', expectedCode: 'INVALID_REQUEST', retryable: false, overflow: false },
+    { msg: 'HTTP 429 quota exceeded per minute', expectedCode: 'RATE_LIMIT', retryable: true, overflow: false },
+    { msg: '429 concurrent quota exceeded', expectedCode: 'RATE_LIMIT', retryable: true, overflow: false },
+    { msg: 'HTTP 429: generate_content_requests_per_minute', expectedCode: 'RATE_LIMIT', retryable: true, overflow: false },
+    { msg: '429 tokens-per-minute quota', expectedCode: 'RATE_LIMIT', retryable: true, overflow: false },
+    { msg: 'rpc error: code = DeadlineExceeded desc = deadline exceeded', expectedCode: 'TIMEOUT', retryable: true, overflow: false },
+    { msg: 'connection interrupted', expectedCode: 'TRANSPORT', retryable: true, overflow: false },
+    { msg: 'HTTP 404 Not Found', reachedModel: true, expectedCode: 'SERVER', retryable: true, overflow: false },
+    { msg: 'HTTP 404 Not Found', reachedModel: false, expectedCode: 'UNKNOWN_MODEL', retryable: false, overflow: false },
+    { msg: '{"code":5001}', expectedCode: 'PROVIDER_ERROR', retryable: false, overflow: false },
+    { msg: '{"code":4290}', expectedCode: 'PROVIDER_ERROR', retryable: false, overflow: false },
+  ]) {
+    const mapped = mapError(new Error(checkCase.msg), { reachedModel: checkCase.reachedModel })
+    assert.equal(mapped.code, checkCase.expectedCode, checkCase.msg)
+    const r = await result(
+      {
+        async *stream() {
+          throw mapped
+        },
+      },
+      context(user('hi')),
+    )
+    assert.equal(r.message.stopReason, 'error', checkCase.msg)
+    assert.equal(isRetryableAssistantError(r.message), checkCase.retryable, checkCase.msg)
+    assert.equal(isContextOverflow(r.message), checkCase.overflow, checkCase.msg)
+  }
+
+  // invalid_image kind explicitly reports unsupported image and never triggers retry or overflow.
+  for (const via of ['throw', 'finish']) {
+    const imgRes = await result(
+      {
+        async *stream() {
+          if (via === 'throw') {
+            throw new LlmError('raw image detail', 'INVALID_REQUEST', {
+              kind: 'invalid_image',
+              disposition: 'permanent',
+            })
+          }
+          yield {
+            type: 'finish',
+            reason: {
+              kind: 'error',
+              failure: { code: 'INVALID_REQUEST', kind: 'invalid_image', message: 'raw' },
+            },
+          }
+        },
+      },
+      context(user('hi')),
+    )
+    assert.equal(imgRes.message.stopReason, 'error')
+    assert.match(imgRes.message.errorMessage, /unsupported image/i)
+    assert.equal(isRetryableAssistantError(imgRes.message), false)
+    assert.equal(isContextOverflow(imgRes.message), false)
+  }
+
+  // Explicit abort (AbortError, finish.aborted, and failure code/disposition aborted) never triggers retry or overflow.
+  const abortErrRes = await result(
+    {
+      async *stream() {
+        const err = new Error('cancelled')
+        err.name = 'AbortError'
+        throw err
+      },
+    },
+    context(user('hi')),
+  )
+  assert.equal(abortErrRes.message.stopReason, 'aborted')
+  assert.equal(isRetryableAssistantError(abortErrRes.message), false)
+  assert.equal(isContextOverflow(abortErrRes.message), false)
+
+  for (const failure of [
+    { code: 'ABORTED', message: 'cancelled' },
+    { code: 'PROVIDER_ERROR', disposition: 'aborted', message: 'cancelled' },
+  ]) {
+    const failureAborted = await result(
+      {
+        async *stream() {
+          yield { type: 'finish', reason: { kind: 'error', failure } }
+        },
+      },
+      context(user('hi')),
+    )
+    assert.equal(failureAborted.message.stopReason, 'aborted')
+    assert.equal(failureAborted.message.errorMessage, 'Request aborted')
+    assert.equal(isRetryableAssistantError(failureAborted.message), false)
+    assert.equal(isContextOverflow(failureAborted.message), false)
+  }
+
+  // Empty/aborted tool-calls hook failure must classify as callback failure, not context overflow.
+  for (const aborted of [false, true]) {
+    const controller = new AbortController()
+    if (aborted) controller.abort()
+    const hookErr = await result(
+      {
+        async *stream() {
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        },
+      },
+      context(user('hi')),
+      {
+        signal: aborted ? controller.signal : undefined,
+        onProviderStreamEvent() {
+          throw new Error('context_length_exceeded')
+        },
+      },
+    )
+    assert.equal(hookErr.message.stopReason, aborted ? 'aborted' : 'error')
+    assert.equal(
+      hookErr.message.errorMessage,
+      aborted ? 'Request aborted' : 'Antigravity extension callback failed',
+    )
+    assert.equal(isRetryableAssistantError(hookErr.message), false)
+    assert.equal(isContextOverflow(hookErr.message), false)
+  }
+
+  // Distinct empty_request kind maps safely without triggering retry or overflow predicates.
+  for (const mode of ['throw', 'finish']) {
+    const emptyReqRes = await result(
+      {
+        async *stream() {
+          if (mode === 'throw') {
+            throw new LlmError('empty prompt', 'INVALID_REQUEST', {
+              kind: 'empty_request',
+              disposition: 'permanent',
+            })
+          }
+          yield {
+            type: 'finish',
+            reason: {
+              kind: 'error',
+              failure: {
+                code: 'INVALID_REQUEST',
+                kind: 'empty_request',
+                disposition: 'permanent',
+                message: 'empty prompt',
+              },
+            },
+          }
+        },
+      },
+      context(user('hi')),
+    )
+    assert.equal(emptyReqRes.message.stopReason, 'error')
+    assert.match(emptyReqRes.message.errorMessage, /empty request/i)
+    assert.equal(isRetryableAssistantError(emptyReqRes.message), false)
+    assert.equal(isContextOverflow(emptyReqRes.message), false)
+  }
+})
+
+test('actual Pi AgentSession retry flow retries transient 503 omitting failed attempt and halts immediately on permanent errors', async () => {
+  const agentDir = mkdtempSync(join(tmpdir(), 'pi-agent-retry-'))
+  const home = mkdtempSync(join(tmpdir(), 'pi-agy-retry-flow-'))
+  let attemptCount = 0
+  const runtime = new AntigravityRuntime({
+    config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false },
+    spawnAcp: spawnFakeAcp,
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+    log: { info() {}, warn() {} },
+    onModelsChanged() {},
+  })
+  let session
+  try {
+    const modelRuntime = await ModelRuntime.create({
+      authPath: join(agentDir, 'auth.json'),
+      modelsPath: join(agentDir, 'models.json'),
+    })
+    let forcePermanentError = false
+    modelRuntime.registerProvider('antigravity-acp', {
+      baseUrl: 'acp://local',
+      apiKey: 'local-agy',
+      api: 'antigravity-acp',
+      models: [
+        {
+          id: 'gemini-4-argon',
+          name: 'Gemini 4 Argon',
+          reasoning: false,
+          input: ['text'],
+          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+          contextWindow: 1_000_000,
+          maxTokens: 65_536,
+        },
+      ],
+      streamSimple(m, ctx, opts) {
+        attemptCount++
+        if (forcePermanentError) {
+          return streamPi(
+            {
+              async *stream() {
+                throw mapError(
+                  new JsonRpcRemoteError('session/prompt', {
+                    code: -32000,
+                    message: 'row 500 unterminated string',
+                  }),
+                )
+              },
+            },
+            m,
+            ctx,
+            opts,
+          )
+        }
+        if (attemptCount === 1) {
+          // First attempt hits a hidden SQLite 503 via real AntigravityRuntime + fake-agy.
+          return streamPi(
+            runtime,
+            m,
+            {
+              messages: [
+                {
+                  role: 'user',
+                  content: 'STEP 17 UNAVAILABLE (code 503): Service temporarily unavailable\nSTOP end_turn',
+                  timestamp: Date.now(),
+                },
+              ],
+            },
+            opts,
+          )
+        }
+        return streamPi(runtime, m, ctx, opts)
+      },
+    })
+
+    const settingsManager = SettingsManager.inMemory({
+      retry: { enabled: true, maxRetries: 2, baseDelayMs: 5, maxAgentDelayMs: 10 },
+    })
+    const sessionManager = SessionManager.inMemory()
+    const resourceLoader = new DefaultResourceLoader({
+      cwd: agentDir,
+      agentDir,
+      settingsManager,
+      noExtensions: true,
+      noSkills: true,
+      noPromptTemplates: true,
+      noThemes: true,
+    })
+    await resourceLoader.reload()
+
+    const created = await createAgentSession({
+      cwd: agentDir,
+      agentDir,
+      modelRuntime,
+      model: modelRuntime.getModel('antigravity-acp', 'gemini-4-argon'),
+      thinkingLevel: 'off',
+      noTools: 'all',
+      settingsManager,
+      sessionManager,
+      resourceLoader,
+    })
+    session = created.session
+
+    const events = []
+    session.subscribe((ev) => events.push(ev))
+
+    // 1. Transient 503 -> Pi retries once, omits failed attempt from projection, and succeeds.
+    await session.prompt('hello after retry')
+    assert.equal(attemptCount, 2)
+    const retryStart = events.find((e) => e.type === 'auto_retry_start')
+    const retryEnd = events.find((e) => e.type === 'auto_retry_end')
+    assert.ok(retryStart, 'expected auto_retry_start for transient 503')
+    assert.equal(retryStart.attempt, 1)
+    assert.ok(retryEnd && retryEnd.success === true, 'expected auto_retry_end success')
+    const projectedAssistants = sessionManager
+      .buildSessionProjection()
+      .messages.filter((m) => m.role === 'assistant')
+    assert.equal(projectedAssistants.length, 1)
+    assert.equal(projectedAssistants[0].stopReason, 'stop')
+
+    // 2. Unknown error containing "500 unterminated" -> Pi does NOT retry and halts on attempt 1.
+    events.length = 0
+    const callsBeforePerm = attemptCount
+    forcePermanentError = true
+    await session.prompt('trigger non-retryable')
+    assert.equal(attemptCount - callsBeforePerm, 1)
+    assert.equal(events.some((e) => e.type === 'auto_retry_start'), false)
+    const finalAssistant = session.state.messages
+      .filter((m) => m.role === 'assistant')
+      .at(-1)
+    assert.equal(finalAssistant.stopReason, 'error')
+    assert.doesNotMatch(finalAssistant.errorMessage, /500|unterminated/)
+  } finally {
+    session?.dispose()
+    await runtime.dispose()
+    rmSync(agentDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  }
+})
+
+test('worker exit excludes stderr from decision/logs and failed model switch cools down target options.model', async (t) => {
+  // 1. AcpProcess exit with poisoned stderr (401/QUOTA_EXHAUSTED) stays TRANSPORT and logs no raw stderr.
+  const home = mkdtempSync(join(tmpdir(), 'pi-acp-stderr-'))
+  const warnings = []
+  let childExited
+  const runtime = new AntigravityRuntime({
+    config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false },
+    spawnAcp: () => {
+      const stdin = new PassThrough()
+      const stdout = new PassThrough()
+      childExited = Promise.withResolvers()
+      stdin.on('data', (chunk) => {
+        for (const line of chunk.toString('utf8').split('\n').filter(Boolean)) {
+          const msg = JSON.parse(line)
+          if (msg.method === 'initialize') {
+            stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1 } })}\n`)
+          } else if (msg.method === 'session/new') {
+            stdout.write(
+              `${JSON.stringify({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: {
+                  sessionId: 's-stderr',
+                  configOptions: [
+                    { id: 'model', type: 'select', currentValue: 'gemini-4-argon', options: [{ value: 'gemini-4-argon' }, { value: 'gemini-4-neon' }] },
+                  ],
+                },
+              })}\n`,
+            )
+          } else if (msg.method === 'session/prompt') {
+            queueMicrotask(() => childExited.resolve({ code: 1, signal: null }))
+          }
+        }
+      })
+      return {
+        stdin,
+        stdout,
+        exited: childExited.promise,
+        terminate() {},
+        stderrTail: () => '401 UNAUTHENTICATED QUOTA_EXHAUSTED SECRET_PROMPT_TEXT',
+      }
+    },
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+    log: { info() {}, warn(m) { warnings.push(m) } },
+    onModelsChanged() {},
+  })
+  try {
+    const exitRes = await result(runtime, context(user('hi')))
+    assert.equal(exitRes.message.stopReason, 'error')
+    assert.equal(isRetryableAssistantError(exitRes.message), true)
+    assert.doesNotMatch(exitRes.message.errorMessage, /401|QUOTA|SECRET_PROMPT_TEXT/)
+    assert.equal(warnings.some((w) => /SECRET_PROMPT_TEXT|UNAUTHENTICATED|QUOTA/.test(w)), false)
+  } finally {
+    await runtime.dispose()
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  }
+
+  // 2. Failed model switch (argon -> neon) applies retryDelay cooldown to target options.model (neon), not session.model (argon).
+  const home2 = mkdtempSync(join(tmpdir(), 'pi-switch-cool-'))
+  let nowMs = 1_000
+  const rt2 = new AntigravityRuntime({
+    config: { ...DEFAULT_CONFIG, command: fakeAgy, home: home2, requireDoorstop: false },
+    spawnAcp: spawnFakeAcp,
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+    monotonicNow: () => nowMs,
+    log: { info() {}, warn() {} },
+    onModelsChanged() {},
+  })
+  try {
+    // Turn 1 establishes session on gemini-4-argon.
+    for await (const _c of rt2.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-SWITCH-COOL',
+      messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    })) {}
+
+    // Switch to gemini-4-neon fails in setConfigOption with 429 retryDelay 60s.
+    const origSetConfig = AcpProcess.prototype.setConfigOption
+    const setConfigMock = t.mock.method(
+      AcpProcess.prototype,
+      'setConfigOption',
+      async function (sid, cfgId, val) {
+        if (cfgId === 'model' && val === 'gemini-4-neon') {
+          throw new JsonRpcRemoteError('session/set_config_option', {
+            code: -32000,
+            message: 'rate limit',
+            data: { code: 429, status: 'RESOURCE_EXHAUSTED', retryDelay: '60s' },
+          })
+        }
+        return origSetConfig.call(this, sid, cfgId, val)
+      },
+    )
+    try {
+      await assert.rejects(
+        () =>
+          (async () => {
+            for await (const _c of rt2.stream({
+              model: 'gemini-4-neon',
+              sessionId: 'S-SWITCH-COOL',
+              messages: [
+                { id: 'u1', role: 'user', content: [{ type: 'text', text: 'hi' }] },
+                { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [{ type: 'text', text: 'ok' }] },
+                { id: 'u2', role: 'user', content: [{ type: 'text', text: 'switch' }] },
+              ],
+            })) {}
+          })(),
+        (err) => err?.code === 'RATE_LIMIT',
+      )
+    } finally {
+      setConfigMock.mock.restore()
+    }
+
+    assert.equal(rt2.modelCooldownUntilMs.get('gemini-4-argon'), undefined)
+    assert.equal(rt2.modelCooldownUntilMs.get('gemini-4-neon'), nowMs + 60_000)
+
+    // Old session.model (gemini-4-argon) completes immediately without waiting for neon's 60s cooldown.
+    const argonChunks = []
+    for await (const c of rt2.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-SWITCH-OTHER',
+      messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'ok' }] }],
+    })) {
+      argonChunks.push(c)
+    }
+    assert.equal(argonChunks.at(-1)?.reason.kind, 'stop')
+
+    // Target options.model (gemini-4-neon) waits in its 60s cooldown until aborted by signal.
+    const ac = new AbortController()
+    const abortTimer = setTimeout(() => ac.abort(), 10)
+    const neonAborted = []
+    for await (const c of rt2.stream({
+      model: 'gemini-4-neon',
+      sessionId: 'S-SWITCH-COOL-TARGET',
+      signal: ac.signal,
+      messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'retry neon' }] }],
+    })) {
+      neonAborted.push(c)
+    }
+    clearTimeout(abortTimer)
+    assert.equal(neonAborted.at(-1)?.reason.kind, 'aborted')
+
+    // Once deterministic clock advances past 60s, gemini-4-neon succeeds immediately without sleeping.
+    nowMs += 60_001
+    const neonOk = []
+    for await (const c of rt2.stream({
+      model: 'gemini-4-neon',
+      sessionId: 'S-SWITCH-COOL-TARGET',
+      messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'retry neon' }] }],
+    })) {
+      neonOk.push(c)
+    }
+    assert.equal(neonOk.at(-1)?.reason.kind, 'stop')
+    assert.equal(rt2.modelCooldownUntilMs.get('gemini-4-neon'), undefined)
+  } finally {
+    await rt2.dispose()
+    rmSync(home2, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  }
 })

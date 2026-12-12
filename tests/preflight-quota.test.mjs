@@ -319,7 +319,7 @@ test('failed account discovery leaves quota usable, cleans startup, and attempts
   })
   runtime.preflight = {
     binary: 'fake',
-    version: '1.5.23',
+    version: '1.5.29',
     home,
     workspace: home,
     logFile: join(home, 'acp.log'),
@@ -397,10 +397,10 @@ test('binary discovery skips same-name directories and version error matches min
     /agy acp --login/,
   )
   assert.throws(
-    () => assertSupportedAgyVersion('1.5.22', binary),
-    /requires >= 1\.5\.23/,
+    () => assertSupportedAgyVersion('1.5.28', binary),
+    /requires >= 1\.5\.29/,
   )
-  assert.doesNotThrow(() => assertSupportedAgyVersion('1.5.23', binary))
+  assert.doesNotThrow(() => assertSupportedAgyVersion('1.5.29', binary))
 })
 
 test('quota reads without ACP startup, coalesces requests and preserves command errors', async (t) => {

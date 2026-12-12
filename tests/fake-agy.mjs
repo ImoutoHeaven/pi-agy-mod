@@ -816,7 +816,7 @@ async function handleLine(line) {
           },
           agentInfo: {
             name: 'fake-agy',
-            version: process.env.FAKE_AGY_VERSION ?? '1.5.23',
+            version: process.env.FAKE_AGY_VERSION ?? '1.5.29',
           },
         },
       })

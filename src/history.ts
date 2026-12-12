@@ -8,10 +8,11 @@
  * @module pi-agy-acp/history
  */
 
-import type {
-  ContentBlock,
-  GenerateOptions,
-  RequestMessage,
+import {
+  LlmError,
+  type ContentBlock,
+  type GenerateOptions,
+  type RequestMessage,
 } from './protocol.ts'
 import { CALL_TOOL_NAME } from './mcp-bridge.ts'
 
@@ -38,6 +39,13 @@ export function splitSystem(options: GenerateOptions): SplitRequest {
   let index = 0
   for (const message of options.messages) {
     if (message.role !== 'system') break
+    if (message.content.some((b) => b.type === 'image')) {
+      throw new LlmError(
+        'Leading system messages do not support image content.',
+        'INVALID_REQUEST',
+        { kind: 'invalid_image', disposition: 'permanent' },
+      )
+    }
     parts.push(textOf(message.content))
     index++
   }
@@ -79,54 +87,147 @@ export function bridgeSystemPrompt(
   return trimmed.length > 0 ? `${trimmed}\n\n${protocol}` : protocol
 }
 
-/** Render earlier conversation messages as transcript text. */
-export function renderTranscript(messages: readonly RequestMessage[]): string {
-  const lines: string[] = []
+function pushText(blocks: AcpPromptBlock[], text: string): void {
+  if (text.length === 0) return
+  const prev = blocks.at(-1)
+  if (prev?.type === 'text') prev.text += text
+  else blocks.push({ type: 'text', text })
+}
+
+function pushBlock(blocks: AcpPromptBlock[], block: AcpPromptBlock): void {
+  if (block.type === 'text') pushText(blocks, block.text)
+  else blocks.push({ type: 'image', data: block.data, mimeType: block.mimeType })
+}
+
+function appendMessageBlocks(
+  blocks: AcpPromptBlock[],
+  content: readonly ContentBlock[],
+): void {
+  let emitted = false
+  for (const block of content) {
+    if (block.type !== 'text' && block.type !== 'image') continue
+    if (emitted) pushText(blocks, '\n')
+    emitted = true
+    if (block.type === 'text') pushText(blocks, block.text)
+    else blocks.push({ type: 'image', data: block.data, mimeType: block.mimeType })
+  }
+}
+
+function renderTagged(
+  openTag: string,
+  closeTag: string,
+  content: readonly ContentBlock[],
+): AcpPromptBlock[] {
+  const blocks: AcpPromptBlock[] = []
+  pushText(blocks, `${openTag}\n`)
+  appendMessageBlocks(blocks, content)
+  pushText(blocks, `\n${closeTag}`)
+  return blocks
+}
+
+/** Render earlier conversation messages as ordered multimodal ACP prompt blocks. */
+export function renderTranscript(
+  messages: readonly RequestMessage[],
+): AcpPromptBlock[] {
+  const items: AcpPromptBlock[][] = []
   for (const message of messages) {
     switch (message.role) {
       case 'user':
-        lines.push(`<user>\n${renderBlocks(message.content)}\n</user>`)
+        items.push(renderTagged('<user>', '</user>', message.content))
         break
       case 'assistant': {
-        const text = renderBlocks(
-          message.content.filter(
-            (b) => b.type !== 'tool-call' && b.type !== 'reasoning',
-          ),
-        )
-        if (text.length > 0) lines.push(`<assistant>\n${text}\n</assistant>`)
+        let pendingBody: ContentBlock[] = []
+        const flushBody = () => {
+          const hasBody = pendingBody.some(
+            (b) =>
+              b.type === 'image' || (b.type === 'text' && b.text.length > 0),
+          )
+          if (hasBody) {
+            items.push(renderTagged('<assistant>', '</assistant>', pendingBody))
+          }
+          pendingBody = []
+        }
         for (const block of message.content) {
           if (block.type === 'tool-call') {
-            lines.push(
-              `<tool_call id="${block.id}" name="${block.name}">\n${block.arguments}\n</tool_call>`,
-            )
+            flushBody()
+            items.push([
+              {
+                type: 'text',
+                text: `<tool_call id="${block.id}" name="${block.name}">\n${block.arguments}\n</tool_call>`,
+              },
+            ])
+          } else if (block.type !== 'reasoning') {
+            pendingBody.push(block)
           }
         }
+        flushBody()
         break
       }
       case 'tool':
-        lines.push(
-          `<tool_result id="${message.toolCallId}"${message.isError === true ? ' error="true"' : ''}>\n${renderBlocks(message.content)}\n</tool_result>`,
+        items.push(
+          renderTagged(
+            `<tool_result id="${message.toolCallId}"${message.isError === true ? ' error="true"' : ''}>`,
+            '</tool_result>',
+            message.content,
+          ),
         )
         break
       case 'system':
-        lines.push(
-          `<system_update>\n${renderBlocks(message.content)}\n</system_update>`,
-        )
+        if (
+          message.content.some((b) => b.type === 'image') ||
+          textOf(message.content).trim().length > 0
+        ) {
+          items.push(
+            renderTagged('<system_update>', '</system_update>', message.content),
+          )
+        }
         break
       default:
         break
     }
   }
-  return lines.join('\n\n')
+  const blocks: AcpPromptBlock[] = []
+  for (let i = 0; i < items.length; i++) {
+    if (i > 0) pushText(blocks, '\n\n')
+    for (const block of items[i]!) pushBlock(blocks, block)
+  }
+  return blocks
 }
 
-function renderBlocks(content: readonly ContentBlock[]): string {
-  const parts: string[] = []
-  for (const block of content) {
-    if (block.type === 'text') parts.push(block.text)
-    else if (block.type === 'image') parts.push('[image]')
+/** Whether `messages` ends with an assistant tool-call batch matched 1:1 in order by trailing tool results. */
+export function endsWithCompleteToolGroup(
+  messages: readonly RequestMessage[],
+): boolean {
+  if (messages.length === 0 || messages[messages.length - 1]!.role !== 'tool') {
+    return false
   }
-  return parts.join('\n')
+  let i = messages.length - 1
+  const actualIds: string[] = []
+  while (i >= 0 && messages[i]!.role === 'tool') {
+    actualIds.push((messages[i] as Extract<RequestMessage, { role: 'tool' }>).toolCallId)
+    i--
+  }
+  actualIds.reverse()
+  if (i < 0 || messages[i]!.role !== 'assistant') return false
+  const assistant = messages[i] as Extract<
+    RequestMessage,
+    { role: 'assistant' }
+  >
+  const expectedIds: string[] = []
+  for (const block of assistant.content) {
+    if (block.type === 'tool-call') expectedIds.push(block.id)
+  }
+  if (
+    expectedIds.length === 0 ||
+    expectedIds.length !== actualIds.length ||
+    new Set(expectedIds).size !== expectedIds.length
+  ) {
+    return false
+  }
+  for (let k = 0; k < expectedIds.length; k++) {
+    if (expectedIds[k] !== actualIds[k]) return false
+  }
+  return true
 }
 
 function promptBlocks(content: readonly ContentBlock[]): AcpPromptBlock[] {
@@ -147,20 +248,28 @@ export function replayPrompt(
   input: readonly RequestMessage[],
 ): AcpPromptBlock[] {
   const blocks: AcpPromptBlock[] = []
+  const inputBlocks = inputPrompt(input)
+  const continueAfterTools =
+    input.length === 0 && endsWithCompleteToolGroup(history)
   if (history.length > 0) {
     const transcript = renderTranscript(history)
     if (transcript.length > 0) {
-      blocks.push({
-        type: 'text',
-        text: `<conversation_history>\n${transcript}\n</conversation_history>\n\n`,
-      })
+      const hasTrailing = inputBlocks.length > 0 || continueAfterTools
+      pushText(blocks, '<conversation_history>\n')
+      for (const block of transcript) pushBlock(blocks, block)
+      pushText(
+        blocks,
+        hasTrailing
+          ? '\n</conversation_history>\n\n'
+          : '\n</conversation_history>',
+      )
     }
   }
-  blocks.push(
-    ...(input.length > 0
-      ? inputPrompt(input)
-      : [{ type: 'text' as const, text: EMPTY_INPUT_CONTINUATION }]),
-  )
+  if (inputBlocks.length > 0) {
+    blocks.push(...inputBlocks)
+  } else if (continueAfterTools) {
+    blocks.push({ type: 'text', text: EMPTY_INPUT_CONTINUATION })
+  }
   return blocks
 }
 
@@ -171,11 +280,7 @@ export function inputPrompt(
   const blocks: AcpPromptBlock[] = []
   for (const message of input) {
     if (message.role === 'user') blocks.push(...promptBlocks(message.content))
-    else {
-      const text = renderTranscript([message])
-      if (text.length > 0) blocks.push({ type: 'text', text })
-    }
+    else blocks.push(...renderTranscript([message]))
   }
-  if (blocks.length === 0) blocks.push({ type: 'text', text: 'Continue.' })
   return blocks
 }

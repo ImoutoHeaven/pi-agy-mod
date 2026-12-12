@@ -395,7 +395,7 @@ test('runtime warns instead of failing openSession when OAuth token sync fails',
       requireDoorstop: false,
     },
     spawnAcp: (argv, cwd) => spawnAcp([process.execPath, ...argv], cwd),
-    runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
     log: {
       info() {},
       warn(msg) {
@@ -892,7 +892,7 @@ extension(
   },
   {
     requireDoorstop: false,
-    runCommand: async () => ({ code: 0, stdout: '1.5.23', stderr: '' }),
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
     spawnAcp: () => {
       const stdin = new PassThrough()
       const stdout = new PassThrough()
@@ -1152,7 +1152,7 @@ test('runPreflight configures per-PID acp.<pid>.log and util exports isProcessAl
       argvSeen.push(argv)
       return spawnAcp([process.execPath, ...argv], cwd)
     },
-    runCommand: async () => ({ code: 0, stdout: '1.5.25', stderr: '' }),
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
     log: { info() {}, warn() {} },
     onModelsChanged() {},
   })
