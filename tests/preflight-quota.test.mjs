@@ -17,6 +17,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, delimiter } from 'node:path'
+import { addCleanup, isolateEnv, makeTempDir } from './helpers/temp.mjs'
 import { DatabaseSync } from 'node:sqlite'
 import {
   resolveAgyBinary,
@@ -69,21 +70,12 @@ function restoreEnv(key, value) {
 }
 
 function isolateHome(t) {
-  const root = mkdtempSync(join(tmpdir(), 'pi-account-'))
-  const previous = process.env.PI_AGY_HOME
-  const prevDisplay = process.env.PI_AGY_QUOTA_DISPLAY
-  const prevCliHome = process.env.ANTIGRAVITY_CLI_HOME
-  const prevAgyHome = process.env.AGY_HOME
-  process.env.PI_AGY_HOME = root
-  delete process.env.PI_AGY_QUOTA_DISPLAY
-  delete process.env.ANTIGRAVITY_CLI_HOME
-  delete process.env.AGY_HOME
-  t.after(() => {
-    restoreEnv('PI_AGY_HOME', previous)
-    restoreEnv('PI_AGY_QUOTA_DISPLAY', prevDisplay)
-    restoreEnv('ANTIGRAVITY_CLI_HOME', prevCliHome)
-    restoreEnv('AGY_HOME', prevAgyHome)
-    rmSync(root, { recursive: true, force: true })
+  const root = makeTempDir(t, 'pi-account-')
+  isolateEnv(t, {
+    PI_AGY_HOME: root,
+    PI_AGY_QUOTA_DISPLAY: undefined,
+    ANTIGRAVITY_CLI_HOME: undefined,
+    AGY_HOME: undefined,
   })
   return root
 }
@@ -2346,8 +2338,7 @@ test('prepareHome reaps dead-PID logs and live markers even with live sibling PI
 
 test('collectHomeLogCandidates and accountInfo discover per-PID logs safely without following symlinks', (t) => {
   const home = isolateHome(t)
-  const outside = mkdtempSync(join(tmpdir(), 'pi-log-outside-'))
-  t.after(() => rmSync(outside, { recursive: true, force: true }))
+  const outside = makeTempDir(t, 'pi-log-outside-')
   const outsideAgy = join(outside, 'agy')
   mkdirSync(outsideAgy, { recursive: true })
   writeFileSync(
@@ -2393,7 +2384,7 @@ test('collectHomeLogCandidates and accountInfo discover per-PID logs safely with
     log: { info() {}, warn() {} },
     onModelsChanged() {},
   })
-  t.after(() => rt.dispose())
+  addCleanup(t, () => rt.dispose())
   assert.equal(rt.status().account?.email, 'current-pid@example.com')
 
   // Remove current PID log -> newest sibling wins, and escaped agy/ junction is never read.

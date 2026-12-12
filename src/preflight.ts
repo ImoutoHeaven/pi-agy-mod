@@ -33,7 +33,7 @@ import {
   pruneDeadLiveMarkers,
   pruneStaleSessionArtifacts,
   removeArtifacts,
-} from './session-db.ts'
+} from './session-artifacts.ts'
 import {
   atomicWriteFile,
   ensureRealDirectory,
@@ -412,6 +412,8 @@ export interface PrepareHomeOptions {
         readonly maxAgeMs: number
         readonly preserveIds?: ReadonlySet<string>
       }
+  /** Optional in-process owner identifier sharing `<home>/pids/<pid>`. */
+  ownerId?: string
 }
 
 /**
@@ -455,9 +457,14 @@ export function prepareHome(
   removeArtifacts(pluginsRoot, ['pi-bridge'])
   const appData = ensureRealDirectory(home, ['agy'])
   const pidsDir = ensureRealDirectory(home, ['pids'])
-  registerHomePid(home)
+  const hasOtherOwner = hasOtherHomePidOwner(home, options.ownerId)
+  registerHomePid(home, options.ownerId)
   const cleanMode = options.cleanArtifacts ?? true
-  if (cleanMode !== false && !hasOtherLiveHomePids(pidsDir)) {
+  if (
+    cleanMode !== false &&
+    !hasOtherOwner &&
+    !hasOtherLiveHomePids(pidsDir)
+  ) {
     if (typeof cleanMode === 'object') {
       pruneStaleSessionArtifacts(
         home,
@@ -572,18 +579,52 @@ export const REQUIRED_DOORSTOP_MODS = [
   'no-tool-summary.json',
 ] as const
 
-/** Register the current process under `<home>/pids/<pid>` so sibling processes do not wipe live artifacts. */
-export function registerHomePid(home: string): void {
+const DEFAULT_HOME_PID_OWNER = Symbol('defaultHomePidOwner')
+const activeHomePidOwners = new Map<string, Set<string | symbol>>()
+
+function homePidRegistryKey(home: string): string {
+  let resolved: string
+  try {
+    resolved = realpathSync(home)
+  } catch {
+    resolved = resolve(home)
+  }
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+function hasOtherHomePidOwner(home: string, ownerId?: string): boolean {
+  const owners = activeHomePidOwners.get(homePidRegistryKey(home))
+  if (owners === undefined || owners.size === 0) return false
+  const self = ownerId ?? DEFAULT_HOME_PID_OWNER
+  return owners.size > 1 || !owners.has(self)
+}
+
+/** Register the current process (and optional in-process owner) under `<home>/pids/<pid>` so sibling owners do not wipe live artifacts. */
+export function registerHomePid(home: string, ownerId?: string): void {
   try {
     const pidsDir = ensureRealDirectory(home, ['pids'])
     writeIfChanged(join(pidsDir, String(process.pid)), `${process.pid}\n`)
+    const key = homePidRegistryKey(home)
+    let owners = activeHomePidOwners.get(key)
+    if (owners === undefined) {
+      owners = new Set()
+      activeHomePidOwners.set(key, owners)
+    }
+    owners.add(ownerId ?? DEFAULT_HOME_PID_OWNER)
   } catch {
     // Best-effort process registration.
   }
 }
 
-/** Remove the current process's PID marker from `<home>/pids/<pid>`. */
-export function unregisterHomePid(home: string): void {
+/** Remove `ownerId`'s claim on `<home>/pids/<pid>`, unlinking the marker only once no in-process owner remains for `home`. */
+export function unregisterHomePid(home: string, ownerId?: string): void {
+  const key = homePidRegistryKey(home)
+  const owners = activeHomePidOwners.get(key)
+  if (owners !== undefined) {
+    owners.delete(ownerId ?? DEFAULT_HOME_PID_OWNER)
+    if (owners.size > 0) return
+    activeHomePidOwners.delete(key)
+  }
   try {
     const homeStat = lstatOrMissing(home)
     if (

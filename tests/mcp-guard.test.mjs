@@ -1,9 +1,8 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { getEventListeners, once } from 'node:events'
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync } from 'node:fs'
 import { request } from 'node:http'
-import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { PassThrough, Writable } from 'node:stream'
@@ -15,6 +14,7 @@ import { isValidBridgeTools, toBridgeTools } from '../src/mcp-bridge.ts'
 import { streamPi } from '../src/pi-stream.ts'
 import { AntigravityRuntime } from '../src/runtime.ts'
 import { deferred } from '../src/util.ts'
+import { addCleanup, makeTempDir } from './helpers/temp.mjs'
 
 const fakeAgy = join(dirname(fileURLToPath(import.meta.url)), 'fake-agy.mjs')
 
@@ -82,8 +82,7 @@ function encodeExecMeta(stepIdx) {
 }
 
 function createScriptedRuntime(t, onPrompt, configOverrides = {}) {
-  const home = mkdtempSync(join(tmpdir(), 'pi-mcp-guard-'))
-  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const home = makeTempDir(t, 'pi-mcp-guard-')
   let sessionCount = 0
   let currentMcp
   const convDir = join(home, 'agy', 'conversations')
@@ -213,7 +212,7 @@ function createScriptedRuntime(t, onPrompt, configOverrides = {}) {
     log: { info() {}, warn() {} },
     onModelsChanged() {},
   })
-  t.after(() => runtime.dispose())
+  addCleanup(t, () => runtime.dispose())
   return runtime
 }
 
@@ -937,8 +936,7 @@ test('reserved tool name call_tool is rejected before session open and nested ca
   )
 
   let spawnCalls = 0
-  const home = mkdtempSync(join(tmpdir(), 'pi-reserved-tool-'))
-  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const home = makeTempDir(t, 'pi-reserved-tool-')
   const runtimeNoOpen = new AntigravityRuntime({
     config: { ...DEFAULT_CONFIG, home, command: fakeAgy, requireDoorstop: false },
     spawnAcp: () => {
@@ -949,9 +947,7 @@ test('reserved tool name call_tool is rejected before session open and nested ca
     log: { info: () => {}, warn: () => {} },
     onModelsChanged: () => {},
   })
-  t.after(async () => {
-    await runtimeNoOpen.dispose()
-  })
+  addCleanup(t, () => runtimeNoOpen.dispose())
   await assert.rejects(
     async () => {
       for await (const _chunk of runtimeNoOpen.stream({

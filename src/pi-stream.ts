@@ -2,20 +2,17 @@ import {
   createAssistantMessageEventStream,
   calculateCost,
   getCurrentTools,
-  getSystemMessageText,
-  renderSystemMessageUpdate,
   ToolCallArgumentsStream,
 } from '@earendil-works/pi-ai'
 import type {
   AssistantMessage,
-  Message,
   Model,
   Api,
   SimpleStreamOptions,
   TranscriptContext,
 } from '@earendil-works/pi-ai'
+import { requestMessages } from './pi-messages.ts'
 import type {
-  ContentBlock,
   FailureDisposition,
   FailureKind,
   GenerateOptions,
@@ -25,72 +22,10 @@ import type {
   ToolSchema,
 } from './protocol.ts'
 import { LlmError } from './protocol.ts'
-import { mapError } from './runtime.ts'
-import { digest, isRecord } from './util.ts'
+import { mapError } from './runtime-errors.ts'
+import { isRecord } from './util.ts'
 
-export function requestMessages(messages: Message[]): RequestMessage[] {
-  let leadingSystem = true
-  return messages.flatMap<RequestMessage>((message) => {
-    if (message.role === 'system') {
-      const text = leadingSystem
-        ? getSystemMessageText(message)
-        : renderSystemMessageUpdate(message)
-      if (!leadingSystem && text.trim().length === 0) return []
-      const content: ContentBlock[] = [{ type: 'text', text }]
-      return {
-        id: digest({ role: 'system', content }),
-        role: 'system',
-        content,
-      }
-    }
-    leadingSystem = false
-    const content: ContentBlock[] =
-      typeof message.content === 'string'
-        ? [{ type: 'text', text: message.content }]
-        : message.content.map((block) => {
-            switch (block.type) {
-              case 'thinking':
-                return { type: 'reasoning', text: block.thinking }
-              case 'toolCall':
-                return {
-                  type: 'tool-call',
-                  id: block.id,
-                  name: block.name,
-                  arguments: JSON.stringify(block.arguments),
-                }
-              default:
-                return { ...block }
-            }
-          })
-    if (message.role === 'toolResult') {
-      return {
-        id: digest({
-          role: 'tool',
-          toolCallId: message.toolCallId,
-          isError: message.isError,
-          content,
-        }),
-        role: 'tool',
-        toolCallId: message.toolCallId,
-        isError: message.isError,
-        content,
-      }
-    }
-    if (message.role === 'assistant') {
-      return {
-        id: digest({ role: 'assistant', content }),
-        role: 'assistant',
-        source: { kind: 'model', provider: message.provider },
-        content,
-      }
-    }
-    return {
-      id: digest({ role: 'user', content }),
-      role: 'user',
-      content,
-    }
-  })
-}
+export { requestMessages }
 
 function clonePayloadMessages(
   messages: readonly RequestMessage[],

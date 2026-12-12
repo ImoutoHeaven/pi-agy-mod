@@ -4,7 +4,6 @@ import { spawn, spawnSync } from 'node:child_process'
 import {
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readFileSync,
   rmSync,
   statSync,
@@ -12,7 +11,6 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
@@ -54,13 +52,27 @@ import {
   decodeUserInput,
   extractVerifiedToolStep,
 } from '../src/trajectory-proof.ts'
+import { makeTempDir } from './helpers/temp.mjs'
+import {
+  CREATE_STEPS_1529,
+  makeErrorDetailsPayload,
+  makeErrorMessagePayload,
+  makeExecutorMetadata,
+  makeGenMetadataWithRefs as _makeGenMetadataWithRefs,
+  makeGenericToolCallOnly,
+  makeGenericToolDonePayload,
+  makeMcpToolStepPayload,
+  makePlannerPayload,
+  makeStepOuter,
+  makeUserInputPayload,
+  openSessionDb,
+  pbBytesField,
+  pbStringField,
+  pbVarintField,
+} from './helpers/proto-db.mjs'
 
 function makeTempHome(t) {
-  const root = mkdtempSync(join(tmpdir(), 'pi-session-db-'))
-  t.after(() =>
-    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
-  )
-  return root
+  return makeTempDir(t, 'pi-session-db-')
 }
 
 function pbField(tagByte, payload) {
@@ -403,189 +415,8 @@ test('classifyStepErrorPayload classifies hidden 400 context overflow, 401/UNAUT
   )
 })
 
-function pbVarint(n) {
-  const out = []
-  let v = BigInt(n)
-  while (v >= 0x80n) {
-    out.push(Number((v & 0x7fn) | 0x80n))
-    v >>= 7n
-  }
-  out.push(Number(v))
-  return Uint8Array.from(out)
-}
-
-function pbVarintField(fieldNum, n) {
-  return Buffer.concat([pbVarint((fieldNum << 3) | 0), pbVarint(n)])
-}
-
-function pbBytesField(fieldNum, bytes) {
-  return Buffer.concat([pbVarint((fieldNum << 3) | 2), pbVarint(bytes.length), bytes])
-}
-
-function pbStringField(fieldNum, str) {
-  return pbBytesField(fieldNum, Buffer.from(str, 'utf8'))
-}
-
-const CREATE_STEPS_1529 = `
-  CREATE TABLE steps (
-    idx integer PRIMARY KEY,
-    step_type integer NOT NULL,
-    status integer NOT NULL DEFAULT 3,
-    has_subtrajectory integer NOT NULL DEFAULT 0,
-    metadata blob,
-    error_details blob,
-    task_details blob,
-    step_payload blob
-  );
-`
-
-function makePlannerPayload(response, stopReason = 2, toolCalls = []) {
-  const parts = []
-  if (response !== undefined) parts.push(pbStringField(1, response))
-  for (const tc of toolCalls) {
-    const tcParts = []
-    if (tc.id) tcParts.push(pbStringField(1, tc.id))
-    if (tc.name) tcParts.push(pbStringField(2, tc.name))
-    if (tc.argumentsJson) tcParts.push(pbStringField(3, tc.argumentsJson))
-    parts.push(pbBytesField(7, Buffer.concat(tcParts)))
-  }
-  if (stopReason !== undefined) parts.push(pbVarintField(12, stopReason))
-  return Buffer.concat(parts)
-}
-
-function makeUserInputPayload(query, images = [], media = []) {
-  const parts = []
-  if (query !== undefined) parts.push(pbStringField(1, query))
-  for (const img of images) {
-    const imgParts = []
-    if (img.data !== undefined) imgParts.push(pbStringField(1, img.data))
-    if (img.mimeType !== undefined) imgParts.push(pbStringField(2, img.mimeType))
-    if (img.uri !== undefined) imgParts.push(pbStringField(4, img.uri))
-    parts.push(pbBytesField(5, Buffer.concat(imgParts)))
-  }
-  for (const m of media) {
-    const mParts = []
-    if (m.mimeType !== undefined) mParts.push(pbStringField(1, m.mimeType))
-    if (m.inlineData !== undefined) mParts.push(pbBytesField(2, m.inlineData))
-    if (m.blobref !== undefined) mParts.push(pbBytesField(3, m.blobref))
-    if (m.uri !== undefined) mParts.push(pbStringField(5, m.uri))
-    parts.push(pbBytesField(9, Buffer.concat(mParts)))
-  }
-  return Buffer.concat(parts)
-}
-
-function makeErrorDetailsPayload({ fullError, modelErrorMessage, rpcErrorDetails = [], isBenign = false }) {
-  const parts = []
-  if (fullError !== undefined) parts.push(pbStringField(3, fullError))
-  if (isBenign) parts.push(pbVarintField(4, 1))
-  if (modelErrorMessage !== undefined) parts.push(pbStringField(9, modelErrorMessage))
-  for (const r of rpcErrorDetails) parts.push(pbStringField(10, r))
-  return Buffer.concat(parts)
-}
-
-function makeErrorMessagePayload(detailsBuf) {
-  return pbBytesField(3, detailsBuf)
-}
-
-function makeGenericToolCallOnly(callId, name, serverName = 'host') {
-  const mcpCall = Buffer.concat([
-    pbStringField(1, name),
-    pbStringField(2, serverName),
-  ])
-  return pbBytesField(3, Buffer.concat([pbStringField(1, callId), pbBytesField(6, mcpCall)]))
-}
-
-function makeGenericToolDonePayload({
-  callId,
-  resultCallId = callId,
-  name,
-  serverName = 'host',
-  resultText = 'ok',
-  isError = false,
-  useFunctionResult = false,
-  errorText,
-  images = [],
-}) {
-  const callBuf = makeGenericToolCallOnly(callId, name, serverName)
-  let valBuf
-  if (images.length > 0) {
-    const contentParts = []
-    if (resultText) contentParts.push(pbBytesField(10, pbStringField(3, resultText)))
-    for (const img of images) {
-      const ip = []
-      if (img.bytes) ip.push(pbBytesField(2, img.bytes))
-      if (img.mimeType) ip.push(pbStringField(8, img.mimeType))
-      contentParts.push(pbBytesField(11, Buffer.concat(ip)))
-    }
-    valBuf = pbBytesField(7, Buffer.concat(contentParts))
-  } else {
-    valBuf = pbStringField(3, resultText)
-  }
-  const trParts = [pbStringField(1, resultCallId)]
-  if (useFunctionResult) {
-    trParts.push(
-      pbBytesField(
-        3,
-        Buffer.concat([
-          pbStringField(2, name),
-          pbVarintField(3, isError ? 1 : 0),
-          pbBytesField(7, valBuf),
-        ]),
-      ),
-    )
-  } else {
-    trParts.push(
-      pbBytesField(
-        7,
-        Buffer.concat([
-          pbStringField(1, name),
-          pbStringField(2, serverName),
-          pbBytesField(7, valBuf),
-        ]),
-      ),
-    )
-  }
-  if (errorText !== undefined) trParts.push(pbStringField(20, errorText))
-  return Buffer.concat([pbBytesField(2, pbBytesField(9, Buffer.concat(trParts))), callBuf])
-}
-
-function makeMcpToolStepPayload({ serverName = 'host', id, name, argumentsJson = '{}', resultString = 'ok', userRejected = false }) {
-  const tc = Buffer.concat([
-    pbStringField(1, id),
-    pbStringField(2, name),
-    pbStringField(3, argumentsJson),
-  ])
-  const parts = [pbStringField(1, serverName), pbBytesField(2, tc), pbStringField(3, resultString)]
-  if (userRejected) parts.push(pbVarintField(7, 1))
-  return Buffer.concat(parts)
-}
-
-function makeStepOuter(stepType, status, oneofField, innerBuf) {
-  return Buffer.concat([
-    pbVarintField(1, stepType),
-    pbVarintField(4, status),
-    pbBytesField(oneofField, innerBuf),
-  ])
-}
-
 function makeGenMetadataWithRefs(stepIndices, packed = true, execId = 'exec-1') {
-  const parts = [BLOB_512K.subarray(0)] // starts with field 1 chatModel
-  if (stepIndices.length > 0) {
-    if (packed) {
-      parts.push(pbBytesField(2, Buffer.concat(stepIndices.map((i) => pbVarint(i)))))
-    } else {
-      for (const i of stepIndices) parts.push(pbVarintField(2, i))
-    }
-  }
-  if (execId) parts.push(pbStringField(4, execId))
-  return Buffer.concat(parts)
-}
-
-function makeExecutorMetadata(lastStepIdx, execId = 'exec-1') {
-  const parts = [pbVarintField(1, 4)]
-  if (lastStepIdx >= 0) parts.push(pbVarintField(3, lastStepIdx))
-  if (execId) parts.push(pbStringField(9, execId))
-  return Buffer.concat(parts)
+  return _makeGenMetadataWithRefs(stepIndices, packed, execId, BLOB_512K.subarray(0))
 }
 
 test('readSessionCursors and readSessionTurnData handle missing DBs, idx=0 steps, BLOB/TEXT payloads, and stamp gating', (t) => {
@@ -600,21 +431,7 @@ test('readSessionCursors and readSessionTurnData handle missing DBs, idx=0 steps
     undefined,
   )
 
-  const convDir = join(home, 'agy', 'conversations')
-  mkdirSync(convDir, { recursive: true })
-  const dbPath = join(convDir, 'sess-1.db')
-  const db = new DatabaseSync(dbPath)
-  t.after(() => {
-    try {
-      db.close()
-    } catch {}
-  })
-  db.exec(`
-    PRAGMA journal_mode=WAL;
-    CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
-    CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
-    ${CREATE_STEPS_1529}
-  `)
+  const { db, dbPath, convDir } = openSessionDb(home, 'sess-1', { t, wal: true })
 
   // Empty tables yield initial cursors (nextMetaIdx = 0, lastStepIdx = -1, lastExecMetaIdx = -1).
   assert.deepEqual(readSessionCursors(home, 'sess-1'), {
@@ -705,15 +522,10 @@ test('readSessionCursors and readSessionTurnData handle missing DBs, idx=0 steps
 
 test('readSessionTurnData bounds gen_metadata scan with LIMIT and resolves dual floors in one pass', (t) => {
   const home = makeTempHome(t)
-  const convDir = join(home, 'agy', 'conversations')
-  mkdirSync(convDir, { recursive: true })
-  const db = new DatabaseSync(join(convDir, 'bounded.db'))
-  t.after(() => {
-    try {
-      db.close()
-    } catch {}
+  const { db } = openSessionDb(home, 'bounded', {
+    t,
+    schemaSql: 'CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);',
   })
-  db.exec('CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);')
   const insert = db.prepare('INSERT INTO gen_metadata (idx, data) VALUES (?, ?)')
 
   // Row 1 holds maxContextTokens; rows 2..70 are unrelated; row 70 is outside default 64-row lookback from row 1.
@@ -1046,15 +858,38 @@ test('touchSessionDb refreshes mtime, pruneStaleSessionArtifacts honors preserve
   assert.equal(touchSessionDb(home, 'reused-1', new Date(Number.NaN)), false)
   assert.equal(touchSessionDb(home, 'reused-1', new Date(nowMs)), true)
 
+  const caseDb = join(convDir, 'Pinned-Case.db')
+  const caseSidecar = join(convDir, 'pinned-case.tools.json')
+  const orphanAged = join(convDir, 'orphan-aged.tools.json')
+  const orphanPreserved = join(convDir, 'Orphan-Keep.tools.json')
+  writeFileSync(caseDb, 'pinned-case')
+  writeFileSync(caseSidecar, '[]')
+  writeFileSync(orphanAged, '[]')
+  writeFileSync(orphanPreserved, '[]')
+  utimesSync(caseDb, tenDaysAgo, tenDaysAgo)
+  utimesSync(caseSidecar, tenDaysAgo, tenDaysAgo)
+  utimesSync(orphanAged, tenDaysAgo, tenDaysAgo)
+  utimesSync(orphanPreserved, tenDaysAgo, tenDaysAgo)
+
   pruneStaleSessionArtifacts(
     home,
     7 * 24 * 60 * 60 * 1000,
     nowMs,
-    new Set(['pinned-1']),
+    new Set(['pinned-1', 'pinned-case', 'orphan-keep']),
   )
   assert.equal(existsSync(dbPath), true, 'touched DB must survive stale pruning')
   assert.equal(existsSync(preservedDb), true, 'preserveIds DB must survive stale pruning')
   assert.equal(existsSync(expiredDb), false, 'unpreserved aged DB must be pruned')
+  assert.equal(existsSync(orphanAged), false, 'unpreserved aged orphan sidecar must be pruned')
+  if (process.platform === 'win32') {
+    assert.equal(existsSync(caseDb), true, 'Windows case-mismatched preserveIds DB must survive')
+    assert.equal(existsSync(caseSidecar), true, 'Windows case-mismatched companion sidecar must survive')
+    assert.equal(existsSync(orphanPreserved), true, 'Windows case-mismatched orphan sidecar in preserveIds must survive')
+  } else {
+    assert.equal(existsSync(caseDb), false, 'POSIX preserves case-sensitive preserveIds DB pruning')
+    assert.equal(existsSync(caseSidecar), false, 'POSIX preserves case-sensitive companion sidecar pruning')
+    assert.equal(existsSync(orphanPreserved), false, 'POSIX preserves case-sensitive orphan sidecar pruning')
+  }
 
   // Reject junctioned/symlinked conversations directory unconditionally (works on unprivileged Windows).
   const junctionHome = makeTempHome(t)
@@ -1379,15 +1214,9 @@ test('classifyStepErrorPayload classifies network/transport errors, native trunc
 test('resolveStepRollbackCursors preserves completed MCP_TOOL steps and fails closed on missing/invalid DB', (t) => {
   const home = makeTempHome(t)
   const convDir = join(home, 'agy', 'conversations')
-  mkdirSync(convDir, { recursive: true })
-  const metaTables = `
-    CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
-    CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
-  `
 
   // Case 1: in-place MCP_TOOL at idx=2, failed PLANNER_RESPONSE at idx=3, ERROR_MESSAGE at idx=4.
-  const db1 = new DatabaseSync(join(convDir, 'rb-1.db'))
-  db1.exec(CREATE_STEPS_1529 + metaTables)
+  const { db: db1 } = openSessionDb(home, ('rb-1.db').replace(/\.db$/, ''), { t })
   db1.prepare('INSERT INTO gen_metadata (idx, data) VALUES (0, ?)').run(makeGenMetadataWithRefs([0, 1, 2]))
   db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 14, 3, ?), (1, 15, 3, ?), (2, 132, 3, ?), (3, 15, 8, ?), (4, 17, 7, ?)').run(
     makeUserInputPayload('u'),
@@ -1403,8 +1232,7 @@ test('resolveStepRollbackCursors preserves completed MCP_TOOL steps and fails cl
   )
 
   // Case 2: parallel/appended MCP_TOOL at idx=3 after baseline=2, then failed PLANNER_RESPONSE at idx=4.
-  const db2 = new DatabaseSync(join(convDir, 'rb-2.db'))
-  db2.exec(CREATE_STEPS_1529 + metaTables)
+  const { db: db2 } = openSessionDb(home, ('rb-2.db').replace(/\.db$/, ''), { t })
   db2.prepare('INSERT INTO gen_metadata (idx, data) VALUES (0, ?), (1, ?)').run(BLOB_512K, BLOB_512K)
   db2.prepare('INSERT INTO executor_metadata (idx, data) VALUES (0, ?)').run(makeExecutorMetadata(2))
   db2.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 14, 3, ?), (1, 15, 3, ?), (2, 132, 3, ?), (3, 132, 3, ?), (4, 15, 8, ?)').run(
@@ -1421,8 +1249,7 @@ test('resolveStepRollbackCursors preserves completed MCP_TOOL steps and fails cl
   )
 
   // Case 3: no 15/17 after baseline, preserves appended DONE MCP_TOOL idx=3, stops before incomplete idx=4 (status=9 WAITING).
-  const db3 = new DatabaseSync(join(convDir, 'rb-3.db'))
-  db3.exec(CREATE_STEPS_1529 + metaTables)
+  const { db: db3 } = openSessionDb(home, ('rb-3.db').replace(/\.db$/, ''), { t })
   db3.prepare('INSERT INTO gen_metadata (idx, data) VALUES (0, ?)').run(BLOB_512K)
   db3.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 14, 3, ?), (1, 15, 3, ?), (2, 132, 3, ?), (3, 132, 3, ?), (4, 132, 9, ?)').run(
     makeUserInputPayload('u'),
@@ -1729,16 +1556,7 @@ test('classifyFailure unifies RPC code/data, priority over wrapper transient wor
 
 test('readSessionTurnData keeps 17 error across auxiliary rows and incomplete/truncated/corrupt 15, clearing only on verified DONE 15', (t) => {
   const home = makeTempHome(t)
-  const convDir = join(home, 'agy', 'conversations')
-  mkdirSync(convDir, { recursive: true })
-  const db = new DatabaseSync(join(convDir, 'aux-17.db'))
-  t.after(() => { try { db.close() } catch {} })
-  db.exec(`
-    PRAGMA journal_mode=WAL;
-    CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
-    CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
-    ${CREATE_STEPS_1529}
-  `)
+  const { db, convDir } = openSessionDb(home, 'aux-17', { t, wal: true })
 
   const errDet = makeErrorDetailsPayload({
     fullError: 'UNAVAILABLE (code 503): Service temporarily unavailable',
@@ -1825,17 +1643,7 @@ test('readSessionTurnData keeps 17 error across auxiliary rows and incomplete/tr
 
 test('computeSessionTrajectoryDigests, reference validation, and strict atomic truncateSessionDb', (t) => {
   const home = makeTempHome(t)
-  const convDir = join(home, 'agy', 'conversations')
-  mkdirSync(convDir, { recursive: true })
-  const dbPath = join(convDir, 'traj-1.db')
-  const db = new DatabaseSync(dbPath)
-  t.after(() => { try { db.close() } catch {} })
-  db.exec(`
-    PRAGMA journal_mode=WAL;
-    ${CREATE_STEPS_1529}
-    CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
-    CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
-  `)
+  const { db, dbPath, convDir } = openSessionDb(home, 'traj-1', { t, wal: true })
   db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 14, 3, ?), (1, 15, 3, ?), (2, 14, 3, ?), (3, 15, 3, ?)').run(
     makeUserInputPayload('u1'),
     makePlannerPayload('a1', 2),
@@ -1940,11 +1748,7 @@ test('computeSessionTrajectoryDigests, reference validation, and strict atomic t
 
 test('verifyDurableTurnProof and verifyToolBatchInTrajectory prove inputs, exact images, answers, and in-place tool updates', (t) => {
   const home = makeTempHome(t)
-  const convDir = join(home, 'agy', 'conversations')
-  mkdirSync(convDir, { recursive: true })
-  const db = new DatabaseSync(join(convDir, 'proof-1.db'))
-  t.after(() => { try { db.close() } catch {} })
-  db.exec(`PRAGMA journal_mode=WAL; ${CREATE_STEPS_1529}`)
+  const { db } = openSessionDb(home, 'proof-1', { t, schemaSql: CREATE_STEPS_1529, wal: true })
 
   const imgBytes = Buffer.from('png-exact-bytes-1234', 'utf8')
   const imgB64 = imgBytes.toString('base64')
@@ -2196,16 +2000,9 @@ test('fake-agy realistic 1.5.29 step model writes in-place tool updates, outer f
 test('regression: contradictory proofs, execution_id mismatches, step ordering, mixed media ambiguity, missing/shorter DBs, post-delete trigger, and multi-target isolation', (t) => {
   const home = makeTempHome(t)
   const convDir = join(home, 'agy', 'conversations')
-  mkdirSync(convDir, { recursive: true })
-  const metaTables = `
-    CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
-    CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
-  `
 
   // 1. Contradictory tool step metadata/topCall/resCall/resTool, 38 resultUri alone, malformed args, outerErrorBytes.
-  const db1 = new DatabaseSync(join(convDir, 'contra.db'))
-  t.after(() => { try { db1.close() } catch {} })
-  db1.exec(CREATE_STEPS_1529 + metaTables)
+  const { db: db1 } = openSessionDb(home, ('contra.db').replace(/\.db$/, ''), { t })
   const badMeta = pbBytesField(
     4,
     Buffer.concat([pbStringField(1, 'tc-meta'), pbStringField(2, 'read'), pbStringField(3, '{"a":1}')]),
@@ -2263,9 +2060,7 @@ test('regression: contradictory proofs, execution_id mismatches, step ordering, 
   db1.close()
 
   // 2. Incompatible execution_id or intervening UserInput prevents 15 from clearing 17; missing tables & shorter cursor fail closed.
-  const db2 = new DatabaseSync(join(convDir, 'exec-id.db'))
-  t.after(() => { try { db2.close() } catch {} })
-  db2.exec(CREATE_STEPS_1529 + metaTables)
+  const { db: db2 } = openSessionDb(home, ('exec-id.db').replace(/\.db$/, ''), { t })
   const errDet = makeErrorDetailsPayload({ fullError: 'UNAVAILABLE (code 503): down' })
   db2.prepare('INSERT INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (0, 17, 7, ?, ?, ?)').run(
     pbStringField(12, 'exec-1'),
@@ -2306,9 +2101,7 @@ test('regression: contradictory proofs, execution_id mismatches, step ordering, 
   db2.close()
 
   // 3. verifyDurableTurnProof rejects reordered (15, 14), extra 15, planner-only fallback when result expected, and mixed input.
-  const db3 = new DatabaseSync(join(convDir, 'order.db'))
-  t.after(() => { try { db3.close() } catch {} })
-  db3.exec(CREATE_STEPS_1529 + metaTables)
+  const { db: db3 } = openSessionDb(home, ('order.db').replace(/\.db$/, ''), { t })
   db3.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 15, 3, ?), (1, 14, 3, ?)').run(
     makePlannerPayload('A', 2),
     makeUserInputPayload('U'),
@@ -2359,9 +2152,7 @@ test('regression: contradictory proofs, execution_id mismatches, step ordering, 
   db3.close()
 
   // 4. Multi-target computeSessionTrajectoryDigests keeps earlier valid target intact when later suffix is corrupt; DELETE trigger mutating retained row rolls back truncation.
-  const db4 = new DatabaseSync(join(convDir, 'multi-iso.db'))
-  t.after(() => { try { db4.close() } catch {} })
-  db4.exec(CREATE_STEPS_1529 + metaTables)
+  const { db: db4 } = openSessionDb(home, ('multi-iso.db').replace(/\.db$/, ''), { t })
   db4.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 14, 3, ?), (1, 15, 3, ?), (2, 14, 3, ?), (3, 15, 8, ?)').run(
     makeUserInputPayload('u1'),
     makePlannerPayload('a1', 2),
@@ -2401,16 +2192,9 @@ test('regression: contradictory proofs, execution_id mismatches, step ordering, 
 test('regression (#106): 101 SYSTEM_MESSAGE invalidates verification, rowLimitExceeded outranks 17, non-benign 15 errors fail, startStepIndex(-1) rejected, strict base64', (t) => {
   const home = makeTempHome(t)
   const convDir = join(home, 'agy', 'conversations')
-  mkdirSync(convDir, { recursive: true })
-  const metaTables = `
-    CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
-    CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
-  `
 
   // 1. SYSTEM_MESSAGE=101 (outer oneof field 114) invalidates verifyDurableTurnProof, verifyToolBatchInTrajectory, and blocks 17->15 clearing.
-  const db1 = new DatabaseSync(join(convDir, 'sys-101.db'))
-  t.after(() => { try { db1.close() } catch {} })
-  db1.exec(CREATE_STEPS_1529 + metaTables)
+  const { db: db1 } = openSessionDb(home, ('sys-101.db').replace(/\.db$/, ''), { t })
   const sysPayload = makeStepOuter(101, 3, 114, pbStringField(1, 'injected system'))
   db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 14, 3, ?), (1, 101, 3, ?), (2, 15, 3, ?)').run(
     makeUserInputPayload('hi'),
@@ -2455,9 +2239,7 @@ test('regression (#106): 101 SYSTEM_MESSAGE invalidates verification, rowLimitEx
   db1.close()
 
   // 2. Non-benign 15 error_details (column or outer Step:31) classifies as failure without 17, and never clears 17 in batch verification.
-  const db2 = new DatabaseSync(join(convDir, 'err-15.db'))
-  t.after(() => { try { db2.close() } catch {} })
-  db2.exec(CREATE_STEPS_1529 + metaTables)
+  const { db: db2 } = openSessionDb(home, ('err-15.db').replace(/\.db$/, ''), { t })
   const err429 = makeErrorDetailsPayload({ fullError: 'HTTP 429 RESOURCE_EXHAUSTED: rate limit' })
   // Column error_details on 15 without separate 17.
   db2.prepare('INSERT INTO steps (idx, step_type, status, error_details, step_payload) VALUES (0, 15, 7, ?, ?)').run(
@@ -2536,9 +2318,7 @@ test('regression (#106): 101 SYSTEM_MESSAGE invalidates verification, rowLimitEx
   db2.close()
 
   // 3. readSessionTurnData rowLimitExceeded outranks earlier lastSignificant=error.
-  const db3 = new DatabaseSync(join(convDir, 'trunc-17.db'))
-  t.after(() => { try { db3.close() } catch {} })
-  db3.exec(CREATE_STEPS_1529 + metaTables)
+  const { db: db3 } = openSessionDb(home, ('trunc-17.db').replace(/\.db$/, ''), { t })
   db3.prepare('INSERT INTO steps (idx, step_type, status, error_details, step_payload) VALUES (0, 17, 7, ?, ?)').run(
     err503,
     makeErrorMessagePayload(err503),
@@ -2557,9 +2337,7 @@ test('regression (#106): 101 SYSTEM_MESSAGE invalidates verification, rowLimitEx
   db3.close()
 
   // 4. computeSessionTrajectoryDigests rejects startStepIndex when lastStepIdx=-1 (no maxAllowed>=0 bypass).
-  const db4 = new DatabaseSync(join(convDir, 'start-neg1.db'))
-  t.after(() => { try { db4.close() } catch {} })
-  db4.exec(CREATE_STEPS_1529 + metaTables)
+  const { db: db4 } = openSessionDb(home, ('start-neg1.db').replace(/\.db$/, ''), { t })
   db4.prepare('INSERT INTO gen_metadata (idx, data) VALUES (0, ?)').run(
     pbBytesField(1, pbBytesField(9, pbVarintField(1, 0))),
   )
@@ -2572,9 +2350,7 @@ test('regression (#106): 101 SYSTEM_MESSAGE invalidates verification, rowLimitEx
   db4.close()
 
   // 5. Strict base64 validation rejects non-canonical/malformed encodings before decoding.
-  const db5 = new DatabaseSync(join(convDir, 'b64-strict.db'))
-  t.after(() => { try { db5.close() } catch {} })
-  db5.exec(CREATE_STEPS_1529 + metaTables)
+  const { db: db5 } = openSessionDb(home, ('b64-strict.db').replace(/\.db$/, ''), { t })
   const expectedGood = Buffer.from('f', 'utf8').toString('base64') // 'Zg=='
   const badBase64s = [
     'Zg==!', // non-base64 char
@@ -2609,16 +2385,9 @@ test('regression (#106): 101 SYSTEM_MESSAGE invalidates verification, rowLimitEx
 test('regression (CP2 r2): await_tools reconciliation, invalid executionId non-clearable in readSessionTurnData, and resolved Generic mixed media ambiguity', (t) => {
   const home = makeTempHome(t)
   const convDir = join(home, 'agy', 'conversations')
-  mkdirSync(convDir, { recursive: true })
-  const metaTables = `
-    CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
-    CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
-  `
 
   // 1. verifyDurableTurnProof enforces await_tools reconciliation in order.
-  const db1 = new DatabaseSync(join(convDir, 'await-tools.db'))
-  t.after(() => { try { db1.close() } catch {} })
-  db1.exec(CREATE_STEPS_1529 + metaTables)
+  const { db: db1 } = openSessionDb(home, ('await-tools.db').replace(/\.db$/, ''), { t })
 
   // 14(U) -> DONE 15(FUNCTION_CALL x) -> DONE 15(STOP 'A') with no execution MUST fail for both no-tools and x!
   db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 14, 3, ?), (1, 15, 3, ?), (2, 15, 3, ?)').run(
@@ -2743,9 +2512,7 @@ test('regression (CP2 r2): await_tools reconciliation, invalid executionId non-c
   // 2. readSessionTurnData preserves invalid executionId evidence as non-clearable across contradictory/truncated/malformed IDs.
   const errDet = makeErrorDetailsPayload({ fullError: 'UNAVAILABLE (code 503): down' })
   const checkInvalid17CannotClear = (name, rowSetup) => {
-    const db = new DatabaseSync(join(convDir, `${name}.db`))
-    t.after(() => { try { db.close() } catch {} })
-    db.exec(CREATE_STEPS_1529 + metaTables)
+    const { db: db } = openSessionDb(home, (`${name}.db`).replace(/\.db$/, ''), { t })
     rowSetup(db)
     db.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (1, 15, 3, NULL, ?)').run(
       makePlannerPayload('recovered?', 2),
@@ -2816,9 +2583,7 @@ test('regression (CP2 r2): await_tools reconciliation, invalid executionId non-c
   })
 
   // Malformed/contradictory/empty executionId on DONE 15 itself never clears 17 and never yields complete.
-  const dbPlannerBad = new DatabaseSync(join(convDir, 'exec-bad-planner.db'))
-  t.after(() => { try { dbPlannerBad.close() } catch {} })
-  dbPlannerBad.exec(CREATE_STEPS_1529 + metaTables)
+  const { db: dbPlannerBad } = openSessionDb(home, ('exec-bad-planner.db').replace(/\.db$/, ''), { t })
   dbPlannerBad.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (0, 15, 3, ?, ?)').run(
     pbStringField(12, ''),
     makePlannerPayload('ok?', 2),
@@ -2931,9 +2696,7 @@ test('regression (CP2 r2): await_tools reconciliation, invalid executionId non-c
   })
   assert.equal(parsed3c?.ambiguousMixedOrder, true)
 
-  const dbMix = new DatabaseSync(join(convDir, 'gen-mix.db'))
-  t.after(() => { try { dbMix.close() } catch {} })
-  dbMix.exec(CREATE_STEPS_1529 + metaTables)
+  const { db: dbMix } = openSessionDb(home, ('gen-mix.db').replace(/\.db$/, ''), { t })
   dbMix.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 132, 3, ?), (1, 132, 3, ?), (2, 132, 3, ?)').run(
     payload3a,
     payload3b,
@@ -2981,16 +2744,9 @@ test('regression (CP2 r2): await_tools reconciliation, invalid executionId non-c
 test('regression (#125): verifyToolBatchInTrajectory verified leading DONE 14 and empty resultText matching without faking no-result', (t) => {
   const home = makeTempHome(t)
   const convDir = join(home, 'agy', 'conversations')
-  mkdirSync(convDir, { recursive: true })
-  const metaTables = `
-    CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
-    CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
-  `
 
   // 1. Leading DONE 14 verification in verifyToolBatchInTrajectory.
-  const db1 = new DatabaseSync(join(convDir, 'lead-14.db'))
-  t.after(() => { try { db1.close() } catch {} })
-  db1.exec(CREATE_STEPS_1529 + metaTables)
+  const { db: db1 } = openSessionDb(home, ('lead-14.db').replace(/\.db$/, ''), { t })
   db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 14, 3, ?), (1, 132, 3, ?)').run(
     makeUserInputPayload('turn 1 prompt'),
     makeGenericToolDonePayload({ callId: 'tc1', name: 'read', resultText: 'ok' }),
@@ -3129,9 +2885,7 @@ test('regression (#125): verifyToolBatchInTrajectory verified leading DONE 14 an
   db1.close()
 
   // 2. Empty resultText matching ((actual.resultText ?? '') === expectedResultText) & rejecting faked no-result rows.
-  const db2 = new DatabaseSync(join(convDir, 'empty-tool-res.db'))
-  t.after(() => { try { db2.close() } catch {} })
-  db2.exec(CREATE_STEPS_1529 + metaTables)
+  const { db: db2 } = openSessionDb(home, ('empty-tool-res.db').replace(/\.db$/, ''), { t })
   const toolImg = Buffer.from('tool-only-img', 'utf8')
   const toolImgB64 = toolImg.toString('base64')
 
@@ -3256,16 +3010,9 @@ test('regression (#125): verifyToolBatchInTrajectory verified leading DONE 14 an
 test('regression (CP2 r3): trailing unmatched FUNCTION_CALL after executed tools, STOP/CONTENT_FILTER with toolCalls, and error_details-only truncated 17 non-clearable', (t) => {
   const home = makeTempHome(t)
   const convDir = join(home, 'agy', 'conversations')
-  mkdirSync(convDir, { recursive: true })
-  const metaTables = `
-    CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
-    CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
-  `
 
   // 1. 14(U) -> 15(FUNCTION_CALL x) -> 132(x) -> 15(FUNCTION_CALL y) MUST fail even when expectedToolCalls=[x].
-  const db1 = new DatabaseSync(join(convDir, 'r3-trail.db'))
-  t.after(() => { try { db1.close() } catch {} })
-  db1.exec(CREATE_STEPS_1529 + metaTables)
+  const { db: db1 } = openSessionDb(home, ('r3-trail.db').replace(/\.db$/, ''), { t })
   const xMeta = pbBytesField(
     4,
     Buffer.concat([pbStringField(1, 'cx'), pbStringField(2, 'x'), pbStringField(3, '{}')]),
@@ -3404,9 +3151,7 @@ test('regression (CP2 r3): trailing unmatched FUNCTION_CALL after executed tools
   db1.close()
 
   // 3. readSessionTurnData: 17 where only error_details > 256 KiB (outerMetadataBytes has exec-A in small step_payload) MUST NOT be cleared by ID-less or same-ID DONE 15.
-  const db2 = new DatabaseSync(join(convDir, 'r3-errdet-trunc.db'))
-  t.after(() => { try { db2.close() } catch {} })
-  db2.exec(CREATE_STEPS_1529 + metaTables)
+  const { db: db2 } = openSessionDb(home, ('r3-errdet-trunc.db').replace(/\.db$/, ''), { t })
   const bigErrDetails = makeErrorDetailsPayload({
     fullError: `UNAVAILABLE (code 503): ${'e'.repeat(270_000)}`,
   })
@@ -3560,14 +3305,7 @@ test('malformed_tool_call: sanitizes echoed tool args, enforces 15 ERROR/14 + 17
   // 14(DONE) -> five 15(status=7 ERROR, stop_reason=14, error_details + outer 31) -> 17(DONE, error_details=NULL, outer 24)
   const home = makeTempHome(t)
   const convDir = join(home, 'agy', 'conversations')
-  mkdirSync(convDir, { recursive: true })
-  const metaTables = `
-    CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
-    CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
-  `
-  const db = new DatabaseSync(join(convDir, 'malformed-seq.db'))
-  t.after(() => { try { db.close() } catch {} })
-  db.exec(CREATE_STEPS_1529 + metaTables)
+  const { db: db } = openSessionDb(home, ('malformed-seq.db').replace(/\.db$/, ''), { t })
   const execMeta = pbStringField(12, 'exec-mal-1')
   const err15Details = makeErrorDetailsPayload({
     fullError:
@@ -3866,11 +3604,6 @@ test('malformed_tool_call: sanitizes echoed tool args, enforces 15 ERROR/14 + 17
 test('regression (#228): calibrated agy 1.5.29 outer19/outer20/outer140 schema, f7 binary sig, native ID correlation, 6MB user, and fail-closed invariants', (t) => {
   const home = makeTempHome(t)
   const convDir = join(home, 'agy', 'conversations')
-  mkdirSync(convDir, { recursive: true })
-  const metaTables = `
-    CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
-    CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
-  `
   const fakeSig = Buffer.from([0x80, 0xff, 0xfe, 0x00, 0xc3, 0x28, 0xaa, 0x91])
 
   const makeChatToolCall = (tc) => {
@@ -4025,9 +3758,7 @@ test('regression (#228): calibrated agy 1.5.29 outer19/outer20/outer140 schema, 
   assert.equal(prWithSig?.toolCalls[0]?.id, 'call_agy_000000000001')
 
   // 2. Full real 1.5.29 workflow: 14(>6MB) -> 15(stop=2, f7=[c1]) -> 132(c1) -> 15(stop=2, f7=[c2,c3]) -> 132(c2) -> 132(c3) -> 15(stop=2, f7=[], plain)
-  const dbReal = new DatabaseSync(join(convDir, 'real-1529.db'))
-  t.after(() => { try { dbReal.close() } catch {} })
-  dbReal.exec(CREATE_STEPS_1529 + metaTables)
+  const { db: dbReal } = openSessionDb(home, ('real-1529.db').replace(/\.db$/, ''), { t })
 
   const bigPrefix = 'B'.repeat(3_050_000)
   const bigSuffix = 'tail-fragment'
@@ -4151,9 +3882,7 @@ test('regression (#228): calibrated agy 1.5.29 outer19/outer20/outer140 schema, 
   dbReal.close()
 
   // 3. Fail-closed checks: native ID mismatch, 132 status=7 error, uncalibrated isError/images/f2.3-only/extra-fields, metadata contradictions.
-  const dbFail = new DatabaseSync(join(convDir, 'real-fail.db'))
-  t.after(() => { try { dbFail.close() } catch {} })
-  dbFail.exec(CREATE_STEPS_1529 + metaTables)
+  const { db: dbFail } = openSessionDb(home, ('real-fail.db').replace(/\.db$/, ''), { t })
 
   const fCallA = { id: 'call_agy_expected_1', name: 'read', argumentsJson: '{"path":"a"}', sig: fakeSig }
   const fCallWrongId = { id: 'call_agy_wrong_99', name: 'read', argumentsJson: '{"path":"a"}', sig: fakeSig }
@@ -4329,9 +4058,7 @@ test('regression (#228): calibrated agy 1.5.29 outer19/outer20/outer140 schema, 
   dbFail.close()
 
   // 4. Multi-turn verifyDurableTurnProof segments: contiguous 1.5.29 turns pass; edited A1, extra/incomplete/trailing steps fail closed.
-  const dbMulti = new DatabaseSync(join(convDir, 'real-multi.db'))
-  t.after(() => { try { dbMulti.close() } catch {} })
-  dbMulti.exec(CREATE_STEPS_1529 + metaTables)
+  const { db: dbMulti } = openSessionDb(home, ('real-multi.db').replace(/\.db$/, ''), { t })
   dbMulti.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (0, 14, 3, ?, ?), (1, 15, 3, ?, ?), (2, 132, 3, ?, ?), (3, 15, 3, ?, ?), (4, 14, 3, ?, ?), (5, 15, 3, ?, ?)').run(
     makeRealMeta('exec-m1'),
     makeRealUser14Outer('exec-m1', 'turn1', ['turn1']),
@@ -4439,14 +4166,7 @@ test('regression (#228): calibrated agy 1.5.29 outer19/outer20/outer140 schema, 
 test('regression (#279 part2): observed 132 metadata.4 rejects standalone without 15.f7, enforces ID/args/order, prevents unproven skips, keeps self-contained genai 132', (t) => {
   const home = makeTempHome(t)
   const convDir = join(home, 'agy', 'conversations')
-  mkdirSync(convDir, { recursive: true })
-  const metaTables = `
-    CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
-    CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
-  `
-  const db = new DatabaseSync(join(convDir, 'native2-strict.db'))
-  t.after(() => { try { db.close() } catch {} })
-  db.exec(CREATE_STEPS_1529 + metaTables)
+  const { db: db } = openSessionDb(home, ('native2-strict.db').replace(/\.db$/, ''), { t })
 
   const mkMeta = (execId, tc) =>
     Buffer.concat([
@@ -4699,11 +4419,6 @@ test('regression (#279 part2): observed 132 metadata.4 rejects standalone withou
 test('CP3b r2: verifyControlledTurnEvidence enforces ordered steps, rejects 101/unknown/non-DONE/extra calls/unrelated content, and verifies ordered max_tokens continuations', (t) => {
   const home = makeTempHome(t)
   const convDir = join(home, 'agy', 'conversations')
-  mkdirSync(convDir, { recursive: true })
-  const metaTables = `
-    CREATE TABLE gen_metadata (idx integer PRIMARY KEY, data blob);
-    CREATE TABLE executor_metadata (idx integer PRIMARY KEY, data blob);
-  `
   const execMeta = (execId) => pbStringField(12, execId)
   const resetSteps = (db, rows) => {
     db.exec('DELETE FROM steps')
@@ -4715,9 +4430,7 @@ test('CP3b r2: verifyControlledTurnEvidence enforces ordered steps, rejects 101/
     }
   }
   const sid = 'ctrl-ordered'
-  const db = new DatabaseSync(join(convDir, `${sid}.db`))
-  t.after(() => { try { db.close() } catch {} })
-  db.exec(CREATE_STEPS_1529 + metaTables)
+  const { db: db } = openSessionDb(home, (`${sid}.db`).replace(/\.db$/, ''), { t })
 
   // 1. Valid single turn + valid 17 -> same-execution 15 recovery.
   const err503 = makeErrorDetailsPayload({ fullError: 'UNAVAILABLE (code 503): down' })

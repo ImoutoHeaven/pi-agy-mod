@@ -5,7 +5,6 @@ import { spawn } from 'node:child_process'
 import {
   existsSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
   rmSync,
@@ -14,9 +13,7 @@ import {
   utimesSync,
   writeFileSync,
 } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import {
   isContextOverflow,
@@ -55,143 +52,29 @@ import {
 } from '../src/session-db.ts'
 import { AcpTurn, pumpStep, settleSegment } from '../src/turn.ts'
 import { digest, KeyedMutex } from '../src/util.ts'
-
-const here = dirname(fileURLToPath(import.meta.url))
-const fakeAgy = join(here, 'fake-agy.mjs')
-
-function makeRuntime(t, overrides = {}) {
-  const ownsHome = overrides.home === undefined
-  const home = overrides.home ?? mkdtempSync(join(tmpdir(), 'pi-agy-rt-'))
-  const runtime = new AntigravityRuntime({
-    config: {
-      ...DEFAULT_CONFIG,
-      command: fakeAgy,
-      home,
-      requireDoorstop: false,
-      parkSettleMs: 30,
-      keepAliveMs: 500,
-      ...overrides.config,
-    },
-    spawnAcp: (argv, cwd) => {
-      const child = spawn(process.execPath, [argv[0], ...argv.slice(1)], {
-        cwd,
-        env: { ...process.env, ...overrides.env },
-        stdio: ['pipe', 'pipe', 'pipe'],
-      })
-      let stderr = ''
-      child.stderr.on('data', (d) => {
-        stderr += d
-      })
-      return {
-        stdin: child.stdin,
-        stdout: child.stdout,
-        exited: new Promise((resolve) =>
-          child.on('exit', (code, signal) => resolve({ code, signal })),
-        ),
-        terminate: () => child.kill(),
-        stderrTail: () => stderr,
-      }
-    },
-    runCommand: async (argv) => ({
-      code: 0,
-      stdout: argv.includes('--version') ? '1.5.29\n' : '{}',
-      stderr: '',
-    }),
-    log: overrides.log ?? { info: () => {}, warn: () => {} },
-    onModelsChanged: () => {},
-    ...(overrides.monotonicNow ? { monotonicNow: overrides.monotonicNow } : {}),
-  })
-  if (ownsHome) {
-    t.after(async () => {
-      await runtime.dispose()
-      rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
-    })
-  }
-  return { runtime, home }
-}
-
-async function collect(iter) {
-  const chunks = []
-  for await (const chunk of iter) chunks.push(chunk)
-  return chunks
-}
-
-function textFromChunks(chunks) {
-  return chunks
-    .filter((c) => c.type === 'text-delta')
-    .map((c) => c.text)
-    .join('')
-}
-
-function makeOwnAssistant(id, chunks, model = 'gemini-4-argon') {
-  return {
-    id,
-    role: 'assistant',
-    source: { kind: 'model', provider: 'antigravity-acp', model },
-    content: [{ type: 'text', text: textFromChunks(chunks) }],
-  }
-}
-
-function syncProjectedStrictKeys(runtime, sessionId, messages, candidates) {
-  const existing = runtime.branchStates.get(sessionId)
-  const provider = 'antigravity-acp'
-  runtime.syncBranchState(sessionId, {
-    sessionId,
-    leafId: existing?.leafId ?? null,
-    branchEntryIds: existing?.branchEntryIds ?? [],
-    ...(existing?.compactionId !== undefined ? { compactionId: existing.compactionId } : {}),
-    committedToolCallIds: existing?.committedToolCallIds ?? new Set(),
-    completedToolCallIds: existing?.completedToolCallIds ?? new Set(),
-    pendingToolCallIds: existing?.pendingToolCallIds ?? new Set(),
-    projectedToolCallIds: existing?.projectedToolCallIds ?? new Set(),
-    projectedToolResultIds: existing?.projectedToolResultIds ?? new Set(),
-    projectedStrictKeys: messages.map((m) => prefixContentKey(m, provider, 'strict')),
-    candidates: candidates ?? existing?.candidates ?? [],
-  })
-}
-
-function stageAnchoredCheckpoint(runtime, sessionId, cp, committedMessages) {
-  runtime.stageCheckpoint(sessionId, cp)
-  if (committedMessages !== undefined) {
-    syncProjectedStrictKeys(runtime, sessionId, committedMessages)
-  }
-}
-
-function captureAnchoredCheckpoint(runtime, sessionId, prefixMessages, anchorId, anchorMsg, opts = {}) {
-  const provider = 'antigravity-acp'
-  const confirmedOwn = new Set()
-  const prefixIds = prefixMessages.map((m, i) => {
-    const isOwn =
-      m.role === 'assistant' &&
-      m.source?.kind === 'model' &&
-      m.source?.provider === provider
-    if (isOwn) confirmedOwn.add(i)
-    return messagePrefixKey(m, i, provider, isOwn)
-  })
-  const branchPayloadDigest = computeBranchPayloadDigest(
-    prefixMessages,
-    anchorMsg,
-    provider,
-    confirmedOwn,
-  )
-  const cp = runtime.captureCheckpoint(sessionId, {
-    anchorEntryId: anchorId,
-    leafId: opts.leafId ?? anchorId,
-    prefixIds,
-    branchPayloadDigest,
-    isCleanAssistant: true,
-    anchorText: anchorMsg.content
-      .filter((b) => b.type === 'text')
-      .map((b) => b.text)
-      .join('')
-      .trim(),
-    anchorHasImage: anchorMsg.content.some((b) => b.type === 'image'),
-  })
-  if (cp !== undefined && runtime.branchStates.has(sessionId)) {
-    syncProjectedStrictKeys(runtime, sessionId, [...prefixMessages, anchorMsg])
-  }
-  return cp
-}
+import { addCleanup, makeTempDir } from './helpers/temp.mjs'
+import {
+  encodeGenaiStruct,
+  encodeStepMeta,
+  makePlannerPayload,
+  pbBytesField,
+  pbStringField,
+  pbVarint,
+  pbVarintField,
+  seedSessionDb,
+} from './helpers/proto-db.mjs'
+import {
+  captureAnchoredCheckpoint,
+  collect,
+  fakeAgy,
+  makeDirectRuntime,
+  makeOwnAssistant,
+  makeRuntime,
+  readJsonlLog,
+  stageAnchoredCheckpoint,
+  syncProjectedStrictKeys,
+  textFromChunks,
+} from './helpers/runtime.mjs'
 
 test('warmup discovers models, efforts, tier and caches catalog.json', async (t) => {
   const { runtime } = makeRuntime(t)
@@ -207,7 +90,7 @@ test('warmup discovers models, efforts, tier and caches catalog.json', async (t)
 test('ensureProcess & warmup lifecycle: stops child on post-start errors/failures, stops sweeper, preserves warmupPromise on caller abort, and cleans only owned claims', async (t) => {
   // Helper creating runtime with tracked spawned child processes.
   const makeTracked = (overrides = {}) => {
-    const home = mkdtempSync(join(tmpdir(), 'pi-agy-proc-life-'))
+    const home = makeTempDir(t, 'pi-agy-proc-life-')
     const spawned = []
     const runtime = new AntigravityRuntime({
       config: {
@@ -249,10 +132,7 @@ test('ensureProcess & warmup lifecycle: stops child on post-start errors/failure
       log: { info: () => {}, warn: () => {} },
       onModelsChanged: overrides.onModelsChanged ?? (() => {}),
     })
-    t.after(async () => {
-      await runtime.dispose()
-      rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
-    })
+    addCleanup(t, () => runtime.dispose())
     return { runtime, home, spawned }
   }
 
@@ -596,8 +476,7 @@ test('ensureProcess & warmup lifecycle: stops child on post-start errors/failure
   // 3b. #367.13: warmup reserves slot during newSession + closeSession under maxLiveSessions=1,
   //     releases slot on throws, and evicts only idle sessions (preserving resumableSessions).
   {
-    const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-warm-cap-'))
-    t.after(() => rmSync(logDir, { recursive: true, force: true }))
+    const logDir = makeTempDir(t, 'pi-agy-warm-cap-')
     const logFile = join(logDir, 'prompts.jsonl')
     const { runtime } = makeTracked({
       config: { maxLiveSessions: 1 },
@@ -727,8 +606,7 @@ test('ensureProcess & warmup lifecycle: stops child on post-start errors/failure
   // 4. #400.4: dispose while --version or ensureCapacity is pending prevents prepareHome from
   //    recreating pids/<pid> or pruning aged preserved DBs after checkpointedAcpIds clears.
   {
-    const home = mkdtempSync(join(tmpdir(), 'pi-agy-dispose-preflight-'))
-    t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+    const home = makeTempDir(t, 'pi-agy-dispose-preflight-')
     const convDir = join(home, 'agy', 'conversations')
     mkdirSync(convDir, { recursive: true })
     const agedDb = join(convDir, 's-aged-preserved.db')
@@ -769,7 +647,7 @@ test('ensureProcess & warmup lifecycle: stops child on post-start errors/failure
       log: { info: () => {}, warn: () => {} },
       onModelsChanged: () => {},
     })
-    t.after(() => runtime.dispose({ preserveArtifacts: true }))
+    addCleanup(t, () => runtime.dispose({ preserveArtifacts: true }))
     runtime.stageCheckpoint('S-AGED-PRESERVED', {
       version: 1,
       acpSessionId: 's-aged-preserved',
@@ -930,8 +808,7 @@ test('capacity enforcement evicts oldest idle session when maxLiveSessions is re
 })
 
 test('incremental turn skips own assistant messages instead of replaying them as transcript', async (t) => {
-  const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-log-')), 'prompts.jsonl')
-  t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
+  const logFile = join(makeTempDir(t, 'pi-agy-log-'), 'prompts.jsonl')
   const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
 
   const chunks1 = await collect(
@@ -1067,8 +944,7 @@ function checkExclusiveOpen(t, home, method) {
 }
 
 test('idle-swept session resumes via session/resume without replaying history', async (t) => {
-  const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-res-')), 'prompts.jsonl')
-  t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
+  const logFile = join(makeTempDir(t, 'pi-agy-res-'), 'prompts.jsonl')
   let now = 1_000
   const { runtime, home } = makeRuntime(t, {
     config: { idleSessionTtlMs: 1_000 },
@@ -1119,8 +995,7 @@ test('idle-swept session resumes via session/resume without replaying history', 
 })
 
 test('failed turn rolls back knownIds so retrying the same prompt reuses the live session', async (t) => {
-  const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-retry-')), 'prompts.jsonl')
-  t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
+  const logFile = join(makeTempDir(t, 'pi-agy-retry-'), 'prompts.jsonl')
   const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
 
   const chunks1 = await collect(
@@ -1177,8 +1052,7 @@ test('failed turn rolls back knownIds so retrying the same prompt reuses the liv
 })
 
 test('capacity eviction parks evicted session for session/resume and preserves frozen tool list', async (t) => {
-  const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-cap-')), 'prompts.jsonl')
-  t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
+  const logFile = join(makeTempDir(t, 'pi-agy-cap-'), 'prompts.jsonl')
   const { runtime } = makeRuntime(t, {
     config: { maxLiveSessions: 1 },
     env: { FAKE_AGY_LOG: logFile },
@@ -1247,8 +1121,7 @@ test('capacity eviction parks evicted session for session/resume and preserves f
 })
 
 test('resetConversation isolates sibling sessions and preserves sibling prompt cache', async (t) => {
-  const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-iso-')), 'prompts.jsonl')
-  t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
+  const logFile = join(makeTempDir(t, 'pi-agy-iso-'), 'prompts.jsonl')
   const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
 
   await collect(
@@ -1318,8 +1191,7 @@ test('max_tokens continuation streams live continuation output without dropping 
 })
 
 test('failed turn rolls back knownTools so retrying delivers the tool delta on the same session', async (t) => {
-  const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-td-')), 'prompts.jsonl')
-  t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
+  const logFile = join(makeTempDir(t, 'pi-agy-td-'), 'prompts.jsonl')
   const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
   const toolA = { name: 'alpha', description: 'A', parameters: { type: 'object' } }
   const toolB = { name: 'beta', description: 'B', parameters: { type: 'object' } }
@@ -1377,9 +1249,8 @@ test('failed turn rolls back knownTools so retrying delivers the tool delta on t
 })
 
 test('parked tool call with trailing user steering sends native session/prompt steer without polluting tool result', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-steer-log-'))
+  const logDir = makeTempDir(t, 'pi-agy-steer-log-')
   const logFile = join(logDir, 'prompts.jsonl')
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
   const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
   const tool = { name: 'bash', description: 'Run shell.', parameters: { type: 'object' } }
 
@@ -1516,11 +1387,10 @@ async function waitForEvent(eventFile, marker, timeoutMs = 2_000) {
 }
 
 test('failed mid-turn steer cancels the prior prompt, fails cleanly, and rebuilds on the next turn', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-steer-err-'))
+  const logDir = makeTempDir(t, 'pi-agy-steer-err-')
   const logFile = join(logDir, 'prompts.jsonl')
   const cancelFile = join(logDir, 'cancels.log')
   const eventFile = join(logDir, 'events.jsonl')
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
   const { runtime } = makeRuntime(t, {
     env: {
       FAKE_AGY_LOG: logFile,
@@ -1572,9 +1442,8 @@ test('failed mid-turn steer cancels the prior prompt, fails cleanly, and rebuild
 })
 
 test('delayed mid-turn steer within timeout acknowledges before releasing MCP tool results', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-steer-delay-ok-'))
+  const logDir = makeTempDir(t, 'pi-agy-steer-delay-ok-')
   const eventFile = join(logDir, 'events.jsonl')
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
   const { runtime } = makeRuntime(t, { env: { FAKE_AGY_EVENT_LOG: eventFile } })
 
   const callId = await parkBashCall(runtime, 'S-STEER-DELAY-OK')
@@ -1609,11 +1478,10 @@ test('mid-turn steer timeout withholds MCP tool results, fails with TIMEOUT, and
     { sessionId: 'S-STEER-TIMEOUT-32002', steerText: 'STEER_DELAY 800 STEER_LATE_32002' },
     { sessionId: 'S-STEER-TIMEOUT-RESULT', steerText: 'STEER_DELAY 800' },
   ]) {
-    const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-steer-timeout-'))
+    const logDir = makeTempDir(t, 'pi-agy-steer-timeout-')
     const logFile = join(logDir, 'prompts.jsonl')
     const cancelFile = join(logDir, 'cancels.log')
     const eventFile = join(logDir, 'events.jsonl')
-    t.after(() => rmSync(logDir, { recursive: true, force: true }))
     const { runtime } = makeRuntime(t, {
       config: { steerAckTimeoutMs: 500 },
       env: {
@@ -1692,11 +1560,10 @@ test('mid-turn steer timeout withholds MCP tool results, fails with TIMEOUT, and
 })
 
 test('user abort while waiting for delayed mid-turn steer aborts cleanly without releasing MCP tool results', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-steer-abort-'))
+  const logDir = makeTempDir(t, 'pi-agy-steer-abort-')
   const logFile = join(logDir, 'prompts.jsonl')
   const cancelFile = join(logDir, 'cancels.log')
   const eventFile = join(logDir, 'events.jsonl')
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
   const { runtime } = makeRuntime(t, {
     env: {
       FAKE_AGY_LOG: logFile,
@@ -1841,8 +1708,7 @@ test('turnInactivityTimeoutMs aborts stalled prompts with TIMEOUT but pauses dur
 })
 
 test('reused session returning -32002 before output restores from checkpoint first and falls back to rebuild without checkpoint', async (t) => {
-  const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-32002-')), 'prompts.jsonl')
-  t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
+  const logFile = join(makeTempDir(t, 'pi-agy-32002-'), 'prompts.jsonl')
   const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile, FAKE_AGY_REALISTIC_STEPS: '1' } })
 
   const chunks1 = await collect(
@@ -1949,9 +1815,8 @@ test('stale session returning -32002 during model switch transparently rebuilds 
 })
 
 test('reformatting persisted own assistant text/reasoning keeps live session prefix without rebuild', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'pi-agy-own-prefix-'))
+  const dir = makeTempDir(t, 'pi-agy-own-prefix-')
   const logFile = join(dir, 'prompts.jsonl')
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
   const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
 
   const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] }
@@ -2048,8 +1913,7 @@ test('reformatting persisted own assistant text/reasoning keeps live session pre
 })
 
 test('user follow-up after a 503 hidden error (even with harness warning banner) reuses live session without rebuild', async (t) => {
-  const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-503-followup-')), 'prompts.jsonl')
-  t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
+  const logFile = join(makeTempDir(t, 'pi-agy-503-followup-'), 'prompts.jsonl')
   const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
 
   const chunks1 = await collect(
@@ -2131,8 +1995,7 @@ test('user follow-up after a 503 hidden error (even with harness warning banner)
 })
 
 test('parked tool delivery hitting 503 preserves live session for both Pi retry continuation and user follow-up', async (t) => {
-  const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-parked-503-')), 'prompts.jsonl')
-  t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
+  const logFile = join(makeTempDir(t, 'pi-agy-parked-503-'), 'prompts.jsonl')
   const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile, FAKE_AGY_REALISTIC_STEPS: '1' } })
   const tool = { name: 'bash', description: 'Run shell.', parameters: { type: 'object' } }
 
@@ -2300,8 +2163,7 @@ test('parked tool delivery hitting 503 preserves live session for both Pi retry 
 })
 
 test('hidden 429 and 503 retryDelay enforce per-model abortable cooldown without blocking other models', async (t) => {
-  const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-cooldown-')), 'prompts.jsonl')
-  t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
+  const logFile = join(makeTempDir(t, 'pi-agy-cooldown-'), 'prompts.jsonl')
   const now = 1_000
   const setTimeoutSpy = t.mock.method(globalThis, 'setTimeout')
   const { runtime } = makeRuntime(t, {
@@ -2431,18 +2293,10 @@ test('hidden 429 and 503 retryDelay enforce per-model abortable cooldown without
 })
 
 test('cached fork and revert restore from SessionCheckpoint via session/fork + SQLite truncate without replaying history', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-fork-log-'))
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logDir = makeTempDir(t, 'pi-agy-fork-log-')
   const logFile = join(logDir, 'prompts.jsonl')
   const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
-  const readLog = () =>
-    existsSync(logFile)
-      ? readFileSync(logFile, 'utf8')
-          .trim()
-          .split('\n')
-          .filter(Boolean)
-          .map((l) => JSON.parse(l))
-      : []
+  const readLog = () => (existsSync(logFile) ? readJsonlLog(logFile) : [])
 
   const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] }
   const u2 = { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2' }] }
@@ -2510,18 +2364,10 @@ test('cached fork and revert restore from SessionCheckpoint via session/fork + S
 })
 
 test('cancelled parked tool call recovers via lastCleanCheckpoint with aborted tail instead of full rebuild', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-esc-log-'))
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logDir = makeTempDir(t, 'pi-agy-esc-log-')
   const logFile = join(logDir, 'prompts.jsonl')
   const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
-  const readLog = () =>
-    existsSync(logFile)
-      ? readFileSync(logFile, 'utf8')
-          .trim()
-          .split('\n')
-          .filter(Boolean)
-          .map((l) => JSON.parse(l))
-      : []
+  const readLog = () => (existsSync(logFile) ? readJsonlLog(logFile) : [])
 
   const tools = [
     {
@@ -2653,8 +2499,7 @@ test('cancelled parked tool call recovers via lastCleanCheckpoint with aborted t
 })
 
 test('checkpoint restore fails closed to session/new on fork error without deleting source DB', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-fail-log-'))
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logDir = makeTempDir(t, 'pi-agy-fail-log-')
   const logFile = join(logDir, 'prompts.jsonl')
   const { runtime, home } = makeRuntime(t, {
     env: { FAKE_AGY_FORK_ERROR: '-32603', FAKE_AGY_LOG: logFile },
@@ -2701,8 +2546,7 @@ test('checkpoint restore fails closed to session/new on fork error without delet
 })
 
 test('restoreFromCheckpoint fails closed when forkSession returns same sessionId or under-populated DB without deleting original DB', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-guard-log-'))
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logDir = makeTempDir(t, 'pi-agy-guard-log-')
   const logFile = join(logDir, 'prompts.jsonl')
   const { runtime, home } = makeRuntime(t, {
     env: { FAKE_AGY_LOG: logFile },
@@ -2840,8 +2684,7 @@ test('parkOrCloseIdleSession and idle sweep preserve checkpointed DB even when c
 })
 
 test('restoreFromCheckpoint touches reused source DB mtime and uses neutral replay wording for foreign-provider tail', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-touch-log-'))
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logDir = makeTempDir(t, 'pi-agy-touch-log-')
   const logFile = join(logDir, 'prompts.jsonl')
   const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
 
@@ -2910,8 +2753,7 @@ test('restoreFromCheckpoint touches reused source DB mtime and uses neutral repl
 })
 
 test('cold runtime stageCheckpoint + warmup preserves aged checkpoint DB via preserveIds while pruning aged orphans', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-cold-log-'))
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logDir = makeTempDir(t, 'pi-agy-cold-log-')
   const logFile = join(logDir, 'prompts.jsonl')
   const { runtime: runtime1, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
 
@@ -3020,8 +2862,7 @@ test('oversized and invalid steerAckTimeoutMs clamp safely to 32-bit int without
 })
 
 test('ephemeral tool-less stream omits MCP bridge, call_tool instructions, empty _meta, maxContinuations, temp DB, and lastTurn', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-eph-notools-'))
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logDir = makeTempDir(t, 'pi-agy-eph-notools-')
   const logFile = join(logDir, 'prompts.jsonl')
   const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
 
@@ -3107,8 +2948,7 @@ test('ephemeral tool-less stream omits MCP bridge, call_tool instructions, empty
 })
 
 test('ephemeral stream with tools unconditionally abandons parked turn, honors bounded abort closeSession, and cleans artifacts', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-eph-tools-'))
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logDir = makeTempDir(t, 'pi-agy-eph-tools-')
   const logFile = join(logDir, 'prompts.jsonl')
   const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
 
@@ -3178,8 +3018,7 @@ test('ephemeral stream with tools unconditionally abandons parked turn, honors b
 })
 
 test('openFreshSessionBlocks clears uncheckpointed lastCleanCheckpoint before establishSession so oldSid DB is not orphaned', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-fresh-clear-'))
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logDir = makeTempDir(t, 'pi-agy-fresh-clear-')
   const logFile = join(logDir, 'prompts.jsonl')
   const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
 
@@ -3252,8 +3091,7 @@ test('ephemeral failing before openSessionWithTenant cleans conversation and pre
 })
 
 test('ephemeral DB is cleaned on process crash/EOF and dispose({ preserveArtifacts: true })', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-eph-crash-'))
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logDir = makeTempDir(t, 'pi-agy-eph-crash-')
   const logFile = join(logDir, 'prompts.jsonl')
 
   // 1. Process crash/EOF during in-flight ephemeral stream cleans ephemeral DB once child exits.
@@ -3298,8 +3136,7 @@ test('ephemeral DB is cleaned on process crash/EOF and dispose({ preserveArtifac
     const { PassThrough } = await import('node:stream')
     const { DatabaseSync } = await import('node:sqlite')
     const { mkdirSync } = await import('node:fs')
-    const raceHome = mkdtempSync(join(tmpdir(), 'pi-agy-eph-race-'))
-    t.after(() => rmSync(raceHome, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+    const raceHome = makeTempDir(t, 'pi-agy-eph-race-')
     const childExited = Promise.withResolvers()
     const promptStarted = Promise.withResolvers()
     const raceRuntime = new AntigravityRuntime({
@@ -3344,7 +3181,7 @@ test('ephemeral DB is cleaned on process crash/EOF and dispose({ preserveArtifac
       log: { info: () => {}, warn: () => {} },
       onModelsChanged: () => {},
     })
-    t.after(() => raceRuntime.dispose())
+    addCleanup(t, () => raceRuntime.dispose())
 
     const streamDone = collect(
       raceRuntime.stream({
@@ -3414,8 +3251,7 @@ test('ephemeral DB is cleaned on process crash/EOF and dispose({ preserveArtifac
 test('dispose({ preserveArtifacts: false }) defers deletion on hung stopAndWait timeout and cleans after exit', async (t) => {
   const { PassThrough } = await import('node:stream')
   const { mkdirSync } = await import('node:fs')
-  const home = mkdtempSync(join(tmpdir(), 'pi-agy-hung-dispose-'))
-  t.after(() => rmSync(home, { recursive: true, force: true }))
+  const home = makeTempDir(t, 'pi-agy-hung-dispose-')
 
   const childExited = Promise.withResolvers()
   const runtime = new AntigravityRuntime({
@@ -3484,8 +3320,7 @@ test('dispose({ preserveArtifacts: false }) defers deletion on hung stopAndWait 
 })
 
 test('ephemeral abort hitting 2s closeSession timeout defers DB cleanup until exit', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-eph-closeto-'))
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logDir = makeTempDir(t, 'pi-agy-eph-closeto-')
   const logFile = join(logDir, 'prompts.jsonl')
   const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
 
@@ -3577,16 +3412,10 @@ test('openSessionWithTenant mid-open dispose cleans up opened session and captur
 })
 
 test('externalized tools sidecar writes once lazily, slims checkpoint, validates legacy/sidecar restore, and fails closed on tamper/oversize/symlink', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-sidecar-rt-'))
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logDir = makeTempDir(t, 'pi-agy-sidecar-rt-')
   const logFile = join(logDir, 'prompts.jsonl')
   const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
-  const readLog = () =>
-    readFileSync(logFile, 'utf8')
-      .trim()
-      .split('\n')
-      .filter(Boolean)
-      .map((l) => JSON.parse(l))
+  const readLog = () => readJsonlLog(logFile)
 
   const tools = [
     {
@@ -3820,16 +3649,10 @@ test('externalized tools sidecar writes once lazily, slims checkpoint, validates
 })
 
 test('live ownership markers protect dotted IDs, block cross-owner/same-proc fork & resume, hold across closeSession false, and keep forkedSid claimed across truncation', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-live-markers-'))
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logDir = makeTempDir(t, 'pi-agy-live-markers-')
   const logFile = join(logDir, 'prompts.jsonl')
   const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
-  const readLog = () =>
-    readFileSync(logFile, 'utf8')
-      .trim()
-      .split('\n')
-      .filter(Boolean)
-      .map((l) => JSON.parse(l))
+  const readLog = () => readJsonlLog(logFile)
 
   const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] }
   const chunks1 = await collect(
@@ -3995,8 +3818,7 @@ test('restoreFromCheckpoint mid-restore crash cleans forkedSid.db, dead-proc buf
 
   // 1. Mid-restore crash after forkSession leaves no leaked forkedSid.db even after releaseClaimedForProc ran.
   {
-    const home = mkdtempSync(join(tmpdir(), 'pi-agy-midcrash-'))
-    t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+    const home = makeTempDir(t, 'pi-agy-midcrash-')
     const encodePlannerOk = (text) => {
       const b = Buffer.from(text, 'utf8')
       return Buffer.concat([Buffer.from([0x0a, b.length]), b, Buffer.from([0x60, 0x02])])
@@ -4096,7 +3918,7 @@ test('restoreFromCheckpoint mid-restore crash cleans forkedSid.db, dead-proc buf
       log: { info: () => {}, warn: () => {} },
       onModelsChanged: () => {},
     })
-    t.after(() => runtime.dispose())
+    addCleanup(t, () => runtime.dispose())
 
     const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 't1' }] }
     const a1 = { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp', model: 'gemini-4-argon' }, content: [{ type: 'text', text: 'ok' }] }
@@ -4128,8 +3950,7 @@ test('restoreFromCheckpoint mid-restore crash cleans forkedSid.db, dead-proc buf
 
   // 2. Buffered session/new reply after proc.hasExited throws and writes no live marker.
   {
-    const home = mkdtempSync(join(tmpdir(), 'pi-agy-bufreply-'))
-    t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+    const home = makeTempDir(t, 'pi-agy-bufreply-')
     const childExited = Promise.withResolvers()
     const runtime = new AntigravityRuntime({
       config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false },
@@ -4219,8 +4040,7 @@ test('restoreFromCheckpoint mid-restore crash cleans forkedSid.db, dead-proc buf
 })
 
 test('partial output + network step_type=17 rolls back SQLite in-place (Turn 1 and Turn 2) without session/new rebuild', async (t) => {
-  const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-rb-prompt-')), 'prompts.jsonl')
-  t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
+  const logFile = join(makeTempDir(t, 'pi-agy-rb-prompt-'), 'prompts.jsonl')
   const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
 
   // Turn 1 partial output + network error -> rolls back to (-1,-1,-1) with knownIds=[] and resumes in-place.
@@ -4341,8 +4161,7 @@ test('partial output + network step_type=17 rolls back SQLite in-place (Turn 1 a
 })
 
 test('parked tool delivery partial output + network error rolls back to MCP_TOOL boundary and preserves mode across consecutive retries', async (t) => {
-  const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-rb-tool-')), 'prompts.jsonl')
-  t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
+  const logFile = join(makeTempDir(t, 'pi-agy-rb-tool-'), 'prompts.jsonl')
   const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile, FAKE_AGY_REALISTIC_STEPS: '1' } })
   const tools = [
     {
@@ -4495,8 +4314,7 @@ test('parked tool delivery partial output + network error rolls back to MCP_TOOL
 })
 
 test('user follow-up after mode=prompt rollback does not drop the failed user prompt, and checkpointed/resumable/corrupt/poisoned paths behave safely', async (t) => {
-  const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-rb-edge-')), 'prompts.jsonl')
-  t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
+  const logFile = join(makeTempDir(t, 'pi-agy-rb-edge-'), 'prompts.jsonl')
   const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
 
   // 1. User follow-up after mode=prompt rollback must NOT drop u2.
@@ -5021,8 +4839,7 @@ test('empty input without tool continuation rejects with INVALID_REQUEST instead
 })
 
 test('image capability rejection checks covered prefix first and rejects uncovered images before session open', async (t) => {
-  const home = mkdtempSync(join(tmpdir(), 'pi-agy-img-cap-'))
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const home = makeTempDir(t, 'pi-agy-img-cap-')
 
   const u1Img = {
     id: 'u1',
@@ -5544,8 +5361,7 @@ test('settleSegment enforces §3 priority order across abort, DB 17 / RPC, pendi
 
 test('runtime settlement handles DB hidden 17 on prompt reject, delayed DB write recheck, >2KB banners vs ⚠ text, and late update isolation', async (t) => {
   const { PassThrough } = await import('node:stream')
-  const logFile = join(mkdtempSync(join(tmpdir(), 'pi-agy-settle-')), 'prompts.jsonl')
-  t.after(() => rmSync(dirname(logFile), { recursive: true, force: true }))
+  const logFile = join(makeTempDir(t, 'pi-agy-settle-'), 'prompts.jsonl')
   const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
 
   // 1. Prompt reject (-32603) after writing STEP 17 QUOTA_EXHAUSTED -> specific QUOTA beats generic wrapper error.
@@ -5620,8 +5436,7 @@ test('runtime settlement handles DB hidden 17 on prompt reject, delayed DB write
   )
 
   // 4. Delayed DB step_type=17 written on next event-loop tick after empty end_turn is caught by single recheck.
-  const homeDelayed = mkdtempSync(join(tmpdir(), 'pi-agy-delayed-db-'))
-  t.after(() => rmSync(homeDelayed, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const homeDelayed = makeTempDir(t, 'pi-agy-delayed-db-')
   const runtimeDelayed = new AntigravityRuntime({
     config: { ...DEFAULT_CONFIG, command: fakeAgy, home: homeDelayed, requireDoorstop: false },
     spawnAcp: () => {
@@ -5670,7 +5485,7 @@ test('runtime settlement handles DB hidden 17 on prompt reject, delayed DB write
     log: { info() {}, warn() {} },
     onModelsChanged() {},
   })
-  t.after(() => runtimeDelayed.dispose())
+  addCleanup(t, () => runtimeDelayed.dispose())
   await assert.rejects(
     () =>
       collect(
@@ -5805,8 +5620,7 @@ test('CP3a fixes: EOF/stall after DB 17 QUOTA, missing-DB recheck, steer-during-
   const { PassThrough } = await import('node:stream')
 
   // 1. Hard quota in SQLite followed by EOF/exit routes through evidence-aware settlement (QUOTA, not transient TRANSPORT).
-  const homeQuotaEof = mkdtempSync(join(tmpdir(), 'pi-agy-quota-eof-'))
-  t.after(() => rmSync(homeQuotaEof, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const homeQuotaEof = makeTempDir(t, 'pi-agy-quota-eof-')
   const makeScriptedRuntime = (home, onPrompt, extraConfig = {}) =>
     new AntigravityRuntime({
       config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false, ...extraConfig },
@@ -5853,7 +5667,7 @@ test('CP3a fixes: EOF/stall after DB 17 QUOTA, missing-DB recheck, steer-during-
     stdout.end()
     terminate()
   })
-  t.after(() => rQuotaEof.dispose())
+  addCleanup(t, () => rQuotaEof.dispose())
   await assert.rejects(
     () =>
       collect(
@@ -5867,8 +5681,7 @@ test('CP3a fixes: EOF/stall after DB 17 QUOTA, missing-DB recheck, steer-during-
   )
 
   // 2. Idle stall with SQLite 17 QUOTA_EXHAUSTED routes via evidence-aware settlement (QUOTA, not TIMEOUT).
-  const homeStallQuota = mkdtempSync(join(tmpdir(), 'pi-agy-stall-quota-'))
-  t.after(() => rmSync(homeStallQuota, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const homeStallQuota = makeTempDir(t, 'pi-agy-stall-quota-')
   const rStallQuota = makeScriptedRuntime(
     homeStallQuota,
     () => {
@@ -5881,7 +5694,7 @@ test('CP3a fixes: EOF/stall after DB 17 QUOTA, missing-DB recheck, steer-during-
     },
     { turnInactivityTimeoutMs: 60 },
   )
-  t.after(() => rStallQuota.dispose())
+  addCleanup(t, () => rStallQuota.dispose())
   await assert.rejects(
     () =>
       collect(
@@ -5895,8 +5708,7 @@ test('CP3a fixes: EOF/stall after DB 17 QUOTA, missing-DB recheck, steer-during-
   )
 
   // 3. Delayed DB creation + delayed 17 after cancelled stop is caught by recheck with refreshed dbPathKind.
-  const homeDelayedCreate = mkdtempSync(join(tmpdir(), 'pi-agy-delay-create-'))
-  t.after(() => rmSync(homeDelayedCreate, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const homeDelayedCreate = makeTempDir(t, 'pi-agy-delay-create-')
   const rDelayCreate = new AntigravityRuntime({
     config: { ...DEFAULT_CONFIG, command: fakeAgy, home: homeDelayedCreate, requireDoorstop: false },
     spawnAcp: () => {
@@ -5936,7 +5748,7 @@ test('CP3a fixes: EOF/stall after DB 17 QUOTA, missing-DB recheck, steer-during-
     log: { info() {}, warn() {} },
     onModelsChanged() {},
   })
-  t.after(() => rDelayCreate.dispose())
+  addCleanup(t, () => rDelayCreate.dispose())
   await assert.rejects(
     () =>
       collect(
@@ -6080,11 +5892,10 @@ test('CP3a fixes: EOF/stall after DB 17 QUOTA, missing-DB recheck, steer-during-
   assert.equal(turnLateTool.canDeliverParkedTools, false)
 
   // 8. Superseding a segment during missingOrContradictory setImmediate recheck does not detach listener or fail the new segment.
-  const homeSteerRecheck = mkdtempSync(join(tmpdir(), 'pi-agy-steer-recheck-'))
-  t.after(() => rmSync(homeSteerRecheck, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const homeSteerRecheck = makeTempDir(t, 'pi-agy-steer-recheck-')
   let detachCount = 0
   const rSteerRecheck = makeScriptedRuntime(homeSteerRecheck, () => {})
-  t.after(() => rSteerRecheck.dispose())
+  addCleanup(t, () => rSteerRecheck.dispose())
   const fakeProc = {
     alive: true,
     hasExited: false,
@@ -6167,8 +5978,7 @@ test('done(tool_use) with still-parked calls fails and isolates instead of stopp
   // 2. Full AntigravityRuntime steer-race: steer prompt resolves end_turn before tool delivery,
   //    leaving parked call unresolved at done(tool_use) -> rejects TRANSPORT, isolates session, rebuilds next turn.
   const { PassThrough } = await import('node:stream')
-  const homeSteerEnd = mkdtempSync(join(tmpdir(), 'pi-agy-steer-ended-'))
-  t.after(() => rmSync(homeSteerEnd, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const homeSteerEnd = makeTempDir(t, 'pi-agy-steer-ended-')
   let sessionCount = 0
   let promptCount = 0
   let mcpServer = null
@@ -6244,7 +6054,7 @@ test('done(tool_use) with still-parked calls fails and isolates instead of stopp
     log: { info() {}, warn() {} },
     onModelsChanged() {},
   })
-  t.after(() => rSteerEnd.dispose())
+  addCleanup(t, () => rSteerEnd.dispose())
 
   const tool = { name: 'bash', description: 'Run shell.', parameters: { type: 'object' } }
   const step1 = await collect(
@@ -6310,6 +6120,29 @@ test('done(tool_use) with still-parked calls fails and isolates instead of stopp
   )
   assert.notEqual(rSteerEnd.conversations.get('S-STEER-END')?.session?.sessionId, firstSid)
 })
+
+function insertRecheckStep(db, idx, row) {
+  const meta = pbStringField(12, 'exec-1')
+  let errorDetails = null
+  let stepPayload = null
+  if (row.stepType === 14) {
+    stepPayload = pbStringField(1, row.userText ?? '')
+  } else if (row.stepType === 15) {
+    stepPayload = Buffer.concat([
+      ...(row.response ? [pbStringField(1, row.response)] : []),
+      ...(row.stopReason !== undefined ? [pbVarintField(12, row.stopReason)] : []),
+    ])
+  } else if (row.stepType === 17) {
+    errorDetails = Buffer.concat([
+      pbStringField(3, row.errorText),
+      pbStringField(10, row.errorText),
+    ])
+    stepPayload = pbBytesField(3, errorDetails)
+  }
+  db.prepare(
+    'INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, error_details, task_details, step_payload) VALUES (?, ?, ?, 0, ?, ?, NULL, ?)',
+  ).run(idx, row.stepType, row.status, meta, errorDetails, stepPayload)
+}
 
 test('r2 CP3a fixes: sticky text/banner across park->revoke, same-cause 429 cooldown merge, and contradictory/mismatched DB recheck', async (t) => {
   // 1. Sticky segment text & banner flags across invokeTool -> revoke -> refusal/max_tokens/end_turn.
@@ -6411,95 +6244,13 @@ test('r2 CP3a fixes: sticky text/banner across park->revoke, same-cause 429 cool
 
   // 3. Contradictory visible answer + end_turn + DB 17 rechecks once when DONE 15 lands next tick;
   //    completed FUNCTION_CALL/MAX_TOKENS not matching end_turn/refusal also rechecks once and catches delayed 17.
-  const { DatabaseSync } = await import('node:sqlite')
-  const { mkdirSync } = await import('node:fs')
-  const varint = (n) => {
-    const out = []
-    let v = BigInt(n)
-    while (v >= 0x80n) {
-      out.push(Number((v & 0x7fn) | 0x80n))
-      v >>= 7n
-    }
-    out.push(Number(v))
-    return Buffer.from(out)
-  }
-  const strField = (num, text) => {
-    const b = Buffer.from(text, 'utf8')
-    return Buffer.concat([varint((num << 3) | 2), varint(b.length), b])
-  }
-  const bytesField = (num, buf) =>
-    Buffer.concat([varint((num << 3) | 2), varint(buf.length), buf])
-  const varintField = (num, val) =>
-    Buffer.concat([varint((num << 3) | 0), varint(val)])
-
-  const setupDb = (home, sid, setupRows) => {
-    const convDir = join(home, 'agy', 'conversations')
-    mkdirSync(convDir, { recursive: true })
-    const dbPath = join(convDir, `${sid}.db`)
-    const db = new DatabaseSync(dbPath)
-    try {
-      db.exec(`
-        CREATE TABLE steps (
-          idx INTEGER PRIMARY KEY,
-          step_type INTEGER NOT NULL,
-          status INTEGER NOT NULL,
-          has_subtrajectory INTEGER NOT NULL DEFAULT 0,
-          metadata BLOB,
-          error_details BLOB,
-          task_details BLOB,
-          step_payload BLOB
-        );
-        CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);
-        CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);
-      `)
-      setupRows(db)
-    } finally {
-      db.close()
-    }
-    return dbPath
-  }
-  const makeDirectRuntime = (home) =>
-    new AntigravityRuntime({
-      config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false },
-      spawnAcp: () => {
-        throw new Error('unexpected spawnAcp')
-      },
-      runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
-      log: { info() {}, warn() {} },
-      onModelsChanged() {},
-    })
-  const insertStep = (db, idx, row) => {
-    const meta = strField(12, 'exec-1')
-    let errorDetails = null
-    let stepPayload = null
-    if (row.stepType === 14) {
-      stepPayload = strField(1, row.userText ?? '')
-    } else if (row.stepType === 15) {
-      stepPayload = Buffer.concat([
-        ...(row.response ? [strField(1, row.response)] : []),
-        ...(row.stopReason !== undefined ? [varintField(12, row.stopReason)] : []),
-      ])
-    } else if (row.stepType === 17) {
-      errorDetails = Buffer.concat([
-        strField(3, row.errorText),
-        strField(10, row.errorText),
-      ])
-      stepPayload = bytesField(3, errorDetails)
-    }
-    db.prepare(
-      'INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, error_details, task_details, step_payload) VALUES (?, ?, ?, 0, ?, ?, NULL, ?)',
-    ).run(idx, row.stepType, row.status, meta, errorDetails, stepPayload)
-  }
-
   // 3a. Visible answer + end_turn + step 17 -> DONE 15 STOP_PATTERN written on next tick clears 17 and allows clean checkpoint.
-  const homeContradict = mkdtempSync(join(tmpdir(), 'pi-agy-contradict-recheck-'))
-  t.after(() => rmSync(homeContradict, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const homeContradict = makeTempDir(t, 'pi-agy-contradict-recheck-')
   const sidContradict = 's-contradict-1'
-  const dbPathContradict = setupDb(homeContradict, sidContradict, (db) => {
-    insertStep(db, 1, { stepType: 14, status: 3, userText: 'hi' })
+  const dbPathContradict = seedSessionDb(homeContradict, sidContradict, (db) => {
+    insertRecheckStep(db, 1, { stepType: 14, status: 3, userText: 'hi' })
   })
-  const rContradict = makeDirectRuntime(homeContradict)
-  t.after(() => rContradict.dispose())
+  const rContradict = makeDirectRuntime(t, homeContradict)
   const procContradict = {
     alive: true,
     hasExited: false,
@@ -6507,7 +6258,7 @@ test('r2 CP3a fixes: sticky text/banner across park->revoke, same-cause 429 cool
     cancel() {},
     async prompt() {
       const db = new DatabaseSync(dbPathContradict)
-      insertStep(db, 2, { stepType: 17, status: 3, errorText: 'UNAVAILABLE (code 503): transient' })
+      insertRecheckStep(db, 2, { stepType: 17, status: 3, errorText: 'UNAVAILABLE (code 503): transient' })
       db.close()
       turnContradict.onUpdate({
         sessionUpdate: 'agent_message_chunk',
@@ -6515,7 +6266,7 @@ test('r2 CP3a fixes: sticky text/banner across park->revoke, same-cause 429 cool
       })
       setImmediate(() => {
         const db2 = new DatabaseSync(dbPathContradict)
-        insertStep(db2, 3, { stepType: 15, status: 3, response: 'Recovered final answer', stopReason: 2 })
+        insertRecheckStep(db2, 3, { stepType: 15, status: 3, response: 'Recovered final answer', stopReason: 2 })
         db2.close()
       })
       return { stopReason: 'end_turn' }
@@ -6546,14 +6297,12 @@ test('r2 CP3a fixes: sticky text/banner across park->revoke, same-cause 429 cool
   assert.equal(turnContradict.latestSettlement?.canBecomeCleanCheckpoint, true)
 
   // 3b. Completed FUNCTION_CALL (10) when RPC says end_turn -> rechecks once and catches delayed 17.
-  const homeMismatch = mkdtempSync(join(tmpdir(), 'pi-agy-mismatch-recheck-'))
-  t.after(() => rmSync(homeMismatch, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const homeMismatch = makeTempDir(t, 'pi-agy-mismatch-recheck-')
   const sidMismatch = 's-mismatch-1'
-  const dbPathMismatch = setupDb(homeMismatch, sidMismatch, (db) => {
-    insertStep(db, 1, { stepType: 14, status: 3, userText: 'hi' })
+  const dbPathMismatch = seedSessionDb(homeMismatch, sidMismatch, (db) => {
+    insertRecheckStep(db, 1, { stepType: 14, status: 3, userText: 'hi' })
   })
-  const rMismatch = makeDirectRuntime(homeMismatch)
-  t.after(() => rMismatch.dispose())
+  const rMismatch = makeDirectRuntime(t, homeMismatch)
   const procMismatch = {
     alive: true,
     hasExited: false,
@@ -6561,7 +6310,7 @@ test('r2 CP3a fixes: sticky text/banner across park->revoke, same-cause 429 cool
     cancel() {},
     async prompt() {
       const db = new DatabaseSync(dbPathMismatch)
-      insertStep(db, 2, { stepType: 15, status: 3, response: 'tool intent', stopReason: 10 })
+      insertRecheckStep(db, 2, { stepType: 15, status: 3, response: 'tool intent', stopReason: 10 })
       db.close()
       turnMismatch.onUpdate({
         sessionUpdate: 'agent_message_chunk',
@@ -6569,7 +6318,7 @@ test('r2 CP3a fixes: sticky text/banner across park->revoke, same-cause 429 cool
       })
       setImmediate(() => {
         const db2 = new DatabaseSync(dbPathMismatch)
-        insertStep(db2, 3, { stepType: 17, status: 3, errorText: 'QUOTA_EXHAUSTED: daily quota exhausted' })
+        insertRecheckStep(db2, 3, { stepType: 17, status: 3, errorText: 'QUOTA_EXHAUSTED: daily quota exhausted' })
         db2.close()
       })
       return { stopReason: 'end_turn' }
@@ -6601,355 +6350,76 @@ test('r2 CP3a fixes: sticky text/banner across park->revoke, same-cause 429 cool
 })
 
 test('r3 CP3a fixes: recheck retains first step 17 on unreadable/short reread and recovers for visible refusal/max_tokens', async (t) => {
-  const { DatabaseSync } = await import('node:sqlite')
-  const { mkdirSync, unlinkSync, writeFileSync } = await import('node:fs')
-  const varint = (n) => {
-    const out = []
-    let v = BigInt(n)
-    while (v >= 0x80n) {
-      out.push(Number((v & 0x7fn) | 0x80n))
-      v >>= 7n
-    }
-    out.push(Number(v))
-    return Buffer.from(out)
-  }
-  const strField = (num, text) => {
-    const b = Buffer.from(text, 'utf8')
-    return Buffer.concat([varint((num << 3) | 2), varint(b.length), b])
-  }
-  const bytesField = (num, buf) =>
-    Buffer.concat([varint((num << 3) | 2), varint(buf.length), buf])
-  const varintField = (num, val) =>
-    Buffer.concat([varint((num << 3) | 0), varint(val)])
-
-  const setupDb = (home, sid, setupRows) => {
-    const convDir = join(home, 'agy', 'conversations')
-    mkdirSync(convDir, { recursive: true })
-    const dbPath = join(convDir, `${sid}.db`)
-    const db = new DatabaseSync(dbPath)
-    try {
-      db.exec(`
-        CREATE TABLE steps (
-          idx INTEGER PRIMARY KEY,
-          step_type INTEGER NOT NULL,
-          status INTEGER NOT NULL,
-          has_subtrajectory INTEGER NOT NULL DEFAULT 0,
-          metadata BLOB,
-          error_details BLOB,
-          task_details BLOB,
-          step_payload BLOB
-        );
-        CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);
-        CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);
-      `)
-      setupRows(db)
-    } finally {
-      db.close()
-    }
-    return dbPath
-  }
-  const insertStep = (db, idx, row) => {
-    const meta = strField(12, 'exec-1')
-    let errorDetails = null
-    let stepPayload = null
-    if (row.stepType === 14) {
-      stepPayload = strField(1, row.userText ?? '')
-    } else if (row.stepType === 15) {
-      stepPayload = Buffer.concat([
-        ...(row.response ? [strField(1, row.response)] : []),
-        ...(row.stopReason !== undefined ? [varintField(12, row.stopReason)] : []),
-      ])
-    } else if (row.stepType === 17) {
-      errorDetails = Buffer.concat([
-        strField(3, row.errorText),
-        strField(10, row.errorText),
-      ])
-      stepPayload = bytesField(3, errorDetails)
-    }
-    db.prepare(
-      'INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, error_details, task_details, step_payload) VALUES (?, ?, ?, 0, ?, ?, NULL, ?)',
-    ).run(idx, row.stepType, row.status, meta, errorDetails, stepPayload)
-  }
-  const makeDirectRuntime = (home) =>
-    new AntigravityRuntime({
-      config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false },
-      spawnAcp: () => {
-        throw new Error('unexpected spawnAcp')
-      },
-      runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
-      log: { info() {}, warn() {} },
-      onModelsChanged() {},
+  const { unlinkSync, writeFileSync } = await import('node:fs')
+  const quota = 'QUOTA_EXHAUSTED: daily quota exhausted'
+  const transient = 'UNAVAILABLE (code 503): transient'
+  for (const scenario of [
+    { name: 'unreadable', initial: quota, error: 'QUOTA' },
+    { name: 'short', error: 'SERVER' },
+    { name: 'refusal', text: 'Cannot comply with that request.', stop: 11, kind: 'stop' },
+    { name: 'max_tokens', text: 'Partial output before max tokens', stop: 3, kind: 'continue' },
+    { name: 'newer-error', error: 'QUOTA' },
+  ]) {
+    const { name, text = 'Visible answer before reread' } = scenario
+    const home = makeTempDir(t, 'pi-agy-recheck-')
+    const runtime = makeDirectRuntime(t, home)
+    const turn = new AcpTurn()
+    const path = seedSessionDb(home, name, (db) => {
+      insertRecheckStep(db, 1, { stepType: 14, status: 3, userText: 'hi' })
     })
-
-  // 1. First read sees step 17 + visible answer, then DB becomes unreadable before recheck -> retains first failure.
-  const homeUnreadable = mkdtempSync(join(tmpdir(), 'pi-agy-recheck-unreadable-'))
-  t.after(() => rmSync(homeUnreadable, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
-  const sidUnreadable = 's-recheck-unreadable'
-  const dbPathUnreadable = setupDb(homeUnreadable, sidUnreadable, (db) => {
-    insertStep(db, 1, { stepType: 14, status: 3, userText: 'hi' })
-  })
-  const rUnreadable = makeDirectRuntime(homeUnreadable)
-  t.after(() => rUnreadable.dispose())
-  const turnUnreadable = new AcpTurn()
-  const procUnreadable = {
-    alive: true,
-    hasExited: false,
-    detachListener() {},
-    cancel() {},
-    async prompt() {
-      const db = new DatabaseSync(dbPathUnreadable)
-      insertStep(db, 2, { stepType: 17, status: 3, errorText: 'QUOTA_EXHAUSTED: daily quota exhausted' })
-      db.close()
-      turnUnreadable.onUpdate({
-        sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: 'Visible answer before unreadable reread' },
-      })
-      setImmediate(() => {
-        unlinkSync(dbPathUnreadable)
-        writeFileSync(dbPathUnreadable, 'not-a-sqlite-db')
-      })
-      return { stopReason: 'end_turn' }
-    },
+    const proc = {
+      alive: true,
+      hasExited: false,
+      detachListener() {},
+      cancel() {},
+      async prompt() {
+        const db = new DatabaseSync(path)
+        try {
+          insertRecheckStep(db, 2, { stepType: 17, status: 3, errorText: scenario.initial ?? transient })
+        } finally {
+          db.close()
+        }
+        turn.onUpdate({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } })
+        setImmediate(() => {
+          if (name === 'unreadable') {
+            unlinkSync(path)
+            writeFileSync(path, 'not-a-sqlite-db')
+            return
+          }
+          const next = new DatabaseSync(path)
+          try {
+            if (name === 'short') {
+              next.exec('DELETE FROM steps WHERE idx >= 2')
+              insertRecheckStep(next, 2, { stepType: 15, status: 3, response: 'Replaced step', stopReason: 2 })
+            } else if (name === 'newer-error') {
+              insertRecheckStep(next, 3, { stepType: 17, status: 3, errorText: quota })
+            } else {
+              insertRecheckStep(next, 3, { stepType: 15, status: 3, response: text, stopReason: scenario.stop })
+            }
+          } finally {
+            next.close()
+          }
+        })
+        return { stopReason: scenario.stop ? name : 'end_turn' }
+      },
+    }
+    const conv = {
+      key: name, inUse: true, ephemeral: false, needsRebuild: false,
+      poisonedSignature: false, lastUsedMs: 0, issuedIds: new Set(),
+      session: { sessionId: name, process: proc, metaFloorIdx: null },
+    }
+    const ok = await runtime.runPromptSegment(
+      conv, turn, proc, conv.session, [{ type: 'text', text: 'hi' }], turn.claimSegment(),
+    )
+    assert.equal(ok, !scenario.error, name)
+    assert.equal(turn.latestSettlement?.kind, scenario.kind ?? 'error', name)
+    if (scenario.error) assert.equal(turn.latestSettlement.error?.code, scenario.error, name)
+    else assert.equal(turn.latestSettlement.canBecomeCleanCheckpoint, false, name)
   }
-  const convUnreadable = {
-    key: 'K-UNREADABLE',
-    inUse: true,
-    ephemeral: false,
-    needsRebuild: false,
-    poisonedSignature: false,
-    lastUsedMs: 0,
-    issuedIds: new Set(),
-    session: { sessionId: sidUnreadable, process: procUnreadable, metaFloorIdx: null },
-  }
-  const okUnreadable = await rUnreadable['runPromptSegment'](
-    convUnreadable,
-    turnUnreadable,
-    procUnreadable,
-    convUnreadable.session,
-    [{ type: 'text', text: 'hi' }],
-    turnUnreadable.claimSegment(),
-  )
-  assert.equal(okUnreadable, false)
-  assert.equal(turnUnreadable.latestSettlement?.kind, 'error')
-  assert.equal(turnUnreadable.latestSettlement?.error?.code, 'QUOTA')
-
-  // 2. First read sees step 17 + visible answer, then DB is shortened to an old DONE 15 at idx <= errorIdx -> retains first failure.
-  const homeShort = mkdtempSync(join(tmpdir(), 'pi-agy-recheck-short-'))
-  t.after(() => rmSync(homeShort, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
-  const sidShort = 's-recheck-short'
-  const dbPathShort = setupDb(homeShort, sidShort, (db) => {
-    insertStep(db, 1, { stepType: 14, status: 3, userText: 'hi' })
-  })
-  const rShort = makeDirectRuntime(homeShort)
-  t.after(() => rShort.dispose())
-  const turnShort = new AcpTurn()
-  const procShort = {
-    alive: true,
-    hasExited: false,
-    detachListener() {},
-    cancel() {},
-    async prompt() {
-      const db = new DatabaseSync(dbPathShort)
-      insertStep(db, 2, { stepType: 17, status: 3, errorText: 'UNAVAILABLE (code 503): transient' })
-      db.close()
-      turnShort.onUpdate({
-        sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: 'Visible answer before short reread' },
-      })
-      setImmediate(() => {
-        const db2 = new DatabaseSync(dbPathShort)
-        db2.exec('DELETE FROM steps WHERE idx >= 2')
-        insertStep(db2, 2, { stepType: 15, status: 3, response: 'Replaced step', stopReason: 2 })
-        db2.close()
-      })
-      return { stopReason: 'end_turn' }
-    },
-  }
-  const convShort = {
-    key: 'K-SHORT',
-    inUse: true,
-    ephemeral: false,
-    needsRebuild: false,
-    poisonedSignature: false,
-    lastUsedMs: 0,
-    issuedIds: new Set(),
-    session: { sessionId: sidShort, process: procShort, metaFloorIdx: null },
-  }
-  const okShort = await rShort['runPromptSegment'](
-    convShort,
-    turnShort,
-    procShort,
-    convShort.session,
-    [{ type: 'text', text: 'hi' }],
-    turnShort.claimSegment(),
-  )
-  assert.equal(okShort, false)
-  assert.equal(turnShort.latestSettlement?.kind, 'error')
-  assert.equal(turnShort.latestSettlement?.error?.code, 'SERVER')
-
-  // 3. Visible refusal + step 17 -> late valid DONE 15 (CONTENT_FILTER) recovers to stop (not clean checkpoint).
-  const homeRefusal = mkdtempSync(join(tmpdir(), 'pi-agy-recheck-refusal-'))
-  t.after(() => rmSync(homeRefusal, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
-  const sidRefusal = 's-recheck-refusal'
-  const dbPathRefusal = setupDb(homeRefusal, sidRefusal, (db) => {
-    insertStep(db, 1, { stepType: 14, status: 3, userText: 'hi' })
-  })
-  const rRefusal = makeDirectRuntime(homeRefusal)
-  t.after(() => rRefusal.dispose())
-  const turnRefusal = new AcpTurn()
-  const procRefusal = {
-    alive: true,
-    hasExited: false,
-    detachListener() {},
-    cancel() {},
-    async prompt() {
-      const db = new DatabaseSync(dbPathRefusal)
-      insertStep(db, 2, { stepType: 17, status: 3, errorText: 'UNAVAILABLE (code 503): transient' })
-      db.close()
-      turnRefusal.onUpdate({
-        sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: 'Cannot comply with that request.' },
-      })
-      setImmediate(() => {
-        const db2 = new DatabaseSync(dbPathRefusal)
-        insertStep(db2, 3, { stepType: 15, status: 3, response: 'Cannot comply with that request.', stopReason: 11 })
-        db2.close()
-      })
-      return { stopReason: 'refusal' }
-    },
-  }
-  const convRefusal = {
-    key: 'K-REFUSAL',
-    inUse: true,
-    ephemeral: false,
-    needsRebuild: false,
-    poisonedSignature: false,
-    lastUsedMs: 0,
-    issuedIds: new Set(),
-    session: { sessionId: sidRefusal, process: procRefusal, metaFloorIdx: null },
-  }
-  const okRefusal = await rRefusal['runPromptSegment'](
-    convRefusal,
-    turnRefusal,
-    procRefusal,
-    convRefusal.session,
-    [{ type: 'text', text: 'hi' }],
-    turnRefusal.claimSegment(),
-  )
-  assert.equal(okRefusal, true)
-  assert.equal(turnRefusal.latestSettlement?.kind, 'stop')
-  assert.equal(turnRefusal.latestSettlement?.canBecomeCleanCheckpoint, false)
-
-  // 4. Visible max_tokens + step 17 -> late valid DONE 15 (MAX_TOKENS) recovers to continue.
-  const homeMaxTok = mkdtempSync(join(tmpdir(), 'pi-agy-recheck-maxtok-'))
-  t.after(() => rmSync(homeMaxTok, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
-  const sidMaxTok = 's-recheck-maxtok'
-  const dbPathMaxTok = setupDb(homeMaxTok, sidMaxTok, (db) => {
-    insertStep(db, 1, { stepType: 14, status: 3, userText: 'hi' })
-  })
-  const rMaxTok = makeDirectRuntime(homeMaxTok)
-  t.after(() => rMaxTok.dispose())
-  const turnMaxTok = new AcpTurn()
-  const procMaxTok = {
-    alive: true,
-    hasExited: false,
-    detachListener() {},
-    cancel() {},
-    async prompt() {
-      const db = new DatabaseSync(dbPathMaxTok)
-      insertStep(db, 2, { stepType: 17, status: 3, errorText: 'UNAVAILABLE (code 503): transient' })
-      db.close()
-      turnMaxTok.onUpdate({
-        sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: 'Partial output before max tokens' },
-      })
-      setImmediate(() => {
-        const db2 = new DatabaseSync(dbPathMaxTok)
-        insertStep(db2, 3, { stepType: 15, status: 3, response: 'Partial output before max tokens', stopReason: 3 })
-        db2.close()
-      })
-      return { stopReason: 'max_tokens' }
-    },
-  }
-  const convMaxTok = {
-    key: 'K-MAXTOK',
-    inUse: true,
-    ephemeral: false,
-    needsRebuild: false,
-    poisonedSignature: false,
-    lastUsedMs: 0,
-    issuedIds: new Set(),
-    session: { sessionId: sidMaxTok, process: procMaxTok, metaFloorIdx: null },
-  }
-  const okMaxTok = await rMaxTok['runPromptSegment'](
-    convMaxTok,
-    turnMaxTok,
-    procMaxTok,
-    convMaxTok.session,
-    [{ type: 'text', text: 'hi' }],
-    turnMaxTok.claimSegment(),
-  )
-  assert.equal(okMaxTok, true)
-  assert.equal(turnMaxTok.latestSettlement?.kind, 'continue')
-  assert.equal(turnMaxTok.latestSettlement?.canBecomeCleanCheckpoint, false)
-
-  // 5. First read sees step 17 (503) + visible answer, then newer step 17 (QUOTA) lands -> reports newer QUOTA failure.
-  const homeNewerErr = mkdtempSync(join(tmpdir(), 'pi-agy-recheck-newererr-'))
-  t.after(() => rmSync(homeNewerErr, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
-  const sidNewerErr = 's-recheck-newererr'
-  const dbPathNewerErr = setupDb(homeNewerErr, sidNewerErr, (db) => {
-    insertStep(db, 1, { stepType: 14, status: 3, userText: 'hi' })
-  })
-  const rNewerErr = makeDirectRuntime(homeNewerErr)
-  t.after(() => rNewerErr.dispose())
-  const turnNewerErr = new AcpTurn()
-  const procNewerErr = {
-    alive: true,
-    hasExited: false,
-    detachListener() {},
-    cancel() {},
-    async prompt() {
-      const db = new DatabaseSync(dbPathNewerErr)
-      insertStep(db, 2, { stepType: 17, status: 3, errorText: 'UNAVAILABLE (code 503): transient' })
-      db.close()
-      turnNewerErr.onUpdate({
-        sessionUpdate: 'agent_message_chunk',
-        content: { type: 'text', text: 'Partial output before newer error' },
-      })
-      setImmediate(() => {
-        const db2 = new DatabaseSync(dbPathNewerErr)
-        insertStep(db2, 3, { stepType: 17, status: 3, errorText: 'QUOTA_EXHAUSTED: daily quota exhausted' })
-        db2.close()
-      })
-      return { stopReason: 'end_turn' }
-    },
-  }
-  const convNewerErr = {
-    key: 'K-NEWERERR',
-    inUse: true,
-    ephemeral: false,
-    needsRebuild: false,
-    poisonedSignature: false,
-    lastUsedMs: 0,
-    issuedIds: new Set(),
-    session: { sessionId: sidNewerErr, process: procNewerErr, metaFloorIdx: null },
-  }
-  const okNewerErr = await rNewerErr['runPromptSegment'](
-    convNewerErr,
-    turnNewerErr,
-    procNewerErr,
-    convNewerErr.session,
-    [{ type: 'text', text: 'hi' }],
-    turnNewerErr.claimSegment(),
-  )
-  assert.equal(okNewerErr, false)
-  assert.equal(turnNewerErr.latestSettlement?.kind, 'error')
-  assert.equal(turnNewerErr.latestSettlement?.error?.code, 'QUOTA')
 })
 
 test('v0.4 §6: U2 partial -> rollback -> model select fails -> U3 delivers U2 exactly once without dirty 15', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-s6-u2-'))
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logDir = makeTempDir(t, 'pi-agy-s6-u2-')
   const logFile = join(logDir, 'prompts.jsonl')
   const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
 
@@ -7157,8 +6627,7 @@ test('v0.4 §6: isolated old session late chunks and MCP requests cannot affect 
 })
 
 test('v0.4 §6: SID-only update between turns isolates session instead of discarding, while config_option_update stays live', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-between-upd-'))
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logDir = makeTempDir(t, 'pi-agy-between-upd-')
   const logFile = join(logDir, 'prompts.jsonl')
   const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
   const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] }
@@ -7498,8 +6967,7 @@ test('v0.4 §6: maxLiveSessions=1 blocks preemption while session A closeSession
 })
 
 test('v0.5 §2.3: prefix content key rejects unchanged-id edits, multi-turn v1 verifies contiguous segments, single-turn v1 restores', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-s6-v1-'))
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logDir = makeTempDir(t, 'pi-agy-s6-v1-')
   const logFile = join(logDir, 'prompts.jsonl')
   const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile, FAKE_AGY_REALISTIC_STEPS: '1' } })
 
@@ -7676,8 +7144,7 @@ test('v0.5 §2.3: prefix content key rejects unchanged-id edits, multi-turn v1 v
 })
 
 test('v0.5 §2.3: multi-turn v1 proves tool rounds and rejects hasHistory, schema delta, mixed media, and external assistant', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-s6-v1-tools-'))
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logDir = makeTempDir(t, 'pi-agy-s6-v1-tools-')
   const logFile = join(logDir, 'prompts.jsonl')
   const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile, FAKE_AGY_REALISTIC_STEPS: '1' } })
   const tools = [{ name: 'bash', description: 'Run', parameters: { type: 'object', properties: { cmd: { type: 'string' } } } }]
@@ -8042,8 +7509,7 @@ test('CP3b #177: splitSystem error never leaks activeStreams and reused SID rest
 })
 
 test('CP3b #175: dedup preserves trajectory variants, keeps empty knownTools {}, rejects unprovable v1, and rechecks DB after resume/fork', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-cp3b-175-'))
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logDir = makeTempDir(t, 'pi-agy-cp3b-175-')
   const logFile = join(logDir, 'prompts.jsonl')
   const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
   const toolA = {
@@ -8228,8 +7694,7 @@ test('CP3b #175: dedup preserves trajectory variants, keeps empty knownTools {},
 })
 
 test('CP3b #179 & #213: binds payload/pendingAnswer at capture, rejects bogus DB 15, keeps dormant on abort, guards live_fast, retains multi-turn clean_checkpoint', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-cp3b-179-'))
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logDir = makeTempDir(t, 'pi-agy-cp3b-179-')
   const logFile = join(logDir, 'prompts.jsonl')
   const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
 
@@ -8413,8 +7878,7 @@ test('CP3b #179 & #213: binds payload/pendingAnswer at capture, rejects bogus DB
 })
 
 test('CP3b #185, #183, #239: retained same-provider partial allows capture & rematch, incremental digest matches full, and logs sanitize errors', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-cp3b-185-'))
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logDir = makeTempDir(t, 'pi-agy-cp3b-185-')
   const logFile = join(logDir, 'prompts.jsonl')
   const warnLogs = []
   const { runtime, home } = makeRuntime(t, {
@@ -8682,8 +8146,7 @@ test('CP3b #185, #183, #239: retained same-provider partial allows capture & rem
 })
 
 test('CP3b §4: actual ACP disconnect while parked halts permanently via streamPi when results missing, surfaces transient error when results present, and recovers cleanly on next turn', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-disc-'))
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logDir = makeTempDir(t, 'pi-agy-disc-')
   const logFile = join(logDir, 'prompts.jsonl')
   const { runtime } = makeRuntime(t, {
     env: { FAKE_AGY_LOG: logFile, FAKE_AGY_REALISTIC_STEPS: '1' },
@@ -9158,8 +8621,7 @@ test('CP3b §4: onPayload tool call mutation, steer revalidation failure, and fa
 })
 
 test('CP3b §4 & #196: >2 consecutive parked batches reuse single live ACP session, and unproven middle step never loops and preserves logical history', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-consec-'))
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logDir = makeTempDir(t, 'pi-agy-consec-')
   const logFile = join(logDir, 'prompts.jsonl')
   const { runtime, home } = makeRuntime(t, {
     config: { parkSettleMs: DEFAULT_CONFIG.parkSettleMs },
@@ -9274,7 +8736,7 @@ test('CP3b §4 & #196: >2 consecutive parked batches reuse single live ACP sessi
   // B. Unproven middle step in Round 2 (Round 1 proven -> Round 2 step stays incomplete -> Round 3):
   //    Never advances snapshot past Round 1, never loops, and preserves full logical history on next turn!
   const { PassThrough: MidPassThrough } = await import('node:stream')
-  const homeMid = mkdtempSync(join(tmpdir(), 'pi-agy-unproven-mid-'))
+  const homeMid = makeTempDir(t, 'pi-agy-unproven-mid-')
   const midPrompts = []
   const varintM = (n) => {
     const out = []
@@ -9405,10 +8867,7 @@ test('CP3b §4 & #196: >2 consecutive parked batches reuse single live ACP sessi
     log: { info() {}, warn() {} },
     onModelsChanged() {},
   })
-  t.after(async () => {
-    await rMid.dispose()
-    rmSync(homeMid, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
-  })
+  addCleanup(t, () => rMid.dispose())
 
   const uMid = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'run 3 rounds' }] }
   const p1 = await collect(rMid.stream({ model: 'gemini-4-argon', sessionId: 'S-UNPROVEN-MID', tools, messages: [uMid] }))
@@ -9469,40 +8928,15 @@ test('CP3b §4 & #212: missing 14 rejected, appended 132 + post-tool 17 verified
   const { PassThrough } = await import('node:stream')
   const { DatabaseSync } = await import('node:sqlite')
   const { mkdirSync } = await import('node:fs')
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-212-'))
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logDir = makeTempDir(t, 'pi-agy-212-')
   const logFile = join(logDir, 'prompts.jsonl')
 
-  const varint = (n) => {
-    const out = []
-    let v = BigInt(n)
-    while (v >= 0x80n) {
-      out.push(Number((v & 0x7fn) | 0x80n))
-      v >>= 7n
-    }
-    out.push(Number(v))
-    return Buffer.from(out)
-  }
-  const strField = (num, text) => {
-    const b = Buffer.from(text, 'utf8')
-    return Buffer.concat([varint((num << 3) | 2), varint(b.length), b])
-  }
-  const bytesField = (num, buf) =>
-    Buffer.concat([varint((num << 3) | 2), varint(buf.length), buf])
-  const varintField = (num, val) =>
-    Buffer.concat([varint((num << 3) | 0), varint(val)])
+  const varint = pbVarint
+  const strField = pbStringField
+  const bytesField = pbBytesField
+  const varintField = pbVarintField
   const encodeGenaiValueString = (str) => strField(3, str)
-  const encodeGenaiStruct = (obj) =>
-    Buffer.concat(
-      Object.entries(obj).map(([k, v]) => {
-        const f64 = Buffer.allocUnsafe(8)
-        f64.writeDoubleLE(Number(v), 0)
-        const val = typeof v === 'number'
-          ? Buffer.concat([varint((2 << 3) | 1), f64])
-          : strField(3, String(v))
-        return bytesField(1, Buffer.concat([strField(1, k), bytesField(2, val)]))
-      }),
-    )
+
   const encodeGenericDone = (id, name, args, resultText) => {
     const mcpCall = Buffer.concat([strField(1, name), strField(2, 'host'), bytesField(3, encodeGenaiStruct(args))])
     const callStep = Buffer.concat([strField(1, id), bytesField(6, mcpCall)])
@@ -9547,7 +8981,7 @@ test('CP3b §4 & #212: missing 14 rejected, appended 132 + post-tool 17 verified
   // 2. Appended 132 DONE (after preDeliverCursors) followed by post-tool 15 partial + 17 503 error:
   //    Must verify appended 132 boundary BEFORE 17, advance snapshot to appended 132, and reuse same session on retry!
   {
-    const homeApp = mkdtempSync(join(tmpdir(), 'pi-agy-appended132-'))
+    const homeApp = makeTempDir(t, 'pi-agy-appended132-')
     let mcpServer = null
     let promptNum = 0
     const seenPrompts = []
@@ -9632,10 +9066,7 @@ test('CP3b §4 & #212: missing 14 rejected, appended 132 + post-tool 17 verified
       log: { info() {}, warn() {} },
       onModelsChanged() {},
     })
-    t.after(async () => {
-      await rApp.dispose()
-      rmSync(homeApp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
-    })
+    addCleanup(t, () => rApp.dispose())
 
     const tools = [{ name: 'bash', description: 'Run', parameters: { type: 'object' } }]
     const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'run app' }] }
@@ -9751,7 +9182,7 @@ test('CP3b §4 & #212: missing 14 rejected, appended 132 + post-tool 17 verified
 
     // (b) Steer + toolC delta failing after pre-steer 132 DONE:
     //     Verify pre-steer cursor + preSteerKnownTools (alpha+beta, NOT gamma) are preserved cleanly!
-    const homeSteerKt = mkdtempSync(join(tmpdir(), 'pi-agy-steer-kt-'))
+    const homeSteerKt = makeTempDir(t, 'pi-agy-steer-kt-')
     let steerMcp = null
     let steerPromptIdx = 0
     const steerLogs = []
@@ -9843,10 +9274,7 @@ test('CP3b §4 & #212: missing 14 rejected, appended 132 + post-tool 17 verified
       log: { info() {}, warn() {} },
       onModelsChanged() {},
     })
-    t.after(async () => {
-      await rSteerKt.dispose()
-      rmSync(homeSteerKt, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
-    })
+    addCleanup(t, () => rSteerKt.dispose())
 
     const uS1 = { id: 'us1', role: 'user', content: [{ type: 'text', text: 'run pre-steer' }] }
     const pS1 = await collect(rSteerKt.stream({ model: 'gemini-4-argon', sessionId: 'S-STEER-KT', tools: [toolA, toolB], messages: [uS1] }))
@@ -9883,7 +9311,7 @@ test('CP3b §4 & #212: missing 14 rejected, appended 132 + post-tool 17 verified
   // 4. Steer + tools where 132 only appears AFTER 14_2 (cannot prove 2nd 14 contiguous with 14_1+132):
   //    Must fall back to pre-batch snapshot (never a dirty mixed cursor) and recover cleanly on retry.
   {
-    const homeSteerFallback = mkdtempSync(join(tmpdir(), 'pi-agy-steer-fb-'))
+    const homeSteerFallback = makeTempDir(t, 'pi-agy-steer-fb-')
     let fbMcp = null
     let fbPromptIdx = 0
     const fbPrompts = []
@@ -9972,10 +9400,7 @@ test('CP3b §4 & #212: missing 14 rejected, appended 132 + post-tool 17 verified
       log: { info() {}, warn() {} },
       onModelsChanged() {},
     })
-    t.after(async () => {
-      await rSteerFb.dispose()
-      rmSync(homeSteerFallback, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
-    })
+    addCleanup(t, () => rSteerFb.dispose())
 
     const toolA = { name: 'alpha', description: 'A', parameters: { type: 'object' } }
     const uF1 = { id: 'uf1', role: 'user', content: [{ type: 'text', text: 'run fb' }] }
@@ -10624,8 +10049,7 @@ test('CP3b #273 part2: post-open verification or assertValid failure cleans up u
   // 4. True post-open mismatch (via AcpProcess.prototype.resumeSession, no openSessionWithTenant mock)
   //    on longer branch B while live session A was active cannot leave B used as A.
   {
-    const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-true-postopen-'))
-    t.after(() => rmSync(logDir, { recursive: true, force: true }))
+    const logDir = makeTempDir(t, 'pi-agy-true-postopen-')
     const logFile = join(logDir, 'prompts.jsonl')
     const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
 
@@ -10710,8 +10134,7 @@ test('CP3b #273 part2: post-open verification or assertValid failure cleans up u
 test('CP3b #279 part4: pre-dispatch rechecks catch late update during model config, delayed 14/15 after 503 no_new_steps, and max_tokens continuation invalidation', async (t) => {
   // 1. Late update while awaiting selectModelAndEffort isolates old session; startSegment never prompts detached SID and replans cleanly.
   {
-    const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-late-cfg-'))
-    t.after(() => rmSync(logDir, { recursive: true, force: true }))
+    const logDir = makeTempDir(t, 'pi-agy-late-cfg-')
     const logFile = join(logDir, 'prompts.jsonl')
     const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
     const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] }
@@ -10763,8 +10186,7 @@ test('CP3b #279 part4: pre-dispatch rechecks catch late update during model conf
 
   // 2. 503 with no_new_steps keeps live_fast eligible, then delayed 14/15 steps written before retry triggers rollback instead of committing delayed steps.
   {
-    const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-delayed-1415-'))
-    t.after(() => rmSync(logDir, { recursive: true, force: true }))
+    const logDir = makeTempDir(t, 'pi-agy-delayed-1415-')
     const logFile = join(logDir, 'prompts.jsonl')
     const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
     const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'clean 1' }] }
@@ -10884,8 +10306,7 @@ test('CP3b #279 part4: pre-dispatch rechecks catch late update during model conf
 test('CP3b r3 Neon #320: late update during/before config awaits in-flight closeSession under maxLiveSessions=1 without RATE_LIMIT or ownership_blocked', async (t) => {
   // 1. Late session/update injected AFTER setConfigOption resolves, with delayed closeSession and maxLiveSessions=1.
   {
-    const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-late-cfg-delay-'))
-    t.after(() => rmSync(logDir, { recursive: true, force: true }))
+    const logDir = makeTempDir(t, 'pi-agy-late-cfg-delay-')
     const logFile = join(logDir, 'prompts.jsonl')
     const { runtime } = makeRuntime(t, {
       config: { maxLiveSessions: 1 },
@@ -10966,8 +10387,7 @@ test('CP3b r3 Neon #320: late update during/before config awaits in-flight close
 
   // 2. Late idle session/update between turns with delayed closeSession and maxLiveSessions=1 awaits in-flight close at start of recovery.
   {
-    const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-late-idle-delay-'))
-    t.after(() => rmSync(logDir, { recursive: true, force: true }))
+    const logDir = makeTempDir(t, 'pi-agy-late-idle-delay-')
     const logFile = join(logDir, 'prompts.jsonl')
     const { runtime } = makeRuntime(t, {
       config: { maxLiveSessions: 1 },
@@ -11033,8 +10453,7 @@ test('CP3b r3 Neon #320: non-dormant branch B winning over dormant D deletes sup
   // 1. Uncheckpointed dormant D superseded by non-dormant branch B -> D removed & cleaned, source B preserved,
   //    and subsequent preservedLive (:4765) + prevLive (:4845) can park in resumableSessions.
   {
-    const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-branch-wins-dormant-'))
-    t.after(() => rmSync(logDir, { recursive: true, force: true }))
+    const logDir = makeTempDir(t, 'pi-agy-branch-wins-dormant-')
     const logFile = join(logDir, 'prompts.jsonl')
     const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
 
@@ -11214,8 +10633,7 @@ test('CP3b r2: completed steer+park advances clean with preSteer + steerBlocks +
   const { PassThrough } = await import('node:stream')
   const { DatabaseSync } = await import('node:sqlite')
   const { mkdirSync } = await import('node:fs')
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-steer-clean-'))
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logDir = makeTempDir(t, 'pi-agy-steer-clean-')
   const logFile = join(logDir, 'prompts.jsonl')
 
   const toolA = { name: 'alpha', description: 'A', parameters: { type: 'object' } }
@@ -11343,45 +10761,12 @@ test('CP3b r2: completed steer+park advances clean with preSteer + steerBlocks +
   }
 
   // 3. Negative checks: incomplete 132 (status=9) or mixed order (14_steer before 132) NEVER publish clean!
-  const varint = (n) => {
-    const out = []
-    let v = BigInt(n)
-    while (v >= 0x80n) {
-      out.push(Number((v & 0x7fn) | 0x80n))
-      v >>= 7n
-    }
-    out.push(Number(v))
-    return Buffer.from(out)
-  }
-  const strField = (num, text) => {
-    const b = Buffer.from(text, 'utf8')
-    return Buffer.concat([varint((num << 3) | 2), varint(b.length), b])
-  }
-  const bytesField = (num, buf) =>
-    Buffer.concat([varint((num << 3) | 2), varint(buf.length), buf])
-  const varintField = (num, val) =>
-    Buffer.concat([varint((num << 3) | 0), varint(val)])
-  const encodeChatToolCall = (tc) =>
-    Buffer.concat([strField(1, tc.id), strField(2, tc.name), strField(3, tc.argumentsJson)])
-  const encodeStepMeta = (execId, tc) =>
-    Buffer.concat([...(tc ? [bytesField(4, encodeChatToolCall(tc))] : []), strField(12, execId)])
-  const encodePlanner15 = (text, sr, toolCalls = []) =>
-    Buffer.concat([
-      ...(text ? [strField(1, text)] : []),
-      ...toolCalls.map((tc) => bytesField(7, encodeChatToolCall(tc))),
-      varintField(12, sr),
-    ])
-  const encodeGenaiStruct = (obj) =>
-    Buffer.concat(
-      Object.entries(obj).map(([k, v]) => {
-        const f64 = Buffer.allocUnsafe(8)
-        f64.writeDoubleLE(Number(v), 0)
-        const val = typeof v === 'number'
-          ? Buffer.concat([varint((2 << 3) | 1), f64])
-          : strField(3, String(v))
-        return bytesField(1, Buffer.concat([strField(1, k), bytesField(2, val)]))
-      }),
-    )
+  const varint = pbVarint
+  const strField = pbStringField
+  const bytesField = pbBytesField
+  const varintField = pbVarintField
+  const encodePlanner15 = makePlannerPayload
+
   const encodeGenericCall = (id, name, args) =>
     bytesField(3, Buffer.concat([strField(1, id), bytesField(6, Buffer.concat([strField(1, name), strField(2, 'host'), bytesField(3, encodeGenaiStruct(args))]))]))
   const encodeGenericDone = (id, name, args, resultText) => {
@@ -11391,7 +10776,7 @@ test('CP3b r2: completed steer+park advances clean with preSteer + steerBlocks +
   }
 
   for (const mode of ['incomplete_132', 'mixed_order']) {
-    const homeNeg = mkdtempSync(join(tmpdir(), `pi-agy-steer-neg-${mode}-`))
+    const homeNeg = makeTempDir(t, `pi-agy-steer-neg-${mode}-`)
     const openDbs = []
     let promptIdx = 0
     let firstReqId
@@ -11472,10 +10857,7 @@ test('CP3b r2: completed steer+park advances clean with preSteer + steerBlocks +
       log: { info() {}, warn() {} },
       onModelsChanged() {},
     })
-    t.after(async () => {
-      await rNeg.dispose()
-      rmSync(homeNeg, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
-    })
+    addCleanup(t, () => rNeg.dispose())
 
     const uN1 = { id: 'un1', role: 'user', content: [{ type: 'text', text: 'run neg' }] }
     const rN1 = await collect(rNeg.stream({ model: 'gemini-4-argon', sessionId: `S-NEG-${mode}`, tools: [toolA], messages: [uN1] }))
@@ -11505,7 +10887,7 @@ test('CP3b r2: completed steer+park advances clean with preSteer + steerBlocks +
 
 test('CP3b r2: failed deliverToolResult cancels before close and awaits isolateSession before rejecting', async (t) => {
   const { PassThrough } = await import('node:stream')
-  const home = mkdtempSync(join(tmpdir(), 'pi-agy-deliver-fail-'))
+  const home = makeTempDir(t, 'pi-agy-deliver-fail-')
   const rpcOrder = []
   let closeResolved = false
   const runtime = new AntigravityRuntime({
@@ -11554,10 +10936,7 @@ test('CP3b r2: failed deliverToolResult cancels before close and awaits isolateS
     log: { info() {}, warn() {} },
     onModelsChanged() {},
   })
-  t.after(async () => {
-    await runtime.dispose()
-    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
-  })
+  addCleanup(t, () => runtime.dispose())
 
   const tools = [{ name: 'bash', description: 'Run', parameters: { type: 'object' } }]
   const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'run' }] }
@@ -11603,42 +10982,17 @@ test('CP3b r2 (#282): absent B2 after proven B1 fences B3 progress at B1 and rep
   const { PassThrough } = await import('node:stream')
   const { DatabaseSync } = await import('node:sqlite')
   const { mkdirSync } = await import('node:fs')
-  const home = mkdtempSync(join(tmpdir(), 'pi-agy-absent-b2-'))
+  const home = makeTempDir(t, 'pi-agy-absent-b2-')
   const openDbs = []
   const seenPrompts = []
   let promptNum = 0
   let sidCount = 0
-  const varint = (n) => {
-    const out = []
-    let v = BigInt(n)
-    while (v >= 0x80n) {
-      out.push(Number((v & 0x7fn) | 0x80n))
-      v >>= 7n
-    }
-    out.push(Number(v))
-    return Buffer.from(out)
-  }
-  const strField = (num, text) => {
-    const b = Buffer.from(text, 'utf8')
-    return Buffer.concat([varint((num << 3) | 2), varint(b.length), b])
-  }
-  const bytesField = (num, buf) => Buffer.concat([varint((num << 3) | 2), varint(buf.length), buf])
-  const varintField = (num, val) => Buffer.concat([varint((num << 3) | 0), varint(val)])
-  const encodeChatToolCall = (tc) => Buffer.concat([strField(1, tc.id), strField(2, tc.name), strField(3, tc.argumentsJson)])
-  const encodeStepMeta = (execId, tc) => Buffer.concat([...(tc ? [bytesField(4, encodeChatToolCall(tc))] : []), strField(12, execId)])
-  const encodePlanner15 = (text, sr, toolCalls = []) =>
-    Buffer.concat([...(text ? [strField(1, text)] : []), ...toolCalls.map((tc) => bytesField(7, encodeChatToolCall(tc))), varintField(12, sr)])
-  const encodeGenaiStruct = (obj) =>
-    Buffer.concat(
-      Object.entries(obj).map(([k, v]) => {
-        const f64 = Buffer.allocUnsafe(8)
-        f64.writeDoubleLE(Number(v), 0)
-        const val = typeof v === 'number'
-          ? Buffer.concat([varint((2 << 3) | 1), f64])
-          : strField(3, String(v))
-        return bytesField(1, Buffer.concat([strField(1, k), bytesField(2, val)]))
-      }),
-    )
+  const varint = pbVarint
+  const strField = pbStringField
+  const bytesField = pbBytesField
+  const varintField = pbVarintField
+  const encodePlanner15 = makePlannerPayload
+
   const encodeGenericCall = (id, name, args) =>
     bytesField(3, Buffer.concat([strField(1, id), bytesField(6, Buffer.concat([strField(1, name), strField(2, 'host'), bytesField(3, encodeGenaiStruct(args))]))]))
   const encodeGenericDone = (id, name, args, resultText) => {
@@ -11743,10 +11097,7 @@ test('CP3b r2 (#282): absent B2 after proven B1 fences B3 progress at B1 and rep
     log: { info() {}, warn() {} },
     onModelsChanged() {},
   })
-  t.after(async () => {
-    await runtime.dispose()
-    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
-  })
+  addCleanup(t, () => runtime.dispose())
 
   const tools = [
     { name: 't1', description: 'T1', parameters: { type: 'object' } },
@@ -11798,28 +11149,16 @@ test('CP3b r2: activated 3-batch proof with real 1.5.29 14(outer19)->15(outer20 
   const { PassThrough } = await import('node:stream')
   const { DatabaseSync } = await import('node:sqlite')
   const { mkdirSync } = await import('node:fs')
-  const home = mkdtempSync(join(tmpdir(), 'pi-agy-real-3batch-'))
+  const home = makeTempDir(t, 'pi-agy-real-3batch-')
   const openDbs = []
   const promptsSeen = []
   let promptNum = 0
   let sidCount = 0
 
-  const varint = (n) => {
-    const out = []
-    let v = BigInt(n)
-    while (v >= 0x80n) {
-      out.push(Number((v & 0x7fn) | 0x80n))
-      v >>= 7n
-    }
-    out.push(Number(v))
-    return Buffer.from(out)
-  }
-  const strField = (num, text) => {
-    const b = Buffer.from(text, 'utf8')
-    return Buffer.concat([varint((num << 3) | 2), varint(b.length), b])
-  }
-  const bytesField = (num, buf) => Buffer.concat([varint((num << 3) | 2), varint(buf.length), buf])
-  const varintField = (num, val) => Buffer.concat([varint((num << 3) | 0), varint(val)])
+  const varint = pbVarint
+  const strField = pbStringField
+  const bytesField = pbBytesField
+  const varintField = pbVarintField
   const fakeSig = Buffer.from([0x00, 0x0a, 0xff, 0xfe, 0x80, 0x01, 0x12, 0x34])
   const makeChatToolCall = (tc) =>
     Buffer.concat([
@@ -12003,10 +11342,7 @@ test('CP3b r2: activated 3-batch proof with real 1.5.29 14(outer19)->15(outer20 
     log: { info() {}, warn() {} },
     onModelsChanged() {},
   })
-  t.after(async () => {
-    await runtime.dispose()
-    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
-  })
+  addCleanup(t, () => runtime.dispose())
 
   const tools = [
     { name: 'read', description: 'Read', parameters: { type: 'object' } },
@@ -12084,13 +11420,11 @@ test('CP3b r2: activated 3-batch proof with real 1.5.29 14(outer19)->15(outer20 
 })
 
 test('CP3b r2 #279 part5: onPayload edits to adjacent or prior owned assistant disable confirmed_own normalization and survive in ACP, while branch reformat reuses', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-onpayload-part5-'))
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logDir = makeTempDir(t, 'pi-agy-onpayload-part5-')
   const logFile = join(logDir, 'prompts.jsonl')
   const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
 
-  const smDir = mkdtempSync(join(tmpdir(), 'pi-agy-sm-part5-'))
-  t.after(() => rmSync(smDir, { recursive: true, force: true }))
+  const smDir = makeTempDir(t, 'pi-agy-sm-part5-')
   const sm = SessionManager.create(smDir, smDir)
   const sid = sm.getSessionId()
   const model = {
@@ -12136,11 +11470,7 @@ test('CP3b r2 #279 part5: onPayload edits to adjacent or prior owned assistant d
 
   await runPiTurn('turn 1')
   await runPiTurn('turn 2')
-  const readLog = () =>
-    readFileSync(logFile, 'utf8')
-      .trim()
-      .split('\n')
-      .map((l) => JSON.parse(l))
+  const readLog = () => readJsonlLog(logFile)
   const sidLive = runtime.conversations.get(sid).session.sessionId
 
   // 1. Untouched request matching committed branch projection reuses live session without rebuild.
@@ -12173,8 +11503,7 @@ test('CP3b r2 #279 part5: onPayload edits to adjacent or prior owned assistant d
 test('CP3b r2 Neon #273 part3 + #1 shorter live_fast + full-replay deferral: preserves confirmed-closed live prefix and defers resumable/artifact delete until install', async (t) => {
   // 1. Neon #273 part3: higher-covered checkpoint failing after closing live handle resumes preserved live SID instead of full session/new.
   {
-    const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-neon-273-'))
-    t.after(() => rmSync(logDir, { recursive: true, force: true }))
+    const logDir = makeTempDir(t, 'pi-agy-neon-273-')
     const logFile = join(logDir, 'prompts.jsonl')
     const { runtime, home } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
 
@@ -12371,8 +11700,7 @@ test('CP3b r2 Neon #273 part3 + #1 shorter live_fast + full-replay deferral: pre
 })
 
 test('CP3b r4: no pending input or whitespace/empty input rejects with INVALID_REQUEST instead of downgrading to shorter checkpoint, while preserving mixed partial tails', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-no-downgrade-'))
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logDir = makeTempDir(t, 'pi-agy-no-downgrade-')
   const logFile = join(logDir, 'prompts.jsonl')
   const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
 
@@ -12464,8 +11792,7 @@ test('CP3b r4: no pending input or whitespace/empty input rejects with INVALID_R
 })
 
 test('CP3b r3 (#314): non-steered parked batch followed by max_tokens continuation advances clean checkpoint and reuses live SID', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-park-maxtok-'))
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logDir = makeTempDir(t, 'pi-agy-park-maxtok-')
   const logFile = join(logDir, 'prompts.jsonl')
   const { runtime, home } = makeRuntime(t, {
     env: { FAKE_AGY_LOG: logFile, FAKE_AGY_REALISTIC_STEPS: '1' },
@@ -12540,25 +11867,13 @@ test('CP3b r3 (#314): non-steered parked batch followed by max_tokens continuati
   const { PassThrough } = await import('node:stream')
   const { DatabaseSync } = await import('node:sqlite')
   const { mkdirSync } = await import('node:fs')
-  const homeNeg = mkdtempSync(join(tmpdir(), 'pi-agy-maxtok-neg-'))
+  const homeNeg = makeTempDir(t, 'pi-agy-maxtok-neg-')
   const openDbs = []
   let pCount = 0
-  const varint = (n) => {
-    const out = []
-    let v = BigInt(n)
-    while (v >= 0x80n) {
-      out.push(Number((v & 0x7fn) | 0x80n))
-      v >>= 7n
-    }
-    out.push(Number(v))
-    return Buffer.from(out)
-  }
-  const strField = (num, text) => {
-    const b = Buffer.from(text, 'utf8')
-    return Buffer.concat([varint((num << 3) | 2), varint(b.length), b])
-  }
-  const bytesField = (num, buf) => Buffer.concat([varint((num << 3) | 2), varint(buf.length), buf])
-  const varintField = (num, val) => Buffer.concat([varint((num << 3) | 0), varint(val)])
+  const varint = pbVarint
+  const strField = pbStringField
+  const bytesField = pbBytesField
+  const varintField = pbVarintField
   const chatCall = (tc) => Buffer.concat([strField(1, tc.id), strField(2, tc.name), strField(3, tc.argumentsJson)])
   const stepMeta = (execId, tc) => Buffer.concat([...(tc ? [bytesField(4, chatCall(tc))] : []), strField(12, execId)])
   const planner15 = (text, sr, toolCalls = []) =>
@@ -12649,10 +11964,7 @@ test('CP3b r3 (#314): non-steered parked batch followed by max_tokens continuati
     log: { info() {}, warn() {} },
     onModelsChanged() {},
   })
-  t.after(async () => {
-    await rNeg.dispose()
-    rmSync(homeNeg, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
-  })
+  addCleanup(t, () => rNeg.dispose())
 
   const uNeg = { id: 'uneg', role: 'user', content: [{ type: 'text', text: 'run' }] }
   const pNeg1 = await collect(rNeg.stream({ model: 'gemini-4-argon', sessionId: 'S-MAXTOK-NEG', tools, messages: [uNeg] }))
@@ -12674,8 +11986,7 @@ test('CP4 #335.2: non-clean completed paths (length/refusal/no-15) promote verif
   const { PassThrough } = await import('node:stream')
   const { DatabaseSync } = await import('node:sqlite')
   const { mkdirSync } = await import('node:fs')
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-nonclean-comp-'))
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logDir = makeTempDir(t, 'pi-agy-nonclean-comp-')
   const logFile = join(logDir, 'prompts.jsonl')
 
   const tools = [{ name: 'bash', description: 'Run', parameters: { type: 'object' } }]
@@ -12729,24 +12040,12 @@ test('CP4 #335.2: non-clean completed paths (length/refusal/no-15) promote verif
   }
 
   // 2. Unproved 132 (status=9) on SAY partial + STOP end_turn must NOT promote verifiedToolSnapshot.
-  const homeUnp = mkdtempSync(join(tmpdir(), 'pi-agy-nonclean-unp-'))
+  const homeUnp = makeTempDir(t, 'pi-agy-nonclean-unp-')
   const openDbs = []
-  const varint = (n) => {
-    const out = []
-    let v = BigInt(n)
-    while (v >= 0x80n) {
-      out.push(Number((v & 0x7fn) | 0x80n))
-      v >>= 7n
-    }
-    out.push(Number(v))
-    return Buffer.from(out)
-  }
-  const strField = (num, text) => {
-    const b = Buffer.from(text, 'utf8')
-    return Buffer.concat([varint((num << 3) | 2), varint(b.length), b])
-  }
-  const bytesField = (num, buf) => Buffer.concat([varint((num << 3) | 2), varint(buf.length), buf])
-  const varintField = (num, val) => Buffer.concat([varint((num << 3) | 0), varint(val)])
+  const varint = pbVarint
+  const strField = pbStringField
+  const bytesField = pbBytesField
+  const varintField = pbVarintField
   const chatCall = (tc) => Buffer.concat([strField(1, tc.id), strField(2, tc.name), strField(3, tc.argumentsJson)])
   const stepMeta = (execId, tc) => Buffer.concat([...(tc ? [bytesField(4, chatCall(tc))] : []), strField(12, execId)])
   const planner15 = (text, sr, toolCalls = []) =>
@@ -12816,10 +12115,7 @@ test('CP4 #335.2: non-clean completed paths (length/refusal/no-15) promote verif
     log: { info() {}, warn() {} },
     onModelsChanged() {},
   })
-  t.after(async () => {
-    await rUnp.dispose()
-    rmSync(homeUnp, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
-  })
+  addCleanup(t, () => rUnp.dispose())
 
   const uUnp = { id: 'uunp', role: 'user', content: [{ type: 'text', text: 'run' }] }
   const rU1 = await collect(rUnp.stream({ model: 'gemini-4-argon', sessionId: 'S-UNP-NC', tools, messages: [uUnp] }))
@@ -12972,8 +12268,7 @@ test('issuedIds syncs to accepted snapshots across branch rollback, failed tool 
 })
 
 test('CP4 #367.1: onPayload adding text or image to parked tool-calling assistant abandons handoff, replays edit or rejects unsupported image', async (t) => {
-  const logDir = mkdtempSync(join(tmpdir(), 'pi-agy-onpayload-vis-'))
-  t.after(() => rmSync(logDir, { recursive: true, force: true }))
+  const logDir = makeTempDir(t, 'pi-agy-onpayload-vis-')
   const logFile = join(logDir, 'prompts.jsonl')
 
   const piModel = {
@@ -13129,9 +12424,8 @@ test('CP4 #367.1: onPayload adding text or image to parked tool-calling assistan
 })
 
 test('audit #367.2: selectModelAndEffort reconciles configOptions, invalidates absent effort, verifies before prompt/release, and fake-agy drops stale values', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'pi-agy-cfg-reconcile-'))
+  const dir = makeTempDir(t, 'pi-agy-cfg-reconcile-')
   const logFile = join(dir, 'prompts.jsonl')
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
 
   // 1. A/high -> B/high when setting B resets thought_level=low must still write thought_level=high.
   const { runtime } = makeRuntime(t, {
@@ -13309,9 +12603,8 @@ test('audit #367.2: selectModelAndEffort reconciles configOptions, invalidates a
 })
 
 test('audit #367.3: set_config_option timeout isolates uncertain SID and preserves proven prefix for safe fork', async (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'pi-agy-cfg-timeout-'))
+  const dir = makeTempDir(t, 'pi-agy-cfg-timeout-')
   const logFile = join(dir, 'prompts.jsonl')
-  t.after(() => rmSync(dir, { recursive: true, force: true }))
   const { runtime } = makeRuntime(t, {
     env: {
       FAKE_AGY_LOG: logFile,
@@ -13386,8 +12679,7 @@ test('audit #367.3: set_config_option timeout isolates uncertain SID and preserv
 })
 
 test('#367.16: cold 200-checkpoint branch with 2MiB image matches lazily when newest wins and batches same-source DB checks on fallback', async (t) => {
-  const home = mkdtempSync(join(tmpdir(), 'pi-agy-cost200-'))
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const home = makeTempDir(t, 'pi-agy-cost200-')
 
   const provider = 'antigravity-acp'
   const bigB64 = Buffer.alloc(1.5 * 1024 * 1024, 0x41).toString('base64')
@@ -13760,8 +13052,7 @@ test('queued cancellation on stalled session aborts before touching conv and pre
 
 test('CP5 r2 #400.1: same-chunk config_option_update preserves wire order over awaited set_config_option and throwing onModelsChanged keeps reconciled session fields', async (t) => {
   const { PassThrough, Writable } = await import('node:stream')
-  const home = mkdtempSync(join(tmpdir(), 'pi-agy-wire-cfg-'))
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const home = makeTempDir(t, 'pi-agy-wire-cfg-')
 
   const makeOpts = (modelVal, levelVal, extraModels = []) => [
     {
@@ -13909,9 +13200,7 @@ test('CP5 r2 #400.1: same-chunk config_option_update preserves wire order over a
       if (throwOnModelsChanged) throw new Error('onModelsChanged observer failure')
     },
   })
-  t.after(async () => {
-    await runtime.dispose()
-  })
+  addCleanup(t, () => runtime.dispose())
 
   // 1. Baseline turn on A/high.
   const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 't1' }] }
@@ -14012,8 +13301,7 @@ test('CP5 r2 #400.1: same-chunk config_option_update preserves wire order over a
 
 test('CP5 #418.1: same-chunk config_option_update on session/new/resume/fork+truncate and CONTINUE_PROMPT config gate', async (t) => {
   const { PassThrough, Writable } = await import('node:stream')
-  const home = mkdtempSync(join(tmpdir(), 'pi-agy-open-ingress-'))
-  t.after(() => rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }))
+  const home = makeTempDir(t, 'pi-agy-open-ingress-')
 
   const makeOpts = (modelVal, levelVal) => [
     {
@@ -14210,9 +13498,7 @@ test('CP5 #418.1: same-chunk config_option_update on session/new/resume/fork+tru
     log: { info() {}, warn() {} },
     onModelsChanged() {},
   })
-  t.after(async () => {
-    await runtime.dispose()
-  })
+  addCleanup(t, () => runtime.dispose())
 
   // 1a. session/new chunk [result(A/high), update(B/low)] when requesting A/high -> must write A/high, NOT run on B/low!
   injectOnOpen = true

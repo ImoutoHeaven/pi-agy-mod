@@ -6,10 +6,8 @@ import {
   existsSync,
   linkSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
-  rmSync,
   statSync,
   symlinkSync,
   utimesSync,
@@ -20,6 +18,7 @@ import { delimiter, dirname, join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import { test } from 'node:test'
 import { fileURLToPath, pathToFileURL } from 'node:url'
+import { addCleanup, makeTempDir as makeTempRoot } from './helpers/temp.mjs'
 import { AcpProcess } from '../src/acp-process.ts'
 import {
   buildAgyEnv,
@@ -38,8 +37,10 @@ import { hasAnyLiveSessionOwner } from '../src/session-db.ts'
 import {
   isDefaultPiAgyHome,
   prepareHome,
+  registerHomePid,
   resolveAgyBinary,
   syncOAuthToken,
+  unregisterHomePid,
 } from '../src/preflight.ts'
 import { AntigravityRuntime, mapError } from '../src/runtime.ts'
 import { DEFAULT_CONFIG } from '../src/config.ts'
@@ -55,14 +56,6 @@ import {
 const here = dirname(fileURLToPath(import.meta.url))
 const repoRoot = dirname(here)
 const fakeAgy = join(here, 'fake-agy.mjs')
-
-function makeTempRoot(t, prefix) {
-  const root = mkdtempSync(join(tmpdir(), prefix))
-  t.after(() =>
-    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
-  )
-  return root
-}
 
 test('isDefaultPiAgyHome matches normalized default path and rejects custom homes', (t) => {
   const userHome = makeTempRoot(t, 'pi-default-home-')
@@ -352,6 +345,48 @@ test('prepareHome preserves session artifacts when cleanArtifacts is false and c
   assert.equal(existsSync(dbPath), false)
   assert.equal(existsSync(brainNote), false)
   assert.equal(existsSync(join(home, 'config', 'plugins', 'pi-bridge')), false)
+})
+
+test('prepareHome and unregisterHomePid track same-PID owners while preserving <pid> marker', (t) => {
+  const root = makeTempRoot(t, 'pi-home-pid-owners-')
+  const home = join(root, 'home')
+  const userHome = join(root, 'no-user-auth')
+  const pidMarker = join(home, 'pids', String(process.pid))
+  t.after(() => {
+    unregisterHomePid(home, 'owner-a')
+    unregisterHomePid(home, 'owner-b')
+    unregisterHomePid(home, 'solo')
+  })
+
+  prepareHome(home, userHome, {}, undefined, { ownerId: 'owner-a' })
+  assert.equal(existsSync(pidMarker), true)
+
+  const dbPath = join(home, 'agy', 'conversations', 'live-a.db')
+  mkdirSync(dirname(dbPath), { recursive: true })
+  writeFileSync(dbPath, 'live-owner-a-db')
+
+  // Repeated registration by the same owner and registration by a second same-PID owner keep artifacts and <pid>.
+  prepareHome(home, userHome, {}, undefined, { ownerId: 'owner-a', cleanArtifacts: false })
+  prepareHome(home, userHome, {}, undefined, { ownerId: 'owner-b' })
+  assert.equal(existsSync(dbPath), true)
+  assert.equal(existsSync(pidMarker), true)
+
+  // Unregistering one owner (even repeatedly, or an unknown owner) keeps <pid> while owner-b remains.
+  unregisterHomePid(home, 'owner-a')
+  unregisterHomePid(home, 'owner-a')
+  unregisterHomePid(home, 'unknown-owner')
+  assert.equal(existsSync(pidMarker), true)
+
+  // Removing the last owner deletes <home>/pids/<pid>.
+  unregisterHomePid(home, 'owner-b')
+  assert.equal(existsSync(pidMarker), false)
+
+  // Repeated registerHomePid calls for one owner deduplicate via the owner set.
+  registerHomePid(home, 'solo')
+  registerHomePid(home, 'solo')
+  assert.equal(existsSync(pidMarker), true)
+  unregisterHomePid(home, 'solo')
+  assert.equal(existsSync(pidMarker), false)
 })
 
 test('runtime warns instead of failing openSession when OAuth token sync fails', async (t) => {
@@ -1135,7 +1170,7 @@ test('JsonRpcPeer enforces response envelopes, redacts protocol errors, and reta
       }
     },
   })
-  t.after(() => runtime.dispose())
+  addCleanup(t, () => runtime.dispose())
 
   for await (const _chunk of runtime.stream({
     model: 'gemini-4-argon',
@@ -1538,7 +1573,7 @@ test('runPreflight configures per-PID acp.<pid>.log and util exports isProcessAl
     log: { info() {}, warn() {} },
     onModelsChanged() {},
   })
-  t.after(() => rt.dispose())
+  addCleanup(t, () => rt.dispose())
   await rt.warmup({ force: true })
   assert.equal(argvSeen.length, 1)
   const logIdx = argvSeen[0].indexOf('--log-file')

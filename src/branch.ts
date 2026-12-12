@@ -31,14 +31,14 @@ import {
   computeCheckpointProjectionDigest,
   textOf,
 } from './history.ts'
-import { requestMessages } from './pi-stream.ts'
+import { requestMessages } from './pi-messages.ts'
 import type { ContentBlock, RequestMessage } from './protocol.ts'
 import {
   parseSessionCheckpoint,
   parseSessionRecoveryRef,
   type SessionCheckpoint,
   type SessionRecoveryRef,
-} from './runtime.ts'
+} from './runtime-checkpoint.ts'
 import {
   digest,
   isPathContained,

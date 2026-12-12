@@ -32,10 +32,12 @@ export function isValidSessionId(sessionId: string): boolean {
   )
 }
 
+export function sessionNameKey(id: string): string {
+  return process.platform === 'win32' ? id.toLowerCase() : id
+}
+
 export function sameSessionName(a: string, b: string): boolean {
-  return process.platform === 'win32'
-    ? a.toLowerCase() === b.toLowerCase()
-    : a === b
+  return sessionNameKey(a) === sessionNameKey(b)
 }
 
 /** Whether `value` is a non-null, non-array object. */

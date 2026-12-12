@@ -28,6 +28,7 @@ import { quotaForModel } from '../src/quota-match.ts'
 import { formatQuotaStatus } from '../src/format.ts'
 import { claimLiveSession, releaseLiveSession } from '../src/session-db.ts'
 import { digest } from '../src/util.ts'
+import { addCleanup, isolateEnv, makeTempDir } from './helpers/temp.mjs'
 
 const provider = 'antigravity-acp'
 const tick = () => new Promise((resolve) => setImmediate(resolve))
@@ -112,23 +113,16 @@ function restoreEnv(key, value) {
 }
 
 function isolateHome(t) {
-  const home = mkdtempSync(join(tmpdir(), 'pi-events-'))
+  const home = makeTempDir(t, 'pi-events-')
   // Seed tier so explicit quota commands test QuotaReader without triggering ACP warmup.
   writeFileSync(
     join(home, 'catalog.json'),
     JSON.stringify({ tier: { name: 'Google AI Pro' } }),
   )
-  const prevHome = process.env.PI_AGY_HOME
-  const prevCommand = process.env.PI_AGY_COMMAND
-  const prevDisplay = process.env.PI_AGY_QUOTA_DISPLAY
-  process.env.PI_AGY_HOME = home
-  process.env.PI_AGY_COMMAND = process.execPath
-  delete process.env.PI_AGY_QUOTA_DISPLAY
-  t.after(() => {
-    restoreEnv('PI_AGY_HOME', prevHome)
-    restoreEnv('PI_AGY_COMMAND', prevCommand)
-    restoreEnv('PI_AGY_QUOTA_DISPLAY', prevDisplay)
-    rmSync(home, { recursive: true, force: true })
+  isolateEnv(t, {
+    PI_AGY_HOME: home,
+    PI_AGY_COMMAND: process.execPath,
+    PI_AGY_QUOTA_DISPLAY: undefined,
   })
   return home
 }
@@ -179,9 +173,7 @@ function mountExtension(t, options = {}) {
       },
     },
   }
-  t.after(async () => {
-    await handlers.get('session_shutdown')({}, ctx)
-  })
+  addCleanup(t, () => handlers.get('session_shutdown')({}, ctx))
   return { handlers, registrations, command, ctx, statuses, notices }
 }
 
@@ -3127,9 +3119,7 @@ test('agent_settled skipping captureCheckpoint due to trailing boundary compacti
     model: { provider, id: 'gemini-4-argon', name: 'Gemini 4 Argon' },
     ui: { setStatus() {}, notify() {} },
   }
-  t.after(async () => {
-    await handlers.get('session_shutdown')({}, ctx)
-  })
+  addCleanup(t, () => handlers.get('session_shutdown')({}, ctx))
 
   await handlers.get('session_start')({ reason: 'startup' }, ctx)
   const model = {
@@ -3162,8 +3152,7 @@ test('agent_settled skipping captureCheckpoint due to trailing boundary compacti
 
 test('real SessionManager lifecycle binds anchor/projectionDigest without re-reading SQLite MAX, guards stale/cross-branch capture, handles committed vs dropped boundary drafts, and imports trusted fork parent candidates', async (t) => {
   const home = isolateHome(t)
-  const sessionDir = mkdtempSync(join(tmpdir(), 'pi-real-sm-'))
-  t.after(() => rmSync(sessionDir, { recursive: true, force: true }))
+  const sessionDir = makeTempDir(t, 'pi-real-sm-')
 
   const handlers = new Map()
   const registrations = []
@@ -3291,9 +3280,7 @@ test('real SessionManager lifecycle binds anchor/projectionDigest without re-rea
     model: { provider, id: 'gemini-4-argon', name: 'Gemini 4 Argon' },
     ui: { setStatus() {}, notify() {} },
   })
-  t.after(async () => {
-    await handlers.get('session_shutdown')({}, makeCtx())
-  })
+  addCleanup(t, () => handlers.get('session_shutdown')({}, makeCtx()))
 
   const model = {
     id: 'gemini-4-argon',
@@ -3413,9 +3400,7 @@ test('real SessionManager lifecycle binds anchor/projectionDigest without re-rea
       },
     },
   )
-  t.after(async () => {
-    await forkedHandlers.get('session_shutdown')({}, makeCtx())
-  })
+  addCleanup(t, () => forkedHandlers.get('session_shutdown')({}, makeCtx()))
 
   await forkedHandlers.get('session_start')(
     { reason: 'fork', previousSessionFile: parentFile },
@@ -3488,8 +3473,7 @@ test('real SessionManager lifecycle binds anchor/projectionDigest without re-rea
 
 test('§6 real SessionManager multi-candidate fallback forks earlier valid checkpoint when latest is occupied, DB-corrupt, or knownTools-tampered, and runs single full replay when all candidates invalid', async (t) => {
   const home = isolateHome(t)
-  const sessionDir = mkdtempSync(join(tmpdir(), 'pi-ext-s6-'))
-  t.after(() => rmSync(sessionDir, { recursive: true, force: true }))
+  const sessionDir = makeTempDir(t, 'pi-ext-s6-')
   const fakeAgy = fileURLToPath(new URL('./fake-agy.mjs', import.meta.url))
 
   const model = {
@@ -3600,7 +3584,7 @@ test('§6 real SessionManager multi-candidate fallback forks earlier valid check
       closed = true
       await handlers.get('session_shutdown')({ reason }, ctx)
     }
-    t.after(() => shutdown('quit'))
+    addCleanup(t, () => shutdown('quit'))
     return { handlers, reg, runtime, trace, ctx, shutdown }
   }
 

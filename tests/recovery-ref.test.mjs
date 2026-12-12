@@ -10,11 +10,10 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { Writable } from 'node:stream'
 import { test } from 'node:test'
-import { fileURLToPath } from 'node:url'
 import {
   convertToLlm,
   createAgentSessionFromServices,
@@ -42,14 +41,29 @@ import {
   parseSessionRecoveryRef,
 } from '../src/runtime.ts'
 import { readSessionToolsSidecar } from '../src/session-db.ts'
+import { addCleanup, restoreEnv } from './helpers/temp.mjs'
+import { fakeAgy, makeRuntime } from './helpers/runtime.mjs'
 
-const here = dirname(fileURLToPath(import.meta.url))
-const fakeAgy = join(here, 'fake-agy.mjs')
 const PROVIDER = 'antigravity-acp'
 
-function restoreEnv(key, value) {
-  delete process.env[key]
-  if (value !== undefined) process.env[key] = value
+function makeRecoveryRuntime(t, h, preserveArtifacts = true) {
+  const { runtime } = makeRuntime(t, {
+    home: h.home,
+    config: {
+      provider: PROVIDER,
+      displayName: 'Antigravity',
+      maxLiveSessions: 2,
+      idleSessionTtlMs: 60_000,
+      turnInactivityTimeoutMs: 10_000,
+      parkSettleMs: 50,
+      longDecodeContinuations: 1,
+      defaultEffort: 'medium',
+      steerAckTimeoutMs: 5_000,
+    },
+    spawnAcp: h.spawnTracedFakeAcp,
+  })
+  addCleanup(t, () => runtime.dispose({ preserveArtifacts }))
+  return runtime
 }
 
 async function createRecoveryHarness(t, options = {}) {
@@ -303,7 +317,7 @@ async function createRecoveryHarness(t, options = {}) {
     unsubscribe = nextSession.subscribe((ev) => events.push(ev))
   })
 
-  t.after(async () => {
+  addCleanup(t, async () => {
     unsubscribe()
     await agentRuntime.dispose().catch(() => {})
     for (const child of children) {
@@ -644,8 +658,6 @@ test('changed paths, compaction, prefix edit, cross-session fork, onPayload muta
   assert.equal(inspectCommittedBranch(protoSm, PROVIDER).recoveryRefs.length, 0)
 
   // Real runtime rejects tampered trajectoryDigest on disk and falls back to session/new.
-  const corruptDir = mkdtempSync(join(tmpdir(), 'pi-ref-tamper-'))
-  t.after(() => rmSync(corruptDir, { recursive: true, force: true }))
   const tamperSm = SessionManager.open(sessionFile, h.sessionDir)
   const tamperBranch = inspectCommittedBranch(tamperSm, PROVIDER)
   assert.equal(tamperBranch.recoveryRefs.length, 1)
@@ -653,29 +665,7 @@ test('changed paths, compaction, prefix edit, cross-session fork, onPayload muta
     ...tamperBranch.recoveryRefs[0],
     trajectoryDigest: `sha256:v1:${'f'.repeat(64)}`,
   }
-  const rt = new AntigravityRuntime({
-    config: {
-      home: h.home,
-      command: fakeAgy,
-      provider: PROVIDER,
-      displayName: 'Antigravity',
-      requireDoorstop: false,
-      maxLiveSessions: 2,
-      idleSessionTtlMs: 60_000,
-      turnInactivityTimeoutMs: 10_000,
-      parkSettleMs: 50,
-      longDecodeContinuations: 1,
-      defaultEffort: 'medium',
-      steerAckTimeoutMs: 5_000,
-    },
-    spawnAcp: h.spawnTracedFakeAcp,
-    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
-    log: { info: () => {}, warn: () => {} },
-    onModelsChanged: () => {},
-  })
-  t.after(async () => {
-    await rt.dispose({ preserveArtifacts: true })
-  })
+  const rt = makeRecoveryRuntime(t, h)
   rt.syncBranchState(tamperSm.getSessionId(), {
     ...tamperBranch.state,
     recoveryRefs: [badTrajRef],
@@ -1053,29 +1043,7 @@ test('captureRecoveryRef skips larger invalid, unverified v1, externally claimed
   assert.ok(sessionFile)
   await h.agentRuntime.dispose()
 
-  const rt = new AntigravityRuntime({
-    config: {
-      home: h.home,
-      command: fakeAgy,
-      provider: PROVIDER,
-      displayName: 'Antigravity',
-      requireDoorstop: false,
-      maxLiveSessions: 2,
-      idleSessionTtlMs: 60_000,
-      turnInactivityTimeoutMs: 10_000,
-      parkSettleMs: 50,
-      longDecodeContinuations: 1,
-      defaultEffort: 'medium',
-      steerAckTimeoutMs: 5_000,
-    },
-    spawnAcp: h.spawnTracedFakeAcp,
-    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
-    log: { info: () => {}, warn: () => {} },
-    onModelsChanged: () => {},
-  })
-  t.after(async () => {
-    await rt.dispose({ preserveArtifacts: true })
-  })
+  const rt = makeRecoveryRuntime(t, h)
 
   const acpTools = [
     {
@@ -1314,32 +1282,7 @@ test('strict verified_tool_snapshot rejects reasoning/branch edits and supersede
     },
   ]
 
-  const createRt = () => {
-    const rt = new AntigravityRuntime({
-      config: {
-        home: h.home,
-        command: fakeAgy,
-        provider: PROVIDER,
-        displayName: 'Antigravity',
-        requireDoorstop: false,
-        maxLiveSessions: 2,
-        idleSessionTtlMs: 60_000,
-        turnInactivityTimeoutMs: 10_000,
-        parkSettleMs: 50,
-        longDecodeContinuations: 1,
-        defaultEffort: 'medium',
-        steerAckTimeoutMs: 5_000,
-      },
-      spawnAcp: h.spawnTracedFakeAcp,
-      runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
-      log: { info: () => {}, warn: () => {} },
-      onModelsChanged: () => {},
-    })
-    t.after(async () => {
-      await rt.dispose({ preserveArtifacts: true })
-    })
-    return rt
-  }
+  const createRt = () => makeRecoveryRuntime(t, h)
 
   const runToolBatchAndCancel = async (rt, sm, val) => {
     const piSid = sm.getSessionId()
@@ -2004,29 +1947,7 @@ test('dynamic call_tool wire proof preserves outer call_tool in SQLite 15/132 wh
 
   // 3. Negative control A: Pi-level name/arg matching rejects mutated unwrapped tool name before delivery.
   const hPiMismatch = await createRecoveryHarness(t, { toolNames: ['echo', 'ninechars'] })
-  const rtPi = new AntigravityRuntime({
-    config: {
-      home: hPiMismatch.home,
-      command: fakeAgy,
-      provider: PROVIDER,
-      displayName: 'Antigravity',
-      requireDoorstop: false,
-      maxLiveSessions: 2,
-      idleSessionTtlMs: 60_000,
-      turnInactivityTimeoutMs: 10_000,
-      parkSettleMs: 50,
-      longDecodeContinuations: 1,
-      defaultEffort: 'medium',
-      steerAckTimeoutMs: 5_000,
-    },
-    spawnAcp: hPiMismatch.spawnTracedFakeAcp,
-    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
-    log: { info: () => {}, warn: () => {} },
-    onModelsChanged: () => {},
-  })
-  t.after(async () => {
-    await rtPi.dispose()
-  })
+  const rtPi = makeRecoveryRuntime(t, hPiMismatch, false)
   const toolsSchema = [
     {
       name: 'echo',
@@ -2175,9 +2096,7 @@ test('#367.8: clean publication rejects truncated DB or replaced valid sidecar b
       model: { provider: PROVIDER, id: 'gemini-4-argon', name: 'Gemini 4 Argon' },
       ui: { setStatus() {}, notify() {} },
     }
-    t.after(async () => {
-      await handlers.get('session_shutdown')?.({}, ctx)
-    })
+    addCleanup(t, () => handlers.get('session_shutdown')?.({}, ctx))
 
     const model = {
       id: 'gemini-4-argon',
