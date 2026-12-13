@@ -172,6 +172,7 @@ export function extractExpectedImages(
 export function buildExpectedToolCallProofs(
   calls: readonly ParkedCallWireInfo[],
   toolResults: readonly Extract<RequestMessage, { role: 'tool' }>[],
+  wireResultTexts?: readonly (string | undefined)[],
 ): ExpectedToolCallProof[] {
   return calls.map((c, idx) => {
     const tr = toolResults[idx]!
@@ -179,7 +180,7 @@ export function buildExpectedToolCallProofs(
       name: c.wireName ?? c.name,
       argumentsJson: JSON.stringify(c.wireArguments ?? c.arguments),
       isError: tr.isError === true,
-      expectedResultText: textOf(tr.content),
+      expectedResultText: wireResultTexts?.[idx] ?? textOf(tr.content),
       expectedResultImages: extractExpectedImages(tr.content),
     }
   })

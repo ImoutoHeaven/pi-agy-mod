@@ -575,13 +575,14 @@ function writeEvent(res: ServerResponse, value: unknown): void {
 /**
  * Diff active tools against the session's known tool set and render a compact
  * `<harness_tool_update>` block for newly added, modified, restored, or disabled tools.
- * @param conv - conversation tool state (`advertisedToolDigests` and `knownTools`).
+ * @param conv - conversation tool state (`advertisedToolDigests`, `advertisedToolSchemaDigests`, and `knownTools`).
  * @param tools - active uncompacted tools for the current step.
  * @returns `<harness_tool_update>` text block, or `''` when unchanged.
  */
 export function consumeToolDelta(
   conv: {
     readonly advertisedToolDigests: ReadonlyMap<string, string>
+    readonly advertisedToolSchemaDigests: ReadonlyMap<string, string>
     readonly knownTools: Map<string, string>
   },
   tools: readonly BridgeTool[],
@@ -590,12 +591,26 @@ export function consumeToolDelta(
   const active = new Set<string>()
   for (const tool of tools) {
     active.add(tool.name)
-    const hash = digest(tool)
-    if (conv.knownTools.get(tool.name) === hash) continue
-    conv.knownTools.set(tool.name, hash)
+    const fullHash = digest(tool)
+    const prevKnown = conv.knownTools.get(tool.name)
+    if (prevKnown === fullHash) continue
+    conv.knownTools.set(tool.name, fullHash)
     const advertisedHash = conv.advertisedToolDigests.get(tool.name)
-    if (advertisedHash === hash) {
+    if (advertisedHash === fullHash) {
       lines.push(`[tool restored: ${tool.name}]`)
+    } else if (
+      advertisedHash !== undefined &&
+      conv.advertisedToolSchemaDigests.get(tool.name) === digest(tool.inputSchema)
+    ) {
+      const descUpdate = JSON.stringify({
+        name: tool.name,
+        description: tool.description,
+      })
+      lines.push(
+        prevKnown !== undefined
+          ? `[tool description updated — direct ${tool.name} schema is current; invoke ${tool.name} directly]: ${descUpdate}`
+          : `[tool restored with updated description — invoke ${tool.name} directly]: ${descUpdate}`,
+      )
     } else {
       const spec = JSON.stringify({
         name: tool.name,

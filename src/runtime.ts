@@ -48,6 +48,7 @@ import {
   projectMatchedTail,
   splitSystem,
   splitTrailingInput,
+  textOf,
   wireMessageKey,
   type AcpPromptBlock,
   type MatchedPrefixOnly,
@@ -280,6 +281,7 @@ interface LiveSession {
   configOptions: AcpConfigOption[]
   readonly advertisedTools: readonly BridgeTool[]
   readonly advertisedToolDigests: ReadonlyMap<string, string>
+  readonly advertisedToolSchemaDigests: ReadonlyMap<string, string>
   readonly knownTools: Map<string, string>
   model: string | undefined
   effort: Effort | undefined
@@ -332,16 +334,27 @@ interface ParkedHandoffState {
   delayedFailure?: LlmError
 }
 
+interface ParkedDelivery {
+  readonly handoff: ParkedHandoffState
+  readonly toolResults: readonly Extract<RequestMessage, { role: 'tool' }>[]
+  wireResultTexts?: readonly (string | undefined)[]
+  deliveredKnownTools?: ReadonlyMap<string, string>
+  delivered: boolean
+}
+
 function buildDeliveredSegments(
-  handoff: ParkedHandoffState,
-  toolResults: readonly Extract<RequestMessage, { role: 'tool' }>[],
+  delivery: ParkedDelivery,
 ): readonly UncommittedToolSegment[] {
   return [
-    ...handoff.priorUncommitted,
+    ...delivery.handoff.priorUncommitted,
     {
-      sentBlocks: handoff.sentBlocks,
-      expectedCalls: buildExpectedToolCallProofs(handoff.calls, toolResults),
-      callIds: handoff.callIds,
+      sentBlocks: delivery.handoff.sentBlocks,
+      expectedCalls: buildExpectedToolCallProofs(
+        delivery.handoff.calls,
+        delivery.toolResults,
+        delivery.wireResultTexts,
+      ),
+      callIds: delivery.handoff.callIds,
     },
   ]
 }
@@ -400,12 +413,7 @@ interface StreamAttemptState {
   emittedToolCall: boolean
   emittedReasoning: boolean
   resumedParkedTurn: boolean
-  parkedDelivery:
-    | {
-        readonly handoff: ParkedHandoffState
-        readonly toolResults: readonly Extract<RequestMessage, { role: 'tool' }>[]
-      }
-    | undefined
+  parkedDelivery: ParkedDelivery | undefined
   usedDeltaSession: boolean
 }
 
@@ -1598,6 +1606,7 @@ export class AntigravityRuntime {
     attempt.parkedDelivery = {
       handoff,
       toolResults: delivery.toolResults,
+      delivered: false,
     }
     const batchCoveredCount =
       handoff.sentPrefixLen + 1 + delivery.toolResults.length
@@ -1614,8 +1623,8 @@ export class AntigravityRuntime {
         parkedSession.configOptions,
         parkedSession.effort,
       ).effort ?? this.host.config.defaultEffort
-    attempt.priorKnownTools = new Map(parkedSession.knownTools)
-    attempt.preSteerKnownTools = new Map(parkedSession.knownTools)
+    const preDeltaKnownTools = new Map(parkedSession.knownTools)
+    attempt.priorKnownTools = preDeltaKnownTools
     attempt.preBatchBlocks = [...handoff.sentBlocks]
     attempt.prePromptCursors = {
       lastStepIdx: handoff.preBatchStepIdx,
@@ -1623,8 +1632,37 @@ export class AntigravityRuntime {
       lastExecMetaIdx: handoff.preToolSnapshot.cursors.lastExecMetaIdx,
     }
 
-    const steerBlocks: AcpPromptBlock[] = [...steerInputBlocks]
-    prependToolDelta(steerBlocks, parkedSession, tools)
+    const toolDelta = consumeToolDelta(parkedSession, tools)
+    let steerBlocks: AcpPromptBlock[]
+    let wireResults: BridgeToolResult[]
+    if (steerInputBlocks.length > 0) {
+      steerBlocks = [...steerInputBlocks]
+      if (toolDelta.length > 0) {
+        steerBlocks.unshift({ type: 'text', text: `${toolDelta}\n\n` })
+      }
+      attempt.preSteerKnownTools = preDeltaKnownTools
+      wireResults = delivery.toolResults.map(toBridgeToolResult)
+    } else {
+      const attached = attachToolDeltaToParkedResults(
+        delivery.toolResults,
+        toolDelta,
+      )
+      wireResults = attached.wireResults
+      if (attached.embedded) {
+        steerBlocks = []
+        attempt.preSteerKnownTools = undefined
+        attempt.parkedDelivery.wireResultTexts = attached.wireResultTexts
+        attempt.parkedDelivery.deliveredKnownTools = new Map(
+          parkedSession.knownTools,
+        )
+      } else if (toolDelta.length > 0) {
+        steerBlocks = [{ type: 'text', text: toolDelta }]
+        attempt.preSteerKnownTools = preDeltaKnownTools
+      } else {
+        steerBlocks = []
+        attempt.preSteerKnownTools = undefined
+      }
+    }
     attempt.hadSteerBlocks = steerBlocks.length > 0
     if (steerBlocks.length > 0) {
       const preSteerCursors = readSessionCursors(
@@ -1720,20 +1758,22 @@ export class AntigravityRuntime {
           parkedSession.metaFloorIdx,
         )
         allDelivered = true
-        for (const msg of delivery.toolResults) {
+        for (let i = 0; i < delivery.toolResults.length; i++) {
           if (
             !handoff.turn.deliverToolResult(
-              msg.toolCallId,
-              toBridgeToolResult(msg),
+              delivery.toolResults[i]!.toolCallId,
+              wireResults[i]!,
             )
           ) {
             allDelivered = false
             break
           }
         }
+        if (allDelivered) {
+          attempt.parkedDelivery.delivered = true
+        }
       }
       if (!allDelivered) {
-        attempt.parkedDelivery = undefined
         conv.needsRebuild = true
         if (parkedSession.process.alive) {
           parkedSession.process.cancel(parkedSession.sessionId)
@@ -2450,9 +2490,8 @@ export class AntigravityRuntime {
       turnRef !== undefined &&
       baseSnapshot !== undefined
     ) {
-      if (attempt.parkedDelivery !== undefined) {
-        const { handoff: prevHandoff, toolResults: prevToolResults } =
-          attempt.parkedDelivery
+      if (attempt.parkedDelivery?.delivered === true) {
+        const { handoff: prevHandoff } = attempt.parkedDelivery
         if (prevHandoff.proofMismatch !== undefined) {
           conv.session.trajectoryState = undefined
           baseSnapshot = prevHandoff.preToolSnapshot
@@ -2463,10 +2502,7 @@ export class AntigravityRuntime {
           nextPriorUncommitted = []
           nextSentBlocks = []
         } else {
-          const deliveredSegments = buildDeliveredSegments(
-            prevHandoff,
-            prevToolResults,
-          )
+          const deliveredSegments = buildDeliveredSegments(attempt.parkedDelivery)
           const proof =
             !conv.needsRebuild &&
             !conv.poisonedSignature &&
@@ -2475,8 +2511,7 @@ export class AntigravityRuntime {
             resolveSessionDbPath(this.home, handoffSid).kind === 'ok'
               ? this.verifyDeliveredParkedBatchProof(
                   handoffSid,
-                  prevHandoff,
-                  prevToolResults,
+                  attempt.parkedDelivery,
                   {
                     batchCoveredCount,
                     preDeliverCursors: attempt.preDeliverCursors,
@@ -2582,6 +2617,7 @@ export class AntigravityRuntime {
           }
         }
       } else if (
+        attempt.parkedDelivery === undefined &&
         attempt.preSnapshot !== undefined &&
         (conv.verifiedToolSnapshot === undefined ||
           attempt.preSnapshot.wirePrefixKeys.length >
@@ -2663,11 +2699,10 @@ export class AntigravityRuntime {
           ? { proofMismatch: nextProofMismatch }
           : {}),
       }
-    } else if (attempt.parkedDelivery !== undefined) {
+    } else if (attempt.parkedDelivery?.delivered === true) {
       this.verifyAndPromoteDeliveredToolBatch({
         conv,
-        handoff: attempt.parkedDelivery.handoff,
-        toolResults: attempt.parkedDelivery.toolResults,
+        parkedDelivery: attempt.parkedDelivery,
         preDeliverCursors: attempt.preDeliverCursors,
         batchCoveredCount,
         hadSteerBlocks: attempt.hadSteerBlocks,
@@ -2740,6 +2775,10 @@ export class AntigravityRuntime {
     }
 
     const canAttemptAdvance = fallbackReason === undefined
+    const deliveredParked =
+      attempt.parkedDelivery?.delivered === true
+        ? attempt.parkedDelivery
+        : undefined
     let advanced = false
     if (canAttemptAdvance && session !== undefined && postCursors !== undefined) {
       const target: TruncateSessionCursors = {
@@ -2748,20 +2787,17 @@ export class AntigravityRuntime {
         lastExecMetaIdx: postCursors.lastExecMetaIdx,
       }
       const evidenceAfterStepIdx =
-        attempt.parkedDelivery !== undefined
-          ? attempt.parkedDelivery.handoff.preBatchStepIdx
+        deliveredParked !== undefined
+          ? deliveredParked.handoff.preBatchStepIdx
           : (attempt.prePromptCursors?.lastStepIdx ?? -1)
       const toolSegments =
-        attempt.parkedDelivery !== undefined
-          ? buildDeliveredSegments(
-              attempt.parkedDelivery.handoff,
-              attempt.parkedDelivery.toolResults,
-            )
+        deliveredParked !== undefined
+          ? buildDeliveredSegments(deliveredParked)
           : undefined
       const expectInput =
-        attempt.parkedDelivery === undefined || attempt.hadSteerBlocks
+        deliveredParked === undefined || attempt.hadSteerBlocks
       const expectedInputBlocks =
-        attempt.parkedDelivery !== undefined
+        deliveredParked !== undefined
           ? attempt.hadSteerBlocks
             ? attempt.steerInfo!.steerBlocks
             : []
@@ -2870,18 +2906,17 @@ export class AntigravityRuntime {
       )
       let nextSnapshot = attempt.preSnapshot
       const canReuseLive =
-        attempt.parkedDelivery !== undefined &&
+        deliveredParked !== undefined &&
         session !== undefined &&
-        session.sessionId === attempt.parkedDelivery.handoff.sessionId &&
+        session.sessionId === deliveredParked.handoff.sessionId &&
         !conv.needsRebuild &&
         obs?.needsIsolation !== true &&
-        !this.isolatedSids.has(attempt.parkedDelivery.handoff.sessionId)
+        !this.isolatedSids.has(deliveredParked.handoff.sessionId)
       const promoted =
-        !baseInvalidated && attempt.parkedDelivery !== undefined
+        !baseInvalidated && deliveredParked !== undefined
           ? this.verifyAndPromoteDeliveredToolBatch({
               conv,
-              handoff: attempt.parkedDelivery.handoff,
-              toolResults: attempt.parkedDelivery.toolResults,
+              parkedDelivery: deliveredParked,
               preDeliverCursors: attempt.preDeliverCursors,
               batchCoveredCount,
               hadSteerBlocks: attempt.hadSteerBlocks,
@@ -2950,7 +2985,7 @@ export class AntigravityRuntime {
     let baseInvalidated =
       attempt.parkedDelivery?.handoff.proofMismatch?.baseInvalidated === true
 
-    if (attempt.parkedDelivery !== undefined) {
+    if (attempt.parkedDelivery?.delivered === true) {
       const handoffSid = attempt.parkedDelivery.handoff.sessionId
       const canReuseLive =
         session !== undefined &&
@@ -2960,8 +2995,7 @@ export class AntigravityRuntime {
         !this.isolatedSids.has(handoffSid)
       const promoted = this.verifyAndPromoteDeliveredToolBatch({
         conv,
-        handoff: attempt.parkedDelivery.handoff,
-        toolResults: attempt.parkedDelivery.toolResults,
+        parkedDelivery: attempt.parkedDelivery,
         preDeliverCursors: attempt.preDeliverCursors,
         batchCoveredCount,
         hadSteerBlocks: attempt.hadSteerBlocks,
@@ -4149,8 +4183,7 @@ export class AntigravityRuntime {
 
   private verifyAndPromoteDeliveredToolBatch(params: {
     readonly conv: Conversation
-    readonly handoff: ParkedHandoffState
-    readonly toolResults: readonly Extract<RequestMessage, { role: 'tool' }>[]
+    readonly parkedDelivery: ParkedDelivery
     readonly preDeliverCursors: SessionCursors | null
     readonly batchCoveredCount: number
     readonly hadSteerBlocks: boolean
@@ -4174,8 +4207,7 @@ export class AntigravityRuntime {
   } {
     const {
       conv,
-      handoff,
-      toolResults,
+      parkedDelivery,
       preDeliverCursors,
       batchCoveredCount,
       hadSteerBlocks,
@@ -4187,6 +4219,7 @@ export class AntigravityRuntime {
       liveSession,
       canReuseLive,
     } = params
+    const { handoff } = parkedDelivery
     const handoffSid = handoff.sessionId
     if (handoff.proofMismatch !== undefined) {
       return {
@@ -4209,8 +4242,7 @@ export class AntigravityRuntime {
     }
     const proof = this.verifyDeliveredParkedBatchProof(
       handoffSid,
-      handoff,
-      toolResults,
+      parkedDelivery,
       {
         conv,
         batchCoveredCount,
@@ -4442,8 +4474,7 @@ export class AntigravityRuntime {
 
   private verifyDeliveredParkedBatchProof(
     sessionId: string,
-    handoff: ParkedHandoffState,
-    toolResults: readonly Extract<RequestMessage, { role: 'tool' }>[],
+    delivery: ParkedDelivery,
     ctx: {
       readonly batchCoveredCount: number
       readonly preDeliverCursors: SessionCursors
@@ -4475,6 +4506,7 @@ export class AntigravityRuntime {
         readonly reason: string
         readonly baseInvalidated: boolean
       } {
+    const { handoff } = delivery
     if (handoff.proofMismatch !== undefined) {
       return {
         status: 'mismatch',
@@ -4482,7 +4514,7 @@ export class AntigravityRuntime {
         baseInvalidated: handoff.proofMismatch.baseInvalidated,
       }
     }
-    const segments = buildDeliveredSegments(handoff, toolResults)
+    const segments = buildDeliveredSegments(delivery)
     const fromStepIdx = Math.max(0, handoff.preBatchStepIdx + 1)
 
     const ownedResult = this.withExclusiveSessionOwnership(
@@ -4527,7 +4559,9 @@ export class AntigravityRuntime {
             }
           }
           cursorSource = ctx.preDeliverCursors
-          knownTools = Object.fromEntries(handoff.knownTools)
+          knownTools = Object.fromEntries(
+            delivery.deliveredKnownTools ?? handoff.knownTools,
+          )
         }
 
         const res = verifyToolBatchWindow(this.home, sessionId, {
@@ -4965,9 +4999,6 @@ export class AntigravityRuntime {
       assertValid()
       const activeProc = proc.alive ? proc : await this.ensureProcess()
       assertValid()
-      const advertisedToolDigests = new Map(
-        advertisedTools.map((t) => [t.name, digest(t)]),
-      )
       const knownToolsMap = new Map(Object.entries(provenKnownTools))
       const forkState = {
         forkedSid: undefined as string | undefined,
@@ -4983,7 +5014,6 @@ export class AntigravityRuntime {
           system: split.system,
           hasHistory: cand.hasHistory,
           advertisedTools,
-          advertisedToolDigests,
           knownTools: knownToolsMap,
           excludeSid: isFork ? cand.acpSessionId : undefined,
           preserveOpenedArtifacts: !isFork,
@@ -6037,8 +6067,7 @@ export class AntigravityRuntime {
       system?: string
       hasHistory: boolean
       advertisedTools: readonly BridgeTool[]
-      advertisedToolDigests: Map<string, string>
-      knownTools: Map<string, string>
+      knownTools?: Map<string, string>
       excludeSid?: string
       preserveOpenedArtifacts?: boolean
       fallbackModel?: string
@@ -6054,6 +6083,12 @@ export class AntigravityRuntime {
       }) => Promise<AcpSessionResult>
     },
   ): Promise<void> {
+    const advertisedToolDigests = new Map(
+      options.advertisedTools.map((t) => [t.name, digest(t)]),
+    )
+    const advertisedToolSchemaDigests = new Map(
+      options.advertisedTools.map((t) => [t.name, digest(t.inputSchema)]),
+    )
     try {
       syncOAuthToken(this.home)
     } catch (error) {
@@ -6326,8 +6361,9 @@ export class AntigravityRuntime {
         tenantKey,
         configOptions: [],
         advertisedTools: options.advertisedTools,
-        advertisedToolDigests: options.advertisedToolDigests,
-        knownTools: options.knownTools,
+        advertisedToolDigests,
+        advertisedToolSchemaDigests,
+        knownTools: options.knownTools ?? new Map(advertisedToolDigests),
         model: undefined,
         effort: undefined,
         metaFloorIdx: options.metaFloorIdx,
@@ -6367,15 +6403,10 @@ export class AntigravityRuntime {
     hasHistory = false,
     assertValid?: () => void,
   ): Promise<void> {
-    const advertisedTools = tools
-    const advertisedToolDigests = new Map(tools.map((t) => [t.name, digest(t)]))
-    const knownTools = new Map(advertisedToolDigests)
     await this.openSessionWithTenant(conv, proc, {
       system,
       hasHistory,
-      advertisedTools,
-      advertisedToolDigests,
-      knownTools,
+      advertisedTools: tools,
       metaFloorIdx: 0,
       assertValid,
       open: async ({ cwd, mcpServers, _meta, listener }) => {
@@ -7431,6 +7462,39 @@ async function settleWithTimeout(
   } finally {
     if (timer !== undefined) clearTimeout(timer)
   }
+}
+
+function attachToolDeltaToParkedResults(
+  toolResults: readonly Extract<RequestMessage, { role: 'tool' }>[],
+  toolDelta: string,
+): {
+  readonly wireResults: BridgeToolResult[]
+  readonly wireResultTexts: readonly (string | undefined)[] | undefined
+  readonly embedded: boolean
+} {
+  const wireResults = toolResults.map(toBridgeToolResult)
+  if (toolDelta.length === 0) {
+    return { wireResults, wireResultTexts: undefined, embedded: false }
+  }
+  let carrierIdx = -1
+  for (let i = toolResults.length - 1; i >= 0; i--) {
+    const msg = toolResults[i]!
+    if (msg.isError === true) continue
+    if (msg.content.some((b) => b.type === 'image')) continue
+    carrierIdx = i
+    break
+  }
+  if (carrierIdx < 0) {
+    return { wireResults, wireResultTexts: undefined, embedded: false }
+  }
+  const baseText = textOf(toolResults[carrierIdx]!.content)
+  const wireText =
+    baseText.length > 0 ? `${baseText}\n\n${toolDelta}` : toolDelta
+  wireResults[carrierIdx] = { content: [{ type: 'text', text: wireText }] }
+  const wireResultTexts = toolResults.map((_, i) =>
+    i === carrierIdx ? wireText : undefined,
+  )
+  return { wireResults, wireResultTexts, embedded: true }
 }
 
 function toBridgeToolResult(

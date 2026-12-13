@@ -769,12 +769,27 @@ test('stream handles multi-turn conversation, dynamic tool delta, and resetConve
   assert.equal(runtime.status().liveSessions, 0)
 })
 
-test('consumeToolDelta tracks added, updated, restored, and disabled tools cleanly', () => {
+test('consumeToolDelta tracks added, description-updated, schema-updated, restored, and disabled tools cleanly', () => {
   const tool1 = toBridgeTools([
-    { name: 'alpha', description: 'v1', parameters: { type: 'object' } },
+    {
+      name: 'alpha',
+      description: 'v1',
+      parameters: { type: 'object', properties: { q: { type: 'string' } } },
+    },
   ])[0]
-  const tool1v2 = toBridgeTools([
-    { name: 'alpha', description: 'v2', parameters: { type: 'object' } },
+  const tool1Desc2 = toBridgeTools([
+    {
+      name: 'alpha',
+      description: 'v2',
+      parameters: { type: 'object', properties: { q: { type: 'string' } } },
+    },
+  ])[0]
+  const tool1Schema2 = toBridgeTools([
+    {
+      name: 'alpha',
+      description: 'v2',
+      parameters: { type: 'object', properties: { q: { type: 'number' } } },
+    },
   ])[0]
   const tool2 = toBridgeTools([
     { name: 'beta', description: 'new', parameters: { type: 'object' } },
@@ -782,22 +797,331 @@ test('consumeToolDelta tracks added, updated, restored, and disabled tools clean
 
   const state = {
     advertisedToolDigests: new Map([[tool1.name, digest(tool1)]]),
+    advertisedToolSchemaDigests: new Map([
+      [tool1.name, digest(tool1.inputSchema)],
+    ]),
     knownTools: new Map([[tool1.name, digest(tool1)]]),
   }
 
   // Unchanged -> empty
   assert.equal(consumeToolDelta(state, [tool1]), '')
 
-  // Add beta + update alpha -> routed through pi_call_tool
-  const delta1 = consumeToolDelta(state, [tool1v2, tool2])
-  assert.ok(delta1.includes(CALL_TOOL_NAME))
-  assert.ok(delta1.includes('beta'))
-  assert.ok(delta1.includes('tool updated'))
+  // (a) Description-only change on an advertised tool -> direct invocation, no call_tool or parameters
+  const deltaDescOnly = consumeToolDelta(state, [tool1Desc2])
+  assert.ok(
+    deltaDescOnly.includes(
+      '[tool description updated — direct alpha schema is current; invoke alpha directly]:',
+    ),
+  )
+  assert.ok(deltaDescOnly.includes('"description":"v2"'))
+  assert.equal(deltaDescOnly.includes(CALL_TOOL_NAME), false)
+  assert.equal(deltaDescOnly.includes('"parameters"'), false)
 
-  // Restore alpha + disable beta
-  const delta2 = consumeToolDelta(state, [tool1])
-  assert.ok(delta2.includes('tool restored'))
-  assert.ok(delta2.includes('tool disabled: beta'))
+  // (d) inputSchema change + non-advertised tool addition -> routed through call_tool
+  const deltaSchemaAndAdd = consumeToolDelta(state, [tool1Schema2, tool2])
+  assert.ok(
+    deltaSchemaAndAdd.includes(
+      `[tool updated — direct alpha is stale; invoke via ${CALL_TOOL_NAME} with {"name":"alpha","arguments":{...}}]:`,
+    ),
+  )
+  assert.ok(
+    deltaSchemaAndAdd.includes(
+      `[tool available via ${CALL_TOOL_NAME} with {"name":"beta","arguments":{...}}]:`,
+    ),
+  )
+  assert.ok(deltaSchemaAndAdd.includes('"parameters"'))
+
+  // (b) Schema-stale -> reverted schema with updated description + disable beta
+  const deltaRevertedSchema = consumeToolDelta(state, [tool1Desc2])
+  assert.ok(
+    deltaRevertedSchema.includes(
+      '[tool description updated — direct alpha schema is current; invoke alpha directly]:',
+    ),
+  )
+  assert.equal(deltaRevertedSchema.includes(CALL_TOOL_NAME), false)
+  assert.equal(deltaRevertedSchema.includes('"parameters"'), false)
+  assert.ok(deltaRevertedSchema.includes('[tool disabled: beta]'))
+
+  // Disable alpha
+  const deltaDisable = consumeToolDelta(state, [])
+  assert.ok(deltaDisable.includes('[tool disabled: alpha]'))
+
+  // (c) Disabled -> restored with updated description -> direct invocation
+  const deltaRestoredDesc = consumeToolDelta(state, [tool1Desc2])
+  assert.ok(
+    deltaRestoredDesc.includes(
+      '[tool restored with updated description — invoke alpha directly]:',
+    ),
+  )
+  assert.ok(deltaRestoredDesc.includes('"description":"v2"'))
+  assert.equal(deltaRestoredDesc.includes(CALL_TOOL_NAME), false)
+  assert.equal(deltaRestoredDesc.includes('"parameters"'), false)
+
+  // (e) Revert to advertised -> [tool restored: alpha]
+  const deltaRestored = consumeToolDelta(state, [tool1])
+  assert.ok(deltaRestored.includes('[tool restored: alpha]'))
+})
+
+test('DP3: mid-session description-only change preserves direct invocation across idle sweep, session/resume (.tools.json sidecar), and subsequent schema change without changing v2 checkpoints', async (t) => {
+  const logFile = join(makeTempDir(t, 'pi-agy-dp3-'), 'prompts.jsonl')
+  let now = 1_000
+  const { runtime, home } = makeRuntime(t, {
+    config: { idleSessionTtlMs: 1_000 },
+    env: { FAKE_AGY_LOG: logFile },
+    monotonicNow: () => now,
+  })
+  const resumeMethods = []
+  const origResume = AcpProcess.prototype.resumeSession
+  const resumeSpy = t.mock.method(
+    AcpProcess.prototype,
+    'resumeSession',
+    function (params, listener, timeoutMs) {
+      resumeMethods.push(params.sessionId)
+      return origResume.call(this, params, listener, timeoutMs)
+    },
+  )
+
+  try {
+    const toolAlphaV1 = {
+      name: 'alpha',
+      description: 'v1',
+      parameters: { type: 'object', properties: { q: { type: 'string' } } },
+    }
+    const toolAlphaDesc2 = {
+      name: 'alpha',
+      description: 'v2',
+      parameters: { type: 'object', properties: { q: { type: 'string' } } },
+    }
+    const toolAlphaDesc3 = {
+      name: 'alpha',
+      description: 'v3',
+      parameters: { type: 'object', properties: { q: { type: 'string' } } },
+    }
+    const toolAlphaSchema2 = {
+      name: 'alpha',
+      description: 'v2',
+      parameters: { type: 'object', properties: { q: { type: 'number' } } },
+    }
+    const toolAlphaSchema3 = {
+      name: 'alpha',
+      description: 'v3',
+      parameters: { type: 'object', properties: { q: { type: 'number' } } },
+    }
+
+    const u1 = {
+      id: 'u1',
+      role: 'user',
+      content: [{ type: 'text', text: 'SAY turn 1' }],
+    }
+    const chunks1 = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-DP3-E2E',
+        system: 'Sys.',
+        tools: [toolAlphaV1],
+        messages: [u1],
+      }),
+    )
+    const a1 = makeOwnAssistant('a1', chunks1)
+
+    // Mid-session description-only change: direct notice, no call_tool / parameters.
+    const u2 = {
+      id: 'u2',
+      role: 'user',
+      content: [{ type: 'text', text: 'SAY turn 2' }],
+    }
+    const chunks2 = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-DP3-E2E',
+        system: 'Sys.',
+        tools: [toolAlphaDesc2],
+        messages: [u1, a1, u2],
+      }),
+    )
+    const a2 = makeOwnAssistant('a2', chunks2)
+
+    const entriesBeforeSweep = readJsonlLog(logFile)
+    assert.equal(entriesBeforeSweep.length, 2)
+    assert.equal(entriesBeforeSweep[1].session, entriesBeforeSweep[0].session)
+    assert.ok(
+      entriesBeforeSweep[1].text.includes(
+        '[tool description updated — direct alpha schema is current; invoke alpha directly]:',
+      ),
+    )
+    assert.ok(entriesBeforeSweep[1].text.includes('"description":"v2"'))
+    assert.equal(entriesBeforeSweep[1].text.includes(CALL_TOOL_NAME), false)
+    assert.equal(entriesBeforeSweep[1].text.includes('"parameters"'), false)
+
+    // Capture v2 checkpoint and verify zero format changes + frozen .tools.json sidecar.
+    const cp2 = captureAnchoredCheckpoint(runtime, 'S-DP3-E2E', 'a2', a2)
+    assert.ok(cp2)
+    assert.equal(cp2.version, 2)
+    assert.equal(Object.hasOwn(cp2, 'advertisedToolSchemaDigests'), false)
+    assert.equal(Object.hasOwn(cp2, 'advertisedTools'), false)
+    assert.deepEqual(parseSessionCheckpoint(JSON.parse(JSON.stringify(cp2))), cp2)
+    assert.equal(
+      cp2.knownTools.alpha,
+      digest(toBridgeTools([toolAlphaDesc2])[0]),
+    )
+    assert.deepEqual(
+      readSessionToolsSidecar(home, cp2.acpSessionId),
+      toBridgeTools([toolAlphaV1]),
+    )
+
+    // Idle sweep -> session/resume preserves description-updated knownTools and handles schema change.
+    now += 2_000
+    await runtime.sweep()
+    assert.equal(runtime.status().liveSessions, 0)
+
+    const u3 = {
+      id: 'u3',
+      role: 'user',
+      content: [{ type: 'text', text: 'SAY turn 3' }],
+    }
+    const chunks3 = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-DP3-E2E',
+        system: 'Sys.',
+        tools: [toolAlphaDesc2],
+        messages: [u1, a1, u2, a2, u3],
+      }),
+    )
+    const a3 = makeOwnAssistant('a3', chunks3)
+    assert.equal(resumeMethods.length, 1)
+
+    const u4 = {
+      id: 'u4',
+      role: 'user',
+      content: [{ type: 'text', text: 'SAY turn 4' }],
+    }
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-DP3-E2E',
+        system: 'Sys.',
+        tools: [toolAlphaSchema2],
+        messages: [u1, a1, u2, a2, u3, a3, u4],
+      }),
+    )
+
+    const entriesAfterResume = readJsonlLog(logFile)
+    assert.equal(entriesAfterResume.length, 4)
+    assert.equal(entriesAfterResume[2].session, entriesAfterResume[0].session)
+    assert.equal(
+      entriesAfterResume[2].text.includes('<harness_tool_update>'),
+      false,
+    )
+    assert.equal(entriesAfterResume[3].session, entriesAfterResume[0].session)
+    assert.ok(
+      entriesAfterResume[3].text.includes(
+        `[tool updated — direct alpha is stale; invoke via ${CALL_TOOL_NAME} with {"name":"alpha","arguments":{...}}]:`,
+      ),
+    )
+    assert.ok(entriesAfterResume[3].text.includes('"parameters"'))
+
+    // Cold restart from v2 checkpoint loads .tools.json sidecar on session/resume (after fork),
+    // keeps description-only changes direct, and routes subsequent schema-only change to call_tool.
+    await runtime.dispose()
+    const coldLog = join(makeTempDir(t, 'pi-agy-dp3-cold-'), 'prompts.jsonl')
+    const { runtime: coldRt } = makeRuntime(t, {
+      home,
+      autoDispose: true,
+      env: { FAKE_AGY_LOG: coldLog },
+    })
+    stageCheckpoint(coldRt, 'S-DP3-E2E', cp2)
+
+    const u3Cold = {
+      id: 'u3-cold',
+      role: 'user',
+      content: [{ type: 'text', text: 'SAY cold turn 3' }],
+    }
+    const chunks3Cold = await collect(
+      coldRt.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-DP3-E2E',
+        system: 'Sys.',
+        tools: [toolAlphaDesc3],
+        messages: [u1, a1, u2, a2, u3Cold],
+      }),
+    )
+    const a3Cold = makeOwnAssistant('a3-cold', chunks3Cold)
+    assert.equal(resumeMethods.length, 2)
+
+    const u4Cold = {
+      id: 'u4-cold',
+      role: 'user',
+      content: [{ type: 'text', text: 'SAY cold turn 4' }],
+    }
+    await collect(
+      coldRt.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-DP3-E2E',
+        system: 'Sys.',
+        tools: [toolAlphaSchema3],
+        messages: [u1, a1, u2, a2, u3Cold, a3Cold, u4Cold],
+      }),
+    )
+
+    const coldEntries = readJsonlLog(coldLog)
+    assert.equal(coldEntries.length, 2)
+    assert.equal(coldEntries[0].text.includes('<conversation_history>'), false)
+    assert.deepEqual(coldEntries[0].tools, ['alpha', CALL_TOOL_NAME])
+    assert.ok(
+      coldEntries[0].text.includes(
+        '[tool description updated — direct alpha schema is current; invoke alpha directly]:',
+      ),
+    )
+    assert.ok(coldEntries[0].text.includes('"description":"v3"'))
+    assert.equal(coldEntries[0].text.includes(CALL_TOOL_NAME), false)
+    assert.equal(coldEntries[0].text.includes('"parameters"'), false)
+    assert.equal(coldEntries[1].session, coldEntries[0].session)
+    assert.ok(
+      coldEntries[1].text.includes(
+        `[tool updated — direct alpha is stale; invoke via ${CALL_TOOL_NAME} with {"name":"alpha","arguments":{...}}]:`,
+      ),
+    )
+    assert.ok(coldEntries[1].text.includes('"parameters"'))
+  } finally {
+    resumeSpy.mock.restore()
+  }
+})
+
+test('DP3: circular tool parameters schema rejects cleanly before opening ACP session or registering tenant', async (t) => {
+  const { runtime } = makeRuntime(t)
+  const newSpy = t.mock.method(AcpProcess.prototype, 'newSession')
+  try {
+    const circularSchema = { type: 'object', properties: {} }
+    circularSchema.properties.self = circularSchema
+
+    await assert.rejects(
+      () =>
+        collect(
+          runtime.stream({
+            model: 'gemini-4-argon',
+            sessionId: 'S-DP3-CIRCULAR',
+            system: 'Sys.',
+            tools: [
+              {
+                name: 'circular_tool',
+                description: 'broken schema',
+                parameters: circularSchema,
+              },
+            ],
+            messages: [
+              { id: 'u1', role: 'user', content: [{ type: 'text', text: 'hi' }] },
+            ],
+          }),
+        ),
+    )
+
+    assert.equal(newSpy.mock.callCount(), 0)
+    assert.equal(runtime.tenants.size, 0)
+    assert.equal(runtime.status().liveSessions, 0)
+  } finally {
+    newSpy.mock.restore()
+  }
 })
 
 test('capacity enforcement evicts oldest idle session when maxLiveSessions is reached', async (t) => {
@@ -14998,5 +15322,1038 @@ test('DP2: minimal onPermission trust boundary (active-turn allow_once incl. mcp
   } finally {
     newSpy.mock.restore()
     resumeSpy.mock.restore()
+  }
+})
+
+// --- DP4 Plan A: Steer-free parked tool delta delivery ---
+
+function makeDp4ProofRuntime(t, onPrompt, { parkSettleMs = 30 } = {}) {
+  const home = makeTempDir(t, 'pi-agy-dp4-')
+  const seenPrompts = []
+  const wireCalls = []
+  const openDbs = []
+  let sidCount = 0
+  let promptNum = 0
+
+  const fakeSig = Buffer.from([0x00, 0x0a, 0xff, 0xfe, 0x80, 0x01, 0x12, 0x34])
+  const mkChatCall = (tc) =>
+    Buffer.concat([
+      pbStringField(1, tc.id),
+      pbStringField(2, tc.name),
+      pbStringField(3, tc.argumentsJson),
+      pbBytesField(7, fakeSig),
+    ])
+  const mkMeta = (execId, tc) =>
+    Buffer.concat([...(tc ? [pbBytesField(4, mkChatCall(tc))] : []), pbStringField(12, execId)])
+  const mkUser14 = (execId, text) =>
+    Buffer.concat([
+      pbVarintField(1, 14),
+      pbVarintField(4, 3),
+      pbBytesField(5, mkMeta(execId)),
+      pbBytesField(19, Buffer.concat([pbStringField(2, text), pbBytesField(3, pbStringField(1, text))])),
+    ])
+  const mkPlanner15 = (execId, { response, stopReason = 2, toolCalls = [] } = {}) =>
+    Buffer.concat([
+      pbVarintField(1, 15),
+      pbVarintField(4, 3),
+      pbBytesField(5, mkMeta(execId)),
+      pbBytesField(
+        20,
+        Buffer.concat([
+          ...(response !== undefined ? [pbStringField(1, response)] : []),
+          ...toolCalls.map((tc) => pbBytesField(7, mkChatCall(tc))),
+          pbVarintField(12, stopReason),
+        ]),
+      ),
+    ])
+  const mkGeneric132 = (execId, tc, { status = 3, resultText, isError = false, images = [] } = {}) => {
+    const argsObj = JSON.parse(tc.argumentsJson)
+    const mcpCall = Buffer.concat([
+      pbStringField(1, tc.name),
+      pbStringField(2, 'host'),
+      pbBytesField(3, encodeGenaiStruct(argsObj)),
+    ])
+    const callStep = Buffer.concat([pbStringField(1, tc.id), pbBytesField(6, mcpCall)])
+    let inner = pbBytesField(3, callStep)
+    if (status === 3) {
+      let valBuf
+      if (images.length > 0) {
+        const parts = []
+        if (resultText !== undefined && resultText.length > 0) {
+          parts.push(pbBytesField(10, pbStringField(3, resultText)))
+        }
+        for (const img of images) {
+          parts.push(
+            pbBytesField(
+              11,
+              Buffer.concat([
+                pbBytesField(2, Buffer.from(img.data, 'base64')),
+                pbStringField(8, img.mimeType),
+              ]),
+            ),
+          )
+        }
+        valBuf = pbBytesField(7, Buffer.concat(parts))
+      } else {
+        valBuf = pbStringField(3, resultText ?? (isError ? 'error' : 'ok'))
+      }
+      const trParts = [pbStringField(1, tc.id)]
+      if (isError) {
+        const fnRes = Buffer.concat([
+          pbStringField(2, tc.name),
+          pbVarintField(3, 1),
+          pbBytesField(7, valBuf),
+        ])
+        trParts.push(pbBytesField(3, fnRes))
+        trParts.push(pbStringField(20, resultText ?? 'tool error'))
+      } else {
+        const mcpRes = Buffer.concat([
+          pbStringField(1, tc.name),
+          pbStringField(2, 'host'),
+          pbBytesField(7, valBuf),
+        ])
+        trParts.push(pbBytesField(7, mcpRes))
+      }
+      inner = Buffer.concat([pbBytesField(2, pbBytesField(9, Buffer.concat(trParts))), inner])
+    }
+    return Buffer.concat([
+      pbVarintField(1, 132),
+      pbVarintField(4, status),
+      pbBytesField(5, mkMeta(execId, tc)),
+      pbBytesField(140, inner),
+    ])
+  }
+
+  const runtime = new AntigravityRuntime({
+    config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false, parkSettleMs },
+    spawnAcp: () => {
+      const stdin = new PassThrough()
+      const stdout = new PassThrough()
+      const exited = Promise.withResolvers()
+      let db = null
+      let sIdx = 0
+      let gIdx = 0
+      let mcp = null
+      let activeSid = null
+      let activePrompt = null
+
+      const send = (msg) => stdout.write(`${JSON.stringify(msg)}\n`)
+      const terminate = () => {
+        for (const d of openDbs) {
+          try { d.close() } catch {}
+        }
+        stdin.destroy()
+        stdout.end()
+        exited.resolve({ code: 0, signal: null })
+      }
+
+      const helpers = {
+        get activeSid() { return activeSid },
+        insertUser(execId, text) {
+          const idx = sIdx++
+          db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 14, 3, 0, ?, ?)').run(
+            idx,
+            mkMeta(execId),
+            mkUser14(execId, text),
+          )
+          db.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, 0)').run(gIdx++, Buffer.alloc(0))
+          return idx
+        },
+        insertPlanner(execId, opts) {
+          const idx = sIdx++
+          db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, 3, 0, ?, ?)').run(
+            idx,
+            mkMeta(execId),
+            mkPlanner15(execId, opts),
+          )
+          return idx
+        },
+        insertError503(execId) {
+          const idx = sIdx++
+          const det = makeErrorDetailsPayload({ fullError: 'UNAVAILABLE (code 503): down' })
+          db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, error_details, step_payload) VALUES (?, 17, 7, 0, ?, ?, ?)').run(
+            idx,
+            mkMeta(execId),
+            det,
+            makeErrorMessagePayload(det),
+          )
+          return idx
+        },
+        async callMcpTool(tc, { recordStep = true } = {}) {
+          let idx = -1
+          if (recordStep) {
+            idx = sIdx++
+            db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 132, 9, 0, ?, ?)').run(
+              idx,
+              mkMeta('pending', tc),
+              mkGeneric132('pending', tc, { status: 9 }),
+            )
+          }
+          const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }
+          for (const h of mcp?.headers ?? []) headers[h.name.toLowerCase()] = h.value
+          const resText = await fetch(mcp.url, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              method: 'tools/call',
+              params: {
+                name: tc.name,
+                arguments: JSON.parse(tc.argumentsJson),
+                _meta: { 'antigravity.google/conversation_id': activeSid },
+              },
+            }),
+          }).then((r) => r.text())
+          const dataLine = resText.split(/\r?\n/).find((l) => l.startsWith('data:'))
+          const parsed = JSON.parse(dataLine ? dataLine.slice(5).trim() : resText)
+          const result = parsed?.result
+          wireCalls.push({ tc, result })
+          return { idx, result }
+        },
+        updateToolStep(idx, execId, tc, result) {
+          const textParts = (result?.content ?? []).filter((c) => c.type === 'text').map((c) => c.text)
+          const images = (result?.content ?? [])
+            .filter((c) => c.type === 'image')
+            .map((c) => ({ data: c.data, mimeType: c.mimeType }))
+          const resultText = textParts.length > 0 ? textParts.join('') : ''
+          db.prepare('UPDATE steps SET status = 3, metadata = ?, step_payload = ? WHERE idx = ?').run(
+            mkMeta(execId, tc),
+            mkGeneric132(execId, tc, {
+              status: 3,
+              resultText,
+              isError: result?.isError === true,
+              images,
+            }),
+            idx,
+          )
+        },
+        async runTool(execId, tc) {
+          const { idx, result } = await helpers.callMcpTool(tc)
+          helpers.updateToolStep(idx, execId, tc, result)
+          return { idx, result }
+        },
+        emitText(text) {
+          send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: { sessionId: activeSid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } },
+          })
+        },
+        finishActivePrompt(stopReason = 'end_turn') {
+          const id = activePrompt.id
+          activePrompt = null
+          send({ jsonrpc: '2.0', id, result: { stopReason } })
+        },
+        failActivePrompt503() {
+          const id = activePrompt.id
+          activePrompt = null
+          send({ jsonrpc: '2.0', id, error: { code: -32603, message: 'UNAVAILABLE (code 503): down' } })
+        },
+      }
+
+      stdin.on('data', (chunk) => {
+        for (const line of String(chunk).split('\n').filter(Boolean)) {
+          const req = JSON.parse(line)
+          try {
+            if (req.method === 'initialize') {
+              send({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentInfo: { name: 'fake', version: '1.5.30' } } })
+            } else if (req.method === 'session/new') {
+              activeSid = `s-dp4-${++sidCount}`
+              activePrompt = null
+              mcp = req.params.mcpServers?.[0] ?? null
+              const convDir = join(home, 'agy', 'conversations')
+              mkdirSync(convDir, { recursive: true })
+              db = new DatabaseSync(join(convDir, `${activeSid}.db`))
+              openDbs.push(db)
+              db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, has_subtrajectory INTEGER NOT NULL DEFAULT 0, metadata BLOB, error_details BLOB, task_details BLOB, step_payload BLOB); CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL, size INTEGER NOT NULL DEFAULT 0); CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);')
+              sIdx = 0
+              gIdx = 0
+              send({ jsonrpc: '2.0', id: req.id, result: { sessionId: activeSid, configOptions: [] } })
+            } else if (req.method === 'session/resume') {
+              activeSid = req.params.sessionId
+              activePrompt = null
+              mcp = req.params.mcpServers?.[0] ?? null
+              db = new DatabaseSync(join(home, 'agy', 'conversations', `${activeSid}.db`))
+              openDbs.push(db)
+              sIdx = Number(db.prepare('SELECT COALESCE(MAX(idx) + 1, 0) AS n FROM steps').get().n)
+              gIdx = Number(db.prepare('SELECT COALESCE(MAX(idx) + 1, 0) AS n FROM gen_metadata').get().n)
+              send({ jsonrpc: '2.0', id: req.id, result: { sessionId: activeSid, configOptions: [] } })
+            } else if (req.method === 'session/fork') {
+              const targetId = req.params.sessionId
+              activePrompt = null
+              try { db?.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() } catch {}
+              const convDir = join(home, 'agy', 'conversations')
+              const newId = `s-dp4-${++sidCount}`
+              writeFileSync(join(convDir, `${newId}.db`), readFileSync(join(convDir, `${targetId}.db`)))
+              activeSid = newId
+              mcp = req.params.mcpServers?.[0] ?? null
+              db = new DatabaseSync(join(convDir, `${activeSid}.db`))
+              openDbs.push(db)
+              sIdx = Number(db.prepare('SELECT COALESCE(MAX(idx) + 1, 0) AS n FROM steps').get().n)
+              gIdx = Number(db.prepare('SELECT COALESCE(MAX(idx) + 1, 0) AS n FROM gen_metadata').get().n)
+              send({ jsonrpc: '2.0', id: req.id, result: { sessionId: activeSid, configOptions: [] } })
+            } else if (req.method === 'session/set_config_option') {
+              send({ jsonrpc: '2.0', id: req.id, result: { configOptions: [] } })
+            } else if (req.method === 'session/cancel') {
+              send({ jsonrpc: '2.0', id: req.id, result: {} })
+            } else if (req.method === 'session/close') {
+              activePrompt = null
+              try { db?.close() } catch {}
+              send({ jsonrpc: '2.0', id: req.id, result: {} })
+            } else if (req.method === 'session/prompt') {
+              const text = req.params.prompt.filter((b) => b.type === 'text').map((b) => b.text).join('')
+              seenPrompts.push(text)
+              if (activePrompt !== null) {
+                const prevId = activePrompt.id
+                activePrompt.id = req.id
+                helpers.insertUser(activePrompt.execId, text)
+                send({ jsonrpc: '2.0', id: prevId, result: { stopReason: 'end_turn' } })
+              } else {
+                sIdx = Number(db.prepare('SELECT COALESCE(MAX(idx) + 1, 0) AS n FROM steps').get().n)
+                gIdx = Number(db.prepare('SELECT COALESCE(MAX(idx) + 1, 0) AS n FROM gen_metadata').get().n)
+                promptNum++
+                const execId = `exec-${promptNum}`
+                const promptState = { id: req.id, execId }
+                activePrompt = promptState
+                void Promise.resolve(onPrompt(promptNum, text, execId, helpers)).catch((err) => {
+                  if (activePrompt === promptState) {
+                    const id = promptState.id
+                    activePrompt = null
+                    send({ jsonrpc: '2.0', id, error: { code: -32603, message: String(err) } })
+                  }
+                })
+              }
+            }
+          } catch (err) {
+            if (req.id !== undefined) {
+              send({ jsonrpc: '2.0', id: req.id, error: { code: -32603, message: String(err) } })
+            }
+          }
+        }
+      })
+      return { stdin, stdout, exited: exited.promise, terminate, stderrTail: () => '' }
+    },
+    runCommand: async () => ({ code: 0, stdout: '1.5.30', stderr: '' }),
+    log: { info() {}, warn() {} },
+    onModelsChanged() {},
+  })
+  addCleanup(t, () => runtime.dispose())
+  return {
+    runtime,
+    home,
+    seenPrompts,
+    wireCalls,
+  }
+}
+
+test('DP4: parked tool_search delta embeds in CallToolResult with 0 steer RPCs, passes SQLite proof & v2 checkpoint, and survives consecutive parks and 503 retry', async (t) => {
+  const { verifyToolBatchWindow, verifyControlledTurnEvidence } = await import('../src/session-db.ts')
+  const { buildExpectedToolCallProofs } = await import('../src/runtime-planning.ts')
+  const toolSearch = { name: 'tool_search', description: 'Search tools', parameters: { type: 'object' } }
+  const toolA = { name: 'alpha', description: 'A', parameters: { type: 'object' } }
+  const toolB = { name: 'beta', description: 'B', parameters: { type: 'object' } }
+
+  // 1a. Pure tool_search addition -> embedded in CallToolResult, 0 steer RPCs, consecutive park, v2 checkpoint, Turn 2 clean.
+  {
+    const c1 = { id: 'agy-ts-1', name: 'tool_search', argumentsJson: '{"q":"beta"}' }
+    const c2 = { id: 'agy-ts-2', name: 'alpha', argumentsJson: '{"x":1}' }
+    let batchProofInDb = null
+    let controlledProofInDb = null
+    const { runtime, home, seenPrompts, wireCalls } = makeDp4ProofRuntime(t, async (promptNum, text, execId, h) => {
+      h.insertUser(execId, text)
+      if (promptNum === 1) {
+        h.insertPlanner(execId, { toolCalls: [c1] })
+        const r1 = await h.runTool(execId, c1)
+        const wireText1 = r1.result.content[0].text
+        batchProofInDb = verifyToolBatchWindow(home, h.activeSid, {
+          fromStepIdx: 0,
+          toStepIdx: r1.idx,
+          segments: [
+            {
+              sentBlocks: [{ type: 'text', text }],
+              expectedCalls: [{ name: c1.name, argumentsJson: c1.argumentsJson, isError: false, expectedResultText: wireText1, expectedResultImages: [] }],
+              callIds: [c1.id],
+            },
+          ],
+        })
+        h.insertPlanner(execId, { toolCalls: [c2] })
+        await h.runTool(execId, c2)
+        h.insertPlanner(execId, { response: 'SEARCH_AND_ALPHA_DONE' })
+        controlledProofInDb = verifyControlledTurnEvidence(home, h.activeSid, {
+          afterStepIdx: -1,
+          endStepIdx: r1.idx + 3,
+          toolSegments: [
+            {
+              sentBlocks: [{ type: 'text', text }],
+              expectedCalls: [{ name: c1.name, argumentsJson: c1.argumentsJson, isError: false, expectedResultText: wireText1, expectedResultImages: [] }],
+              callIds: [c1.id],
+            },
+            {
+              sentBlocks: [],
+              expectedCalls: [{ name: c2.name, argumentsJson: c2.argumentsJson, isError: false, expectedResultText: 'R2_ALPHA', expectedResultImages: [] }],
+              callIds: [c2.id],
+            },
+          ],
+          expectInput: false,
+          continuePromptText: 'continue',
+          continuations: 0,
+          expectedAnswerText: 'SEARCH_AND_ALPHA_DONE',
+        })
+        h.emitText('SEARCH_AND_ALPHA_DONE')
+        h.finishActivePrompt('end_turn')
+      } else {
+        h.insertPlanner(execId, { response: 'TURN2_CLEAN' })
+        h.emitText('TURN2_CLEAN')
+        h.finishActivePrompt('end_turn')
+      }
+    })
+
+    const sid = 'S-DP4-EMBED'
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'find beta' }] }
+    const p1 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: [toolSearch, toolA], messages: [u1] }))
+    const tc1 = p1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    assert.ok(tc1)
+    assert.equal(seenPrompts.length, 1)
+
+    const m1 = [
+      u1,
+      { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tc1] },
+      { id: 'tr1', role: 'tool', toolCallId: tc1.id, content: [{ type: 'text', text: 'FOUND_BETA' }] },
+    ]
+    const p2 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: [toolSearch, toolA, toolB], messages: m1 }))
+    const tc2 = p2.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    assert.ok(tc2)
+    // Zero mid-turn session/prompt steer RPCs!
+    assert.equal(seenPrompts.length, 1)
+    assert.equal(wireCalls[0].result.content.length, 1)
+    assert.match(wireCalls[0].result.content[0].text, /^FOUND_BETA\n\n<harness_tool_update>[\s\S]*beta[\s\S]*<\/harness_tool_update>$/)
+    assert.equal(batchProofInDb?.status, 'proven')
+
+    // Consecutive parked call must NOT re-emit <harness_tool_update>.
+    const conv = runtime.conversations.get(sid)
+    assert.ok(conv.verifiedToolSnapshot?.knownTools?.beta, 'verifiedToolSnapshot must preserve post-delta knownTools')
+    const m2 = [
+      ...m1,
+      { id: 'a2', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tc2] },
+      { id: 'tr2', role: 'tool', toolCallId: tc2.id, content: [{ type: 'text', text: 'R2_ALPHA' }] },
+    ]
+    const rFinal = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: [toolSearch, toolA, toolB], messages: m2 }))
+    assert.equal(rFinal.at(-1)?.reason.kind, 'stop')
+    assert.equal(seenPrompts.length, 1)
+    assert.deepEqual(wireCalls[1].result.content, [{ type: 'text', text: 'R2_ALPHA' }])
+    assert.equal(controlledProofInDb?.ok, true)
+    assert.equal(conv.liveDirty, false)
+
+    const cp = runtime.captureCheckpoint(sid, cleanAnchor(rFinal, 'a3'))
+    assert.ok(cp, 'v2 checkpoint must advance cleanly')
+    assert.ok(cp.knownTools.beta, 'v2 checkpoint must preserve beta in knownTools')
+
+    const u2 = { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2' }] }
+    const rTurn2 = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: sid,
+        tools: [toolSearch, toolA, toolB],
+        messages: [...m2, makeOwnAssistant('a3', rFinal), u2],
+      }),
+    )
+    assert.equal(rTurn2.at(-1)?.reason.kind, 'stop')
+    assert.equal(seenPrompts.length, 2)
+    assert.equal(seenPrompts[1], 'turn 2')
+    assert.equal(seenPrompts[1].includes('<harness_tool_update>'), false)
+  }
+
+  // 1b. Empty-text (content: [] and content: [{type:'text', text:''}]) and multi-text-block ([a, b]) carriers.
+  {
+    const trEmpty = { id: 'te', role: 'tool', toolCallId: 'id-e', content: [] }
+    const trMulti = { id: 'tm', role: 'tool', toolCallId: 'id-m', content: [{ type: 'text', text: 'a' }, { type: 'text', text: 'b' }] }
+    const proofs = buildExpectedToolCallProofs(
+      [{ name: 'alpha', arguments: {} }, { name: 'alpha', arguments: {} }],
+      [trEmpty, trMulti],
+      ['<harness_tool_update>X</harness_tool_update>', undefined],
+    )
+    assert.equal(proofs[0].expectedResultText, '<harness_tool_update>X</harness_tool_update>')
+    assert.equal(proofs[1].expectedResultText, 'ab')
+
+    for (const [label, content] of [
+      ['empty-arr', []],
+      ['empty-text', [{ type: 'text', text: '' }]],
+      ['multi-text', [{ type: 'text', text: 'a' }, { type: 'text', text: 'b' }]],
+    ]) {
+      const c1 = { id: `agy-${label}`, name: 'tool_search', argumentsJson: '{}' }
+      const { runtime, seenPrompts, wireCalls } = makeDp4ProofRuntime(t, async (_p, text, execId, h) => {
+        h.insertUser(execId, text)
+        h.insertPlanner(execId, { toolCalls: [c1] })
+        await h.runTool(execId, c1)
+        h.insertPlanner(execId, { response: 'CARRIER_OK' })
+        h.emitText('CARRIER_OK')
+        h.finishActivePrompt('end_turn')
+      })
+      const sid = `S-CARRIER-${label}`
+      const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'go' }] }
+      const r1 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: [toolSearch], messages: [u1] }))
+      const tc1 = r1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+      const r2 = await collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: sid,
+          tools: [toolSearch, toolB],
+          messages: [u1, { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tc1] }, { id: 'tr1', role: 'tool', toolCallId: tc1.id, content }],
+        }),
+      )
+      assert.equal(r2.at(-1)?.reason.kind, 'stop')
+      assert.equal(seenPrompts.length, 1)
+      assert.equal(wireCalls[0].result.content.length, 1)
+      const wireText = wireCalls[0].result.content[0].text
+      if (label === 'multi-text') {
+        assert.match(wireText, /^ab\n\n<harness_tool_update>[\s\S]*beta[\s\S]*<\/harness_tool_update>$/)
+      } else {
+        assert.match(wireText, /^<harness_tool_update>[\s\S]*beta[\s\S]*<\/harness_tool_update>$/)
+      }
+      const conv = runtime.conversations.get(sid)
+      assert.equal(conv.liveDirty, false, `${label} carrier must prove cleanly`)
+      assert.ok(runtime.captureCheckpoint(sid, cleanAnchor(r2, 'a2')))
+    }
+  }
+
+  // 1c. Post-tool 503 retry after embedded toolDelta preserves post-delta knownTools and does NOT re-send <harness_tool_update>.
+  {
+    const c1 = { id: 'agy-503-1', name: 'tool_search', argumentsJson: '{}' }
+    const { runtime, seenPrompts, wireCalls } = makeDp4ProofRuntime(t, async (promptNum, text, execId, h) => {
+      h.insertUser(execId, text)
+      if (promptNum === 1) {
+        h.insertPlanner(execId, { toolCalls: [c1] })
+        await h.runTool(execId, c1)
+        h.insertError503(execId)
+        h.failActivePrompt503()
+      } else {
+        h.insertPlanner(execId, { response: 'RETRY_AFTER_503_OK' })
+        h.emitText('RETRY_AFTER_503_OK')
+        h.finishActivePrompt('end_turn')
+      }
+    })
+    const sid = 'S-DP4-503'
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'search' }] }
+    const r1 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: [toolSearch, toolA], messages: [u1] }))
+    const tc1 = r1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    const msgs = [
+      u1,
+      { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tc1] },
+      { id: 'tr1', role: 'tool', toolCallId: tc1.id, content: [{ type: 'text', text: 'SEARCH_OK' }] },
+    ]
+    await assert.rejects(
+      () => collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: [toolSearch, toolA, toolB], messages: msgs })),
+      /503/,
+    )
+    assert.equal(seenPrompts.length, 1)
+    assert.match(wireCalls[0].result.content[0].text, /^SEARCH_OK\n\n<harness_tool_update>[\s\S]*beta/)
+    const conv = runtime.conversations.get(sid)
+    assert.ok(conv.verifiedToolSnapshot?.knownTools?.beta, '503 recovery must preserve delivered post-delta knownTools')
+    assert.ok(conv.snapshot?.knownTools?.beta)
+
+    const retry = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: [toolSearch, toolA, toolB], messages: msgs }))
+    assert.equal(retry.at(-1)?.reason.kind, 'stop')
+    assert.equal(textFromChunks(retry), 'RETRY_AFTER_503_OK')
+    assert.equal(wireCalls.length, 1, 'proven batch must not re-run tool on retry')
+    assert.equal(seenPrompts.at(-1).includes('<harness_tool_update>'), false, 'retry must not duplicate <harness_tool_update>')
+  }
+})
+
+test('DP4: mixed [ok, image] and [ok, error] embed into okResult with 0 steer RPCs; all-image and all-error fall back cleanly to mid-turn steer', async (t) => {
+  const toolA = { name: 'alpha', description: 'A', parameters: { type: 'object' } }
+  const toolB = { name: 'beta', description: 'B', parameters: { type: 'object' } }
+  const imgB64 = Buffer.from('dp4-img-bytes', 'utf8').toString('base64')
+
+  // 2a. [okResult, imageResult] and [okResult, errResult] -> embed into okResult with 0 steer RPCs & clean checkpoint.
+  for (const mode of ['image_second', 'error_second']) {
+    const c1 = { id: `agy-${mode}-1`, name: 'alpha', argumentsJson: '{"i":1}' }
+    const c2 = { id: `agy-${mode}-2`, name: 'alpha', argumentsJson: '{"i":2}' }
+    let c1ParkedResolve
+    const c1Parked = new Promise((resolve) => { c1ParkedResolve = resolve })
+    const origInvoke = AcpTurn.prototype.invokeTool
+    const invokeSpy = t.mock.method(AcpTurn.prototype, 'invokeTool', function (...args) {
+      const res = origInvoke.apply(this, args)
+      if (args[1]?.i === 1) c1ParkedResolve()
+      return res
+    })
+    try {
+      const { runtime, seenPrompts, wireCalls } = makeDp4ProofRuntime(
+        t,
+        async (_p, text, execId, h) => {
+          h.insertUser(execId, text)
+          h.insertPlanner(execId, { toolCalls: [c1, c2] })
+          const p1 = h.runTool(execId, c1)
+          await c1Parked
+          const p2 = h.runTool(execId, c2)
+          await Promise.all([p1, p2])
+          h.insertPlanner(execId, { response: `MIXED_${mode}_OK` })
+          h.emitText(`MIXED_${mode}_OK`)
+          h.finishActivePrompt('end_turn')
+        },
+        { parkSettleMs: 150 },
+      )
+      const sid = `S-DP4-${mode}`
+      const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'parallel' }] }
+      const r1 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: [toolA], messages: [u1] }))
+      const calls = r1.filter((c) => c.type === 'block-end' && c.block.type === 'tool-call').map((c) => c.block)
+      assert.equal(calls.length, 2)
+      assert.equal(JSON.parse(calls[0].arguments).i, 1)
+      assert.equal(JSON.parse(calls[1].arguments).i, 2)
+
+      const tr1 = { id: 'tr1', role: 'tool', toolCallId: calls[0].id, content: [{ type: 'text', text: 'OK_FIRST' }] }
+      const tr2 =
+        mode === 'image_second'
+          ? { id: 'tr2', role: 'tool', toolCallId: calls[1].id, content: [{ type: 'image', data: imgB64, mimeType: 'image/png' }] }
+          : { id: 'tr2', role: 'tool', toolCallId: calls[1].id, isError: true, content: [{ type: 'text', text: 'ERR_SECOND' }] }
+      const r2 = await collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: sid,
+          tools: [toolA, toolB],
+          messages: [u1, { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: calls }, tr1, tr2],
+        }),
+      )
+      assert.equal(r2.at(-1)?.reason.kind, 'stop')
+      assert.equal(seenPrompts.length, 1, `${mode}: must use 0 steer RPCs`)
+      const call1Wire = wireCalls.find((w) => w.tc.id === c1.id)
+      const call2Wire = wireCalls.find((w) => w.tc.id === c2.id)
+      assert.match(call1Wire.result.content[0].text, /^OK_FIRST\n\n<harness_tool_update>[\s\S]*beta/)
+      if (mode === 'image_second') {
+        assert.deepEqual(call2Wire.result.content, [{ type: 'image', data: imgB64, mimeType: 'image/png' }])
+      } else {
+        assert.equal(call2Wire.result.isError, true)
+        assert.deepEqual(call2Wire.result.content, [{ type: 'text', text: 'ERR_SECOND' }])
+      }
+      const conv = runtime.conversations.get(sid)
+      assert.equal(conv.liveDirty, false, `${mode} must prove cleanly`)
+      assert.ok(runtime.captureCheckpoint(sid, cleanAnchor(r2, 'a2')))
+    } finally {
+      invokeSpy.mock.restore()
+    }
+  }
+
+  // 2b. All-image and all-error parked batches fall back cleanly to mid-turn steer RPC.
+  for (const mode of ['all_image', 'all_error']) {
+    const c1 = { id: `agy-${mode}-1`, name: 'alpha', argumentsJson: '{"i":1}' }
+    const { runtime, seenPrompts, wireCalls } = makeDp4ProofRuntime(t, async (_p, text, execId, h) => {
+      h.insertUser(execId, text)
+      h.insertPlanner(execId, { toolCalls: [c1] })
+      await h.runTool(execId, c1)
+      h.insertPlanner(execId, { response: `FALLBACK_${mode}_OK` })
+      h.emitText(`FALLBACK_${mode}_OK`)
+      h.finishActivePrompt('end_turn')
+    })
+    const sid = `S-DP4-${mode}`
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'fallback' }] }
+    const r1 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: [toolA], messages: [u1] }))
+    const tc1 = r1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    const tr1 =
+      mode === 'all_image'
+        ? { id: 'tr1', role: 'tool', toolCallId: tc1.id, content: [{ type: 'image', data: imgB64, mimeType: 'image/png' }] }
+        : { id: 'tr1', role: 'tool', toolCallId: tc1.id, isError: true, content: [{ type: 'text', text: 'ONLY_ERR' }] }
+    const r2 = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: sid,
+        tools: [toolA, toolB],
+        messages: [u1, { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tc1] }, tr1],
+      }),
+    )
+    assert.equal(r2.at(-1)?.reason.kind, 'stop')
+    assert.equal(seenPrompts.length, 2, `${mode}: must fall back to mid-turn steer RPC`)
+    assert.match(seenPrompts[1], /^<harness_tool_update>[\s\S]*beta[\s\S]*<\/harness_tool_update>$/)
+    if (mode === 'all_image') {
+      assert.deepEqual(wireCalls[0].result.content, [{ type: 'image', data: imgB64, mimeType: 'image/png' }])
+    } else {
+      assert.equal(wireCalls[0].result.isError, true)
+      assert.deepEqual(wireCalls[0].result.content, [{ type: 'text', text: 'ONLY_ERR' }])
+    }
+    const conv = runtime.conversations.get(sid)
+    assert.equal(conv.liveDirty, false, `${mode} steer fallback must prove cleanly`)
+    assert.ok(runtime.captureCheckpoint(sid, cleanAnchor(r2, 'a2')))
+  }
+})
+
+test('DP4: parked batch with trailing user steer + tool delta preserves S-STEER and S-STEER-KT', async (t) => {
+  const toolA = { name: 'alpha', description: 'A', parameters: { type: 'object' } }
+  const toolB = { name: 'beta', description: 'B', parameters: { type: 'object' } }
+  const toolC = { name: 'gamma', description: 'C', parameters: { type: 'object' } }
+  const c1 = { id: 'agy-steer-kt-1', name: 'alpha', argumentsJson: '{"x":1}' }
+  const { runtime, seenPrompts, wireCalls } = makeDp4ProofRuntime(t, async (promptNum, text, execId, h) => {
+    h.insertUser(execId, text)
+    if (promptNum === 1) {
+      h.insertPlanner(execId, { toolCalls: [c1] })
+      await h.runTool(execId, c1)
+      h.insertError503(execId)
+      h.failActivePrompt503()
+    } else {
+      h.insertPlanner(execId, { response: 'STEER_RETRY_OK' })
+      h.emitText('STEER_RETRY_OK')
+      h.finishActivePrompt('end_turn')
+    }
+  })
+
+  const sid = 'S-DP4-STEER-KT'
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'park call' }] }
+  const r1 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: [toolA, toolB], messages: [u1] }))
+  const tc1 = r1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  const steerMsgs = [
+    u1,
+    { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tc1] },
+    { id: 'tr1', role: 'tool', toolCallId: tc1.id, content: [{ type: 'text', text: 'PRE_STEER_OK' }] },
+    { id: 'u2', role: 'user', content: [{ type: 'text', text: 'user steer text' }] },
+  ]
+  await assert.rejects(
+    () => collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: [toolA, toolB, toolC], messages: steerMsgs })),
+    /503/,
+  )
+  // User steer present -> must NOT embed in CallToolResult, must fire steer RPC with toolDelta + user text.
+  assert.equal(seenPrompts.length, 2)
+  assert.match(seenPrompts[1], /^<harness_tool_update>[\s\S]*gamma[\s\S]*<\/harness_tool_update>\n\nuser steer text$/)
+  assert.deepEqual(wireCalls[0].result.content, [{ type: 'text', text: 'PRE_STEER_OK' }])
+  const conv = runtime.conversations.get(sid)
+  assert.equal(conv.snapshot?.cursors?.lastGenMetaIdx, 0, 'pre-steer cursor must exclude steer gen_metadata idx 1')
+  assert.equal(conv.snapshot?.knownTools?.gamma, undefined, 'preSteerKnownTools must exclude gamma')
+  assert.ok(conv.snapshot?.knownTools?.alpha && conv.snapshot?.knownTools?.beta)
+
+  const rRetry = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: [toolA, toolB, toolC], messages: steerMsgs }),
+  )
+  assert.equal(rRetry.at(-1)?.reason.kind, 'stop')
+  assert.match(seenPrompts.at(-1), /gamma/)
+  assert.match(seenPrompts.at(-1), /user steer text/)
+})
+
+test('DP4: multi-call split PLANNER_RESPONSE where Batch 1 embeds toolDelta (in_progress) and Batch 2 closes group (proven) preserves Batch 1 knownTools', async (t) => {
+  const tool1 = { name: 't1', description: 'T1', parameters: { type: 'object' } }
+  const tool2 = { name: 't2', description: 'T2', parameters: { type: 'object' } }
+  const tool3 = { name: 't3', description: 'T3', parameters: { type: 'object' } }
+  const c1 = { id: 'agy-sp-1', name: 't1', argumentsJson: '{"i":1}' }
+  const c2 = { id: 'agy-sp-2', name: 't2', argumentsJson: '{"i":2}' }
+
+  const { runtime, seenPrompts, wireCalls } = makeDp4ProofRuntime(t, async (promptNum, text, execId, h) => {
+    h.insertUser(execId, text)
+    if (promptNum === 1) {
+      h.insertPlanner(execId, { toolCalls: [c1, c2] })
+      await h.runTool(execId, c1)
+      await h.runTool(execId, c2)
+      // Trigger 503 right after Batch 2 closes the group so verifyDeliveredParkedBatchProof
+      // runs with deliveredKnownTools === undefined (exercising `?? handoff.knownTools`).
+      h.insertError503(execId)
+      h.failActivePrompt503()
+    } else if (promptNum === 2) {
+      h.insertPlanner(execId, { response: 'SPLIT_GROUP_DONE' })
+      h.emitText('SPLIT_GROUP_DONE')
+      h.finishActivePrompt('end_turn')
+    } else {
+      h.insertPlanner(execId, { response: 'SPLIT_TURN2_OK' })
+      h.emitText('SPLIT_TURN2_OK')
+      h.finishActivePrompt('end_turn')
+    }
+  })
+
+  const sid = 'S-DP4-SPLIT'
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'split batch' }] }
+  const r1 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: [tool1, tool2], messages: [u1] }))
+  const call1 = r1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  const m1 = [
+    u1,
+    { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [call1] },
+    { id: 'tr1', role: 'tool', toolCallId: call1.id, content: [{ type: 'text', text: 'R1' }] },
+  ]
+  // Batch 1 adds tool3 -> embedded in R1 (in_progress), 0 steer RPCs.
+  const r2 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: [tool1, tool2, tool3], messages: m1 }))
+  const call2 = r2.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  assert.ok(call2)
+  assert.equal(seenPrompts.length, 1)
+  assert.match(wireCalls[0].result.content[0].text, /^R1\n\n<harness_tool_update>[\s\S]*t3/)
+
+  // Batch 2 closes the group with the same [tool1, tool2, tool3] and hits 503:
+  // must prove cleanly via `delivery.deliveredKnownTools ?? handoff.knownTools` and preserve t3 in verifiedToolSnapshot.
+  const m2 = [
+    ...m1,
+    { id: 'a2', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [call2] },
+    { id: 'tr2', role: 'tool', toolCallId: call2.id, content: [{ type: 'text', text: 'R2' }] },
+  ]
+  await assert.rejects(
+    () => collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: [tool1, tool2, tool3], messages: m2 })),
+    /503/,
+  )
+  assert.equal(seenPrompts.length, 1)
+  assert.deepEqual(wireCalls[1].result.content, [{ type: 'text', text: 'R2' }])
+  const conv = runtime.conversations.get(sid)
+  assert.ok(conv.verifiedToolSnapshot?.knownTools?.t3, 'Batch 2 proof must preserve Batch 1 knownTools (t3)')
+
+  // Retry completes cleanly without re-running tools or duplicating t3.
+  const rFinal = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: [tool1, tool2, tool3], messages: m2 }))
+  assert.equal(rFinal.at(-1)?.reason.kind, 'stop')
+  assert.equal(textFromChunks(rFinal), 'SPLIT_GROUP_DONE')
+  assert.equal(wireCalls.length, 2)
+  assert.equal(seenPrompts.at(-1).includes('<harness_tool_update>'), false)
+  assert.equal(conv.liveDirty, false)
+  const cp = runtime.captureCheckpoint(sid, cleanAnchor(rFinal, 'a3'))
+  assert.ok(cp, 'split group must capture clean checkpoint')
+  assert.ok(cp.knownTools.t3, 'checkpoint must preserve Batch 1 knownTools (t3)')
+
+  // Turn 2 must hit live_fast without re-emitting t3.
+  const rNext = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: sid,
+      tools: [tool1, tool2, tool3],
+      messages: [...m2, makeOwnAssistant('a3', rFinal), { id: 'u2', role: 'user', content: [{ type: 'text', text: 'next clean' }] }],
+    }),
+  )
+  assert.equal(rNext.at(-1)?.reason.kind, 'stop')
+  assert.equal(seenPrompts.length, 3)
+  assert.equal(seenPrompts[2], 'next clean')
+})
+
+test('DP4: routing exception, pre-delivery abort, and failed deliverToolResult leave delivered=false, skip promotion, respect baseInvalidated, roll back knownTools, and avoid duplicates on recovery', async (t) => {
+  const toolA = { name: 'alpha', description: 'A', parameters: { type: 'object' } }
+  const toolB = { name: 'beta', description: 'B', parameters: { type: 'object' } }
+
+  // 5a. Routing exception (circular schema in consumeToolDelta) with proofMismatch.baseInvalidated === true:
+  //     must leave delivered=false, skip verifyAndPromoteDeliveredToolBatch AND promoteVerifiedToolSnapshot,
+  //     keep verifiedToolSnapshot === undefined even with a real promotable preToolSnapshot, and roll knownTools back.
+  {
+    const c0 = { id: 'agy-route-base', name: 'alpha', argumentsJson: '{"step":0}' }
+    const c1 = { id: 'agy-route-err', name: 'alpha', argumentsJson: '{"step":1}' }
+    const { runtime } = makeDp4ProofRuntime(t, async (_p, text, execId, h) => {
+      h.insertUser(execId, text)
+      h.insertPlanner(execId, { toolCalls: [c0] })
+      await h.runTool(execId, c0)
+      h.insertPlanner(execId, { toolCalls: [c1] })
+      await h.runTool(execId, c1)
+      h.insertPlanner(execId, { response: 'OK' })
+      h.emitText('OK')
+      h.finishActivePrompt('end_turn')
+    })
+    const sid = 'S-DP4-ROUTE-ERR'
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'park' }] }
+    const r0 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: [toolA], messages: [u1] }))
+    const tc0 = r0.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    const m0 = [
+      u1,
+      { id: 'a0', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tc0] },
+      { id: 'tr0', role: 'tool', toolCallId: tc0.id, content: [{ type: 'text', text: 'BASE_OK' }] },
+    ]
+    const r1 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: [toolA], messages: m0 }))
+    const tc1 = r1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    const conv = runtime.conversations.get(sid)
+    assert.notEqual(conv.verifiedToolSnapshot, undefined)
+    assert.ok(conv.parkedHandoff.preToolSnapshot.cursors.lastStepIdx >= 0)
+    assert.ok(conv.parkedHandoff.preToolSnapshot.wirePrefixKeys.length >= 2)
+    assert.ok((conv.parkedHandoff.preToolSnapshot.batchToolCallIds?.length ?? 0) > 0)
+    // Clear verifiedToolSnapshot and mark proofMismatch.baseInvalidated = true alongside a circular schema in consumeToolDelta.
+    conv.verifiedToolSnapshot = undefined
+    conv.parkedHandoff = {
+      ...conv.parkedHandoff,
+      proofMismatch: { reason: 'synthetic_base_invalidated', baseInvalidated: true },
+    }
+    const circularSchema = { type: 'object' }
+    circularSchema.self = circularSchema
+    const toolCircular = { name: 'gamma_circ', description: 'C', parameters: circularSchema }
+    const promoteBatchSpy = t.mock.method(runtime, 'verifyAndPromoteDeliveredToolBatch')
+    const promoteSnapSpy = t.mock.method(runtime, 'promoteVerifiedToolSnapshot')
+    try {
+      await assert.rejects(
+        () =>
+          collect(
+            runtime.stream({
+              model: 'gemini-4-argon',
+              sessionId: sid,
+              tools: [toolA, toolB, toolCircular],
+              messages: [
+                ...m0,
+                { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tc1] },
+                { id: 'tr1', role: 'tool', toolCallId: tc1.id, content: [{ type: 'text', text: 'OK' }] },
+              ],
+            }),
+          ),
+        /Antigravity provider failure/,
+      )
+      assert.equal(promoteBatchSpy.mock.callCount(), 0, 'routing exception must skip verifyAndPromoteDeliveredToolBatch')
+      assert.equal(promoteSnapSpy.mock.callCount(), 0, 'baseInvalidated=true must not call promoteVerifiedToolSnapshot')
+    } finally {
+      promoteBatchSpy.mock.restore()
+      promoteSnapSpy.mock.restore()
+    }
+    assert.equal(conv.verifiedToolSnapshot, undefined, 'baseInvalidated=true must never promote preSnapshot')
+    assert.equal(conv.session?.knownTools?.has('beta'), false, 'failed routing must roll back mutated knownTools')
+    assert.ok(conv.session?.knownTools?.has('alpha'))
+  }
+
+  // 5b. Pre-delivery abort leaves delivered=false, skips promotion, rolls knownTools back, and re-emits delta on pre-delta catalog recovery.
+  {
+    const c1 = { id: 'agy-abort-1', name: 'alpha', argumentsJson: '{}' }
+    let turnPromptCount = 0
+    const { runtime, seenPrompts } = makeDp4ProofRuntime(t, async (promptNum, text, execId, h) => {
+      turnPromptCount++
+      h.insertUser(execId, text)
+      if (promptNum === 1) {
+        h.insertPlanner(execId, { response: 'INIT_OK' })
+        h.emitText('INIT_OK')
+        h.finishActivePrompt('end_turn')
+      } else if (promptNum === 2) {
+        h.insertPlanner(execId, { toolCalls: [c1] })
+        await h.runTool(execId, c1)
+        h.insertPlanner(execId, { response: 'ABORT_RECOVERED_OK' })
+        h.emitText('ABORT_RECOVERED_OK')
+        h.finishActivePrompt('end_turn')
+      } else {
+        h.insertPlanner(execId, { response: 'ABORT_TURN3_OK' })
+        h.emitText('ABORT_TURN3_OK')
+        h.finishActivePrompt('end_turn')
+      }
+    })
+    const sid = 'S-DP4-PRE-ABORT'
+    const u0 = { id: 'u0', role: 'user', content: [{ type: 'text', text: 'init clean' }] }
+    const r0 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: [toolA], messages: [u0] }))
+    const a0 = makeOwnAssistant('a0', r0)
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'park for abort' }] }
+    const r1 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: [toolA], messages: [u0, a0, u1] }))
+    const tc1 = r1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    const conv = runtime.conversations.get(sid)
+    const cleanCountBefore = conv.verifiedToolSnapshot?.wirePrefixKeys?.length ?? 0
+    const ac = new AbortController()
+    const origDeliver = AcpTurn.prototype.deliverToolResult
+    const deliverSpy = t.mock.method(AcpTurn.prototype, 'deliverToolResult', function (...args) {
+      return origDeliver.apply(this, args)
+    })
+    const promoteSpy = t.mock.method(runtime, 'verifyAndPromoteDeliveredToolBatch')
+    const origLaunch = runtime.launchPromptSegment
+    const launchSpy = t.mock.method(runtime, 'launchPromptSegment', function (...args) {
+      ac.abort()
+      return origLaunch.apply(this, args)
+    })
+    const msgs = [
+      u0,
+      a0,
+      u1,
+      { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tc1] },
+      { id: 'tr1', role: 'tool', toolCallId: tc1.id, content: [{ type: 'text', text: 'OK' }] },
+    ]
+    try {
+      const promoteCountBefore = promoteSpy.mock.callCount()
+      const resAbort = await collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: sid,
+          signal: ac.signal,
+          tools: [toolA, toolB],
+          messages: [...msgs, { id: 'u-steer', role: 'user', content: [{ type: 'text', text: 'steer before abort' }] }],
+        }),
+      )
+      assert.equal(resAbort.at(-1)?.reason.kind, 'aborted')
+      assert.equal(deliverSpy.mock.callCount(), 0, 'pre-delivery abort must not call deliverToolResult')
+      assert.equal(promoteSpy.mock.callCount(), promoteCountBefore, 'pre-delivery abort must skip promotion')
+      assert.equal(conv.verifiedToolSnapshot?.wirePrefixKeys?.length ?? 0, cleanCountBefore, 'pre-delivery abort must not advance verifiedToolSnapshot')
+
+      // Recover on next turn via forked pre-delta catalog -> toolB must be re-emitted cleanly once!
+      const rec = await collect(
+        runtime.stream({
+          model: 'gemini-4-argon',
+          sessionId: sid,
+          tools: [toolA, toolB],
+          messages: [...msgs, { id: 'u2', role: 'user', content: [{ type: 'text', text: 'recover after abort' }] }],
+        }),
+      )
+      assert.equal(rec.at(-1)?.reason.kind, 'stop')
+      assert.equal(turnPromptCount, 3)
+      assert.match(seenPrompts.at(-1), /<harness_tool_update>[\s\S]*beta/)
+      assert.match(seenPrompts.at(-1), /recover after abort/)
+    } finally {
+      launchSpy.mock.restore()
+      deliverSpy.mock.restore()
+      promoteSpy.mock.restore()
+    }
+  }
+
+  // 5c. Failed deliverToolResult leaves delivered=false, skips promotion, preserves baseInvalidated, isolates session,
+  //     and fresh session recovery advertises current tools natively with ZERO duplicate <harness_tool_update>.
+  {
+    const c0 = { id: 'agy-fail-base', name: 'alpha', argumentsJson: '{"step":0}' }
+    const c1 = { id: 'agy-fail-deliv', name: 'alpha', argumentsJson: '{"step":1}' }
+    const { runtime, seenPrompts } = makeDp4ProofRuntime(t, async (promptNum, text, execId, h) => {
+      h.insertUser(execId, text)
+      if (promptNum === 1) {
+        h.insertPlanner(execId, { toolCalls: [c0] })
+        await h.runTool(execId, c0)
+        h.insertPlanner(execId, { toolCalls: [c1] })
+        await h.callMcpTool(c1, { recordStep: false })
+      } else {
+        h.insertPlanner(execId, { response: 'FRESH_SESSION_OK' })
+        h.emitText('FRESH_SESSION_OK')
+        h.finishActivePrompt('end_turn')
+      }
+    })
+    const sid = 'S-DP4-DELIV-FAIL'
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'park fail' }] }
+    const r0 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: [toolA], messages: [u1] }))
+    const tc0 = r0.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    const m0 = [
+      u1,
+      { id: 'a0', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tc0] },
+      { id: 'tr0', role: 'tool', toolCallId: tc0.id, content: [{ type: 'text', text: 'BASE_OK' }] },
+    ]
+    const r1 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: [toolA], messages: m0 }))
+    const tc1 = r1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    const conv = runtime.conversations.get(sid)
+    const firstSid = conv.session.sessionId
+    assert.notEqual(conv.verifiedToolSnapshot, undefined)
+    assert.ok(conv.parkedHandoff.preToolSnapshot.cursors.lastStepIdx >= 0)
+    assert.ok(conv.parkedHandoff.preToolSnapshot.wirePrefixKeys.length >= 2)
+    assert.ok((conv.parkedHandoff.preToolSnapshot.batchToolCallIds?.length ?? 0) > 0)
+    conv.verifiedToolSnapshot = undefined
+    conv.parkedHandoff = {
+      ...conv.parkedHandoff,
+      proofMismatch: { reason: 'preexisting_invalidated', baseInvalidated: true },
+    }
+    const deliverFailSpy = t.mock.method(AcpTurn.prototype, 'deliverToolResult', () => false)
+    const promoteBatchSpy = t.mock.method(runtime, 'verifyAndPromoteDeliveredToolBatch')
+    const promoteSnapSpy = t.mock.method(runtime, 'promoteVerifiedToolSnapshot')
+    const msgs = [
+      ...m0,
+      { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tc1] },
+      { id: 'tr1', role: 'tool', toolCallId: tc1.id, content: [{ type: 'text', text: 'OK' }] },
+    ]
+    try {
+      await assert.rejects(
+        () =>
+          collect(
+            runtime.stream({
+              model: 'gemini-4-argon',
+              sessionId: sid,
+              tools: [toolA, toolB],
+              messages: msgs,
+            }),
+          ),
+        /handoff became unavailable/,
+      )
+      assert.equal(promoteBatchSpy.mock.callCount(), 0, 'failed deliverToolResult must skip promotion')
+      assert.equal(promoteSnapSpy.mock.callCount(), 0, 'baseInvalidated=true must not call promoteVerifiedToolSnapshot')
+      assert.equal(conv.verifiedToolSnapshot, undefined, 'baseInvalidated=true must not promote preSnapshot')
+      assert.equal(conv.session, undefined, 'failed delivery must isolate session')
+    } finally {
+      deliverFailSpy.mock.restore()
+      promoteBatchSpy.mock.restore()
+      promoteSnapSpy.mock.restore()
+    }
+
+    // Recovery opens a fresh session advertising [toolA, toolB] natively -> ZERO <harness_tool_update> notices!
+    const rFresh = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: sid,
+        tools: [toolA, toolB],
+        messages: msgs,
+      }),
+    )
+    assert.equal(rFresh.at(-1)?.reason.kind, 'stop')
+    assert.notEqual(conv.session?.sessionId, firstSid)
+    assert.ok(conv.session?.advertisedToolDigests?.has('beta'))
+    assert.equal(seenPrompts.at(-1).includes('<harness_tool_update>'), false, 'fresh session must not emit duplicate <harness_tool_update>')
   }
 })
