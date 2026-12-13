@@ -43,7 +43,7 @@ import {
   truncateSessionDb,
   verifyControlledTurnEvidence,
   verifyDurableTurnProof,
-  verifyToolBatchInTrajectory,
+  verifyToolBatchWindow,
   writeSessionToolsSidecar,
 } from '../src/session-db.ts'
 import {
@@ -1746,7 +1746,7 @@ test('computeSessionTrajectoryDigests, reference validation, and strict atomic t
   db.close()
 })
 
-test('verifyDurableTurnProof and verifyToolBatchInTrajectory prove inputs, exact images, answers, and in-place tool updates', (t) => {
+test('verifyDurableTurnProof and verifyToolBatchWindow prove inputs, exact images, answers, and in-place tool updates', (t) => {
   const home = makeTempHome(t)
   const { db } = openSessionDb(home, 'proof-1', { t, schemaSql: CREATE_STEPS_1529, wal: true })
 
@@ -1766,11 +1766,12 @@ test('verifyDurableTurnProof and verifyToolBatchInTrajectory prove inputs, exact
   )
   // Incomplete batch must fail closed before in-place update!
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'proof-1', {
+    verifyToolBatchWindow(home, 'proof-1', {
       fromStepIdx: 1,
-      expectedCalls: [{ name: 'read' }],
-    }).ok,
-    false,
+      toStepIdx: 1,
+      segments: [{ sentBlocks: [], expectedCalls: [{ name: 'read' }] }],
+    }).status,
+    'mismatch',
   )
 
   // In-place update on idx=1 to DONE with correlated call_id and image result.
@@ -1795,28 +1796,40 @@ test('verifyDurableTurnProof and verifyToolBatchInTrajectory prove inputs, exact
     makePlannerPayload('all verified', 2),
   )
 
-  const batchOk = verifyToolBatchInTrajectory(home, 'proof-1', {
+  const batchOk = verifyToolBatchWindow(home, 'proof-1', {
     fromStepIdx: 1,
-    expectedCalls: [
+    toStepIdx: 3,
+    segments: [
       {
-        name: 'read',
-        expectedResultImages: [{ data: toolImgBytes.toString('base64'), mimeType: 'image/webp' }],
+        sentBlocks: [],
+        expectedCalls: [
+          {
+            name: 'read',
+            expectedResultImages: [{ data: toolImgBytes.toString('base64'), mimeType: 'image/webp' }],
+          },
+          { name: 'bash', argumentsJson: '{ "cmd": "pwd" }', expectedResultText: '/tmp' },
+        ],
       },
-      { name: 'bash', argumentsJson: '{ "cmd": "pwd" }', expectedResultText: '/tmp' },
     ],
   })
-  assert.equal(batchOk.ok, true)
+  assert.equal(batchOk.status, 'proven')
   assert.equal(batchOk.batchEndStepIdx, 2)
 
   // Mismatched tool image bytes fail closed!
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'proof-1', {
+    verifyToolBatchWindow(home, 'proof-1', {
       fromStepIdx: 1,
-      expectedCalls: [
-        { name: 'read', expectedResultImages: [{ data: otherB64, mimeType: 'image/webp' }] },
+      toStepIdx: 3,
+      segments: [
+        {
+          sentBlocks: [],
+          expectedCalls: [
+            { name: 'read', expectedResultImages: [{ data: otherB64, mimeType: 'image/webp' }] },
+          ],
+        },
       ],
-    }).ok,
-    false,
+    }).status,
+    'mismatch',
   )
 
   // v1 durable turn proof succeeds for exact image and answer.
@@ -1859,11 +1872,12 @@ test('verifyDurableTurnProof and verifyToolBatchInTrajectory prove inputs, exact
     makeGenericToolDonePayload({ callId: 'tc-a', resultCallId: 'tc-b', name: 'bash' }),
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'proof-1', {
+    verifyToolBatchWindow(home, 'proof-1', {
       fromStepIdx: 7,
-      expectedCalls: [{ name: 'bash' }],
-    }).ok,
-    false,
+      toStepIdx: 7,
+      segments: [{ sentBlocks: [], expectedCalls: [{ name: 'bash' }] }],
+    }).status,
+    'mismatch',
   )
   db.close()
 })
@@ -1933,15 +1947,20 @@ test('fake-agy realistic 1.5.29 step model writes in-place tool updates, outer f
     })
     assert.equal(turnData1?.segmentState, 'complete')
 
-    const batch1 = verifyToolBatchInTrajectory(home, created.sessionId, {
+    const batch1 = verifyToolBatchWindow(home, created.sessionId, {
       fromStepIdx: 1,
       toStepIdx: cursors1.lastStepIdx,
-      expectedCalls: [
-        { name: 'read', expectedResultText: 'read:ok' },
-        { name: 'bash', expectedResultText: 'bash:ok' },
+      segments: [
+        {
+          sentBlocks: [],
+          expectedCalls: [
+            { name: 'read', expectedResultText: 'read:ok' },
+            { name: 'bash', expectedResultText: 'bash:ok' },
+          ],
+        },
       ],
     })
-    assert.equal(batch1.ok, true)
+    assert.equal(batch1.status, 'proven')
 
     const durable1 = verifyDurableTurnProof(home, created.sessionId, {
       afterStepIdx: -1,
@@ -1965,10 +1984,15 @@ test('fake-agy realistic 1.5.29 step model writes in-place tool updates, outer f
       'missing_or_mismatched_input',
     )
     assert.equal(
-      verifyToolBatchInTrajectory(home, created.sessionId, {
+      verifyToolBatchWindow(home, created.sessionId, {
         fromStepIdx: 1,
         toStepIdx: cursors1.lastStepIdx,
-        expectedCalls: [{ name: 'read', expectedResultText: 'read:ok' }],
+        segments: [
+          {
+            sentBlocks: [],
+            expectedCalls: [{ name: 'read', expectedResultText: 'read:ok' }],
+          },
+        ],
       }).reason,
       'missing_or_mismatched_tool_step',
     )
@@ -2013,8 +2037,12 @@ test('regression: contradictory proofs, execution_id mismatches, step ordering, 
     makeGenericToolDonePayload({ callId: 'tc-pay', name: 'read' }),
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'contra', { fromStepIdx: 0, toStepIdx: 0, expectedCalls: [{ name: 'read' }] }).ok,
-    false,
+    verifyToolBatchWindow(home, 'contra', {
+      fromStepIdx: 0,
+      toStepIdx: 0,
+      segments: [{ sentBlocks: [], expectedCalls: [{ name: 'read' }] }],
+    }).status,
+    'mismatch',
   )
   // 38 resultUri alone without inline content fails closed.
   const tc38 = Buffer.concat([pbStringField(1, 'tc-uri'), pbStringField(2, 'read'), pbStringField(3, '{}')])
@@ -2022,8 +2050,12 @@ test('regression: contradictory proofs, execution_id mismatches, step ordering, 
     Buffer.concat([pbStringField(1, 'host'), pbBytesField(2, tc38), pbStringField(8, 'file:///tmp/out.txt')]),
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'contra', { fromStepIdx: 1, toStepIdx: 1, expectedCalls: [{ name: 'read' }] }).ok,
-    false,
+    verifyToolBatchWindow(home, 'contra', {
+      fromStepIdx: 1,
+      toStepIdx: 1,
+      segments: [{ sentBlocks: [], expectedCalls: [{ name: 'read' }] }],
+    }).status,
+    'mismatch',
   )
   // Malformed JSON args in both DB and expected MUST NOT match!
   const tcBadJson = Buffer.concat([pbStringField(1, 'tc-badj'), pbStringField(2, 'read'), pbStringField(3, '{bad')])
@@ -2031,8 +2063,12 @@ test('regression: contradictory proofs, execution_id mismatches, step ordering, 
     Buffer.concat([pbStringField(1, 'host'), pbBytesField(2, tcBadJson), pbStringField(3, 'ok')]),
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'contra', { fromStepIdx: 2, toStepIdx: 2, expectedCalls: [{ name: 'read', argumentsJson: '{bad' }] }).ok,
-    false,
+    verifyToolBatchWindow(home, 'contra', {
+      fromStepIdx: 2,
+      toStepIdx: 2,
+      segments: [{ sentBlocks: [], expectedCalls: [{ name: 'read', argumentsJson: '{bad' }] }],
+    }).status,
+    'mismatch',
   )
   // Non-benign outer Step:31 error_details on 132 DONE fails closed.
   const nonBenignErr = makeErrorDetailsPayload({ fullError: 'outer boom' })
@@ -2045,16 +2081,24 @@ test('regression: contradictory proofs, execution_id mismatches, step ordering, 
     ]),
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'contra', { fromStepIdx: 3, toStepIdx: 3, expectedCalls: [{ name: 'read' }] }).ok,
-    false,
+    verifyToolBatchWindow(home, 'contra', {
+      fromStepIdx: 3,
+      toStepIdx: 3,
+      segments: [{ sentBlocks: [], expectedCalls: [{ name: 'read' }] }],
+    }).status,
+    'mismatch',
   )
-  // Undecodable DONE 38 is never skipped in verifyToolBatchInTrajectory.
+  // Undecodable DONE 38 is never skipped in verifyToolBatchWindow.
   db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (4, 132, 3, ?), (5, 38, 3, ?)').run(
     makeGenericToolDonePayload({ callId: 'tc-ok', name: 'read', resultText: 'ok' }),
     Buffer.from([0xff, 0xff]),
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'contra', { fromStepIdx: 4, toStepIdx: 5, expectedCalls: [{ name: 'read' }] }).reason,
+    verifyToolBatchWindow(home, 'contra', {
+      fromStepIdx: 4,
+      toStepIdx: 5,
+      segments: [{ sentBlocks: [], expectedCalls: [{ name: 'read' }] }],
+    }).reason,
     'undecodable_or_invalid_tool_step',
   )
   db1.close()
@@ -2193,7 +2237,7 @@ test('regression (#106): 101 SYSTEM_MESSAGE invalidates verification, rowLimitEx
   const home = makeTempHome(t)
   const convDir = join(home, 'agy', 'conversations')
 
-  // 1. SYSTEM_MESSAGE=101 (outer oneof field 114) invalidates verifyDurableTurnProof, verifyToolBatchInTrajectory, and blocks 17->15 clearing.
+  // 1. SYSTEM_MESSAGE=101 (outer oneof field 114) invalidates verifyDurableTurnProof, verifyToolBatchWindow, and blocks 17->15 clearing.
   const { db: db1 } = openSessionDb(home, ('sys-101.db').replace(/\.db$/, ''), { t })
   const sysPayload = makeStepOuter(101, 3, 114, pbStringField(1, 'injected system'))
   db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 14, 3, ?), (1, 101, 3, ?), (2, 15, 3, ?)').run(
@@ -2215,10 +2259,10 @@ test('regression (#106): 101 SYSTEM_MESSAGE invalidates verification, rowLimitEx
     sysPayload,
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'sys-101', {
+    verifyToolBatchWindow(home, 'sys-101', {
       fromStepIdx: 3,
       toStepIdx: 4,
-      expectedCalls: [{ name: 'bash' }],
+      segments: [{ sentBlocks: [], expectedCalls: [{ name: 'bash' }] }],
     }).reason,
     'unexpected_prompt_in_batch',
   )
@@ -2286,10 +2330,10 @@ test('regression (#106): 101 SYSTEM_MESSAGE invalidates verification, rowLimitEx
     makePlannerPayload('done-with-err', 2),
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'err-15', {
+    verifyToolBatchWindow(home, 'err-15', {
       fromStepIdx: 3,
       toStepIdx: 5,
-      expectedCalls: [{ name: 'bash' }],
+      segments: [{ sentBlocks: [], expectedCalls: [{ name: 'bash' }] }],
     }).reason,
     'unrecovered_step_error',
   )
@@ -2308,10 +2352,10 @@ test('regression (#106): 101 SYSTEM_MESSAGE invalidates verification, rowLimitEx
     ]),
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'err-15', {
+    verifyToolBatchWindow(home, 'err-15', {
       fromStepIdx: 6,
       toStepIdx: 8,
-      expectedCalls: [{ name: 'bash' }],
+      segments: [{ sentBlocks: [], expectedCalls: [{ name: 'bash' }] }],
     }).reason,
     'unrecovered_step_error',
   )
@@ -2705,101 +2749,123 @@ test('regression (CP2 r2): await_tools reconciliation, invalid executionId non-c
   for (const idx of [0, 1, 2]) {
     const expectedText = idx === 2 ? 'boom' : 'caption'
     assert.equal(
-      verifyToolBatchInTrajectory(home, 'gen-mix', {
+      verifyToolBatchWindow(home, 'gen-mix', {
         fromStepIdx: idx,
         toStepIdx: idx,
-        expectedCalls: [
+        segments: [
           {
-            name: 'read',
-            expectedResultText: expectedText,
-            expectedResultImages: [{ data: imgB64, mimeType: 'image/png' }],
+            sentBlocks: [],
+            expectedCalls: [
+              {
+                name: 'read',
+                expectedResultText: expectedText,
+                expectedResultImages: [{ data: imgB64, mimeType: 'image/png' }],
+              },
+            ],
           },
         ],
-      }).ok,
-      false,
+      }).status,
+      'mismatch',
       `mixed text+image idx=${idx} must fail verification`,
     )
     assert.equal(
-      verifyToolBatchInTrajectory(home, 'gen-mix', {
+      verifyToolBatchWindow(home, 'gen-mix', {
         fromStepIdx: idx,
         toStepIdx: idx,
-        expectedCalls: [{ name: 'read', expectedResultText: expectedText }],
-      }).ok,
-      false,
+        segments: [
+          {
+            sentBlocks: [],
+            expectedCalls: [{ name: 'read', expectedResultText: expectedText }],
+          },
+        ],
+      }).status,
+      'mismatch',
       `mixed text-only check idx=${idx} must fail verification`,
     )
     assert.equal(
-      verifyToolBatchInTrajectory(home, 'gen-mix', {
+      verifyToolBatchWindow(home, 'gen-mix', {
         fromStepIdx: idx,
         toStepIdx: idx,
-        expectedCalls: [{ name: 'read', expectedResultImages: [{ data: imgB64, mimeType: 'image/png' }] }],
-      }).ok,
-      false,
+        segments: [
+          {
+            sentBlocks: [],
+            expectedCalls: [
+              {
+                name: 'read',
+                expectedResultImages: [{ data: imgB64, mimeType: 'image/png' }],
+              },
+            ],
+          },
+        ],
+      }).status,
+      'mismatch',
       `mixed image-only check idx=${idx} must fail verification`,
     )
   }
   dbMix.close()
 })
 
-test('regression (#125): verifyToolBatchInTrajectory verified leading DONE 14 and empty resultText matching without faking no-result', (t) => {
+test('regression (#125): verifyToolBatchWindow verified leading DONE 14 and empty resultText matching without faking no-result', (t) => {
   const home = makeTempHome(t)
   const convDir = join(home, 'agy', 'conversations')
 
-  // 1. Leading DONE 14 verification in verifyToolBatchInTrajectory.
+  // 1. Leading DONE 14 verification in verifyToolBatchWindow.
   const { db: db1 } = openSessionDb(home, ('lead-14.db').replace(/\.db$/, ''), { t })
   db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 14, 3, ?), (1, 132, 3, ?)').run(
     makeUserInputPayload('turn 1 prompt'),
     makeGenericToolDonePayload({ callId: 'tc1', name: 'read', resultText: 'ok' }),
   )
-  // Without expectedLeadingInput*, leading 14 is rejected.
+  // Without sentBlocks, leading 14 is rejected.
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'lead-14', {
+    verifyToolBatchWindow(home, 'lead-14', {
       fromStepIdx: 0,
       toStepIdx: 1,
-      expectedCalls: [{ name: 'read', expectedResultText: 'ok' }],
+      segments: [{ sentBlocks: [], expectedCalls: [{ name: 'read', expectedResultText: 'ok' }] }],
     }).reason,
     'unexpected_prompt_in_batch',
   )
-  // With matching expectedLeadingInputTexts, leading DONE 14 succeeds and returns leadingInputStepIdx.
-  const okLead = verifyToolBatchInTrajectory(home, 'lead-14', {
+  // With matching sentBlocks, leading DONE 14 succeeds and returns leadingInputStepIdx.
+  const okLead = verifyToolBatchWindow(home, 'lead-14', {
     fromStepIdx: 0,
     toStepIdx: 1,
-    expectedLeadingInputTexts: ['turn 1 prompt'],
-    expectedCalls: [{ name: 'read', expectedResultText: 'ok' }],
+    segments: [
+      {
+        sentBlocks: [{ type: 'text', text: 'turn 1 prompt' }],
+        expectedCalls: [{ name: 'read', expectedResultText: 'ok' }],
+      },
+    ],
   })
-  assert.equal(okLead.ok, true)
+  assert.equal(okLead.status, 'proven')
   assert.equal(okLead.leadingInputStepIdx, 0)
   assert.equal(okLead.batchEndStepIdx, 1)
 
-  // Mismatched leading text fails; mixed text+image leading expectation fails.
+  // Mismatched leading text fails.
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'lead-14', {
+    verifyToolBatchWindow(home, 'lead-14', {
       fromStepIdx: 0,
       toStepIdx: 1,
-      expectedLeadingInputTexts: ['wrong prompt'],
-      expectedCalls: [{ name: 'read', expectedResultText: 'ok' }],
+      segments: [
+        {
+          sentBlocks: [{ type: 'text', text: 'wrong prompt' }],
+          expectedCalls: [{ name: 'read', expectedResultText: 'ok' }],
+        },
+      ],
     }).reason,
     'missing_or_mismatched_input',
   )
   const imgBytes = Buffer.from('lead-img-bytes', 'utf8')
   const imgB64 = imgBytes.toString('base64')
+  // Missing leading 14 (starting directly at tool idx=1) fails when sentBlocks is supplied.
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'lead-14', {
-      fromStepIdx: 0,
-      toStepIdx: 1,
-      expectedLeadingInputTexts: ['turn 1 prompt'],
-      expectedLeadingInputImages: [{ data: imgB64, mimeType: 'image/png' }],
-      expectedCalls: [{ name: 'read' }],
-    }).reason,
-    'ambiguous_mixed_input_order',
-  )
-  // Missing leading 14 (starting directly at tool idx=1) fails when expectedLeadingInputTexts is supplied.
-  assert.equal(
-    verifyToolBatchInTrajectory(home, 'lead-14', {
+    verifyToolBatchWindow(home, 'lead-14', {
       fromStepIdx: 1,
       toStepIdx: 1,
-      expectedLeadingInputTexts: ['turn 1 prompt'],
-      expectedCalls: [{ name: 'read', expectedResultText: 'ok' }],
+      segments: [
+        {
+          sentBlocks: [{ type: 'text', text: 'turn 1 prompt' }],
+          expectedCalls: [{ name: 'read', expectedResultText: 'ok' }],
+        },
+      ],
     }).reason,
     'missing_or_mismatched_input',
   )
@@ -2810,20 +2876,28 @@ test('regression (#125): verifyToolBatchInTrajectory verified leading DONE 14 an
     makeGenericToolDonePayload({ callId: 'tc2', name: 'bash', resultText: 'done' }),
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'lead-14', {
+    verifyToolBatchWindow(home, 'lead-14', {
       fromStepIdx: 2,
       toStepIdx: 3,
-      expectedLeadingInputImages: [{ data: imgB64, mimeType: 'image/png' }],
-      expectedCalls: [{ name: 'bash', expectedResultText: 'done' }],
-    }).ok,
-    true,
+      segments: [
+        {
+          sentBlocks: [{ type: 'image', data: imgB64, mimeType: 'image/png' }],
+          expectedCalls: [{ name: 'bash', expectedResultText: 'done' }],
+        },
+      ],
+    }).status,
+    'proven',
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'lead-14', {
+    verifyToolBatchWindow(home, 'lead-14', {
       fromStepIdx: 2,
       toStepIdx: 3,
-      expectedLeadingInputImages: [{ data: Buffer.from('other', 'utf8').toString('base64'), mimeType: 'image/png' }],
-      expectedCalls: [{ name: 'bash', expectedResultText: 'done' }],
+      segments: [
+        {
+          sentBlocks: [{ type: 'image', data: Buffer.from('other', 'utf8').toString('base64'), mimeType: 'image/png' }],
+          expectedCalls: [{ name: 'bash', expectedResultText: 'done' }],
+        },
+      ],
     }).reason,
     'missing_or_mismatched_input',
   )
@@ -2835,9 +2909,16 @@ test('regression (#125): verifyToolBatchInTrajectory verified leading DONE 14 an
   const first = { type: 'image', data: imgB64, mimeType: 'image/png' }
   const second = { ...first, data: 'Yg==' }
   const sentBlocks = [{ type: 'text', text: 'a' }, first, { type: 'text', text: 'b' }, second]
-  const verifySent = (overrides = {}) => verifyToolBatchInTrajectory(home, 'lead-14', {
-    fromStepIdx: 2, toStepIdx: 3, sentBlocks,
-    expectedCalls: [{ name: 'bash', expectedResultText: 'done' }], ...overrides,
+  const verifySent = (overrides = {}) => verifyToolBatchWindow(home, 'lead-14', {
+    fromStepIdx: 2,
+    toStepIdx: 3,
+    segments: [
+      {
+        sentBlocks: overrides.sentBlocks ?? sentBlocks,
+        expectedCalls: [{ name: 'bash', expectedResultText: 'done' }],
+      },
+    ],
+    ...(overrides.toStepIdx !== undefined || 'toStepIdx' in overrides ? { toStepIdx: overrides.toStepIdx } : {}),
   })
   const setInput = (extra = Buffer.alloc(0), payload = Buffer.alloc(0)) => {
     db1.prepare('UPDATE steps SET step_payload = ? WHERE idx = 2').run(Buffer.concat([
@@ -2846,9 +2927,8 @@ test('regression (#125): verifyToolBatchInTrajectory verified leading DONE 14 an
     ]))
   }
   setInput()
-  assert.equal(verifySent().ok, true)
+  assert.equal(verifySent().status, 'proven')
   assert.equal(verifySent({ toStepIdx: undefined }).reason, 'invalid_args')
-  assert.equal(verifySent({ expectedLeadingInputTexts: ['ab'] }).reason, 'invalid_args')
   for (const blocks of [
     [sentBlocks[0], second, sentBlocks[2], first],
     [{ type: 'text', text: 'changed' }, first, second],
@@ -2856,10 +2936,10 @@ test('regression (#125): verifyToolBatchInTrajectory verified leading DONE 14 an
     [...sentBlocks.slice(0, 3), { ...second, data: 'Yw==' }],
   ]) assert.equal(verifySent({ sentBlocks: blocks }).reason, 'missing_or_mismatched_input')
   setInput(pbBytesField(3, pbBytesField(2, Buffer.alloc(0))))
-  assert.equal(verifySent().ok, false, 'unresolved context scope is not literal input')
+  assert.equal(verifySent().status, 'mismatch', 'unresolved context scope is not literal input')
   for (const field of [3, 18]) {
     setInput(undefined, pbBytesField(field, Buffer.from('other')))
-    assert.equal(verifySent().ok, false, 'another Media payload overrides inline_data')
+    assert.equal(verifySent().status, 'mismatch', 'another Media payload overrides inline_data')
   }
 
   // Rejects 14 following a tool, second 14, non-DONE 14, and 101 SYSTEM_MESSAGE.
@@ -2868,13 +2948,17 @@ test('regression (#125): verifyToolBatchInTrajectory verified leading DONE 14 an
     makeUserInputPayload('after-tool'),
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'lead-14', {
+    verifyToolBatchWindow(home, 'lead-14', {
       fromStepIdx: 4,
       toStepIdx: 5,
-      expectedLeadingInputTexts: ['after-tool'],
-      expectedCalls: [{ name: 'read' }],
+      segments: [
+        {
+          sentBlocks: [{ type: 'text', text: 'after-tool' }],
+          expectedCalls: [{ name: 'read' }],
+        },
+      ],
     }).reason,
-    'unexpected_prompt_in_batch',
+    'missing_or_mismatched_input',
   )
   db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (6, 14, 3, ?), (7, 14, 3, ?), (8, 132, 3, ?)').run(
     makeUserInputPayload('first'),
@@ -2882,11 +2966,15 @@ test('regression (#125): verifyToolBatchInTrajectory verified leading DONE 14 an
     makeGenericToolDonePayload({ callId: 'tc4', name: 'read', resultText: 'ok' }),
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'lead-14', {
+    verifyToolBatchWindow(home, 'lead-14', {
       fromStepIdx: 6,
       toStepIdx: 8,
-      expectedLeadingInputTexts: ['first'],
-      expectedCalls: [{ name: 'read' }],
+      segments: [
+        {
+          sentBlocks: [{ type: 'text', text: 'first' }],
+          expectedCalls: [{ name: 'read' }],
+        },
+      ],
     }).reason,
     'unexpected_prompt_in_batch',
   )
@@ -2895,11 +2983,15 @@ test('regression (#125): verifyToolBatchInTrajectory verified leading DONE 14 an
     makeGenericToolDonePayload({ callId: 'tc5', name: 'read', resultText: 'ok' }),
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'lead-14', {
+    verifyToolBatchWindow(home, 'lead-14', {
       fromStepIdx: 9,
       toStepIdx: 10,
-      expectedLeadingInputTexts: ['pending'],
-      expectedCalls: [{ name: 'read' }],
+      segments: [
+        {
+          sentBlocks: [{ type: 'text', text: 'pending' }],
+          expectedCalls: [{ name: 'read' }],
+        },
+      ],
     }).reason,
     'user_input_not_done',
   )
@@ -2908,11 +3000,15 @@ test('regression (#125): verifyToolBatchInTrajectory verified leading DONE 14 an
     makeGenericToolDonePayload({ callId: 'tc6', name: 'read', resultText: 'ok' }),
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'lead-14', {
+    verifyToolBatchWindow(home, 'lead-14', {
       fromStepIdx: 11,
       toStepIdx: 12,
-      expectedLeadingInputTexts: ['sys'],
-      expectedCalls: [{ name: 'read' }],
+      segments: [
+        {
+          sentBlocks: [{ type: 'text', text: 'sys' }],
+          expectedCalls: [{ name: 'read' }],
+        },
+      ],
     }).reason,
     'unexpected_prompt_in_batch',
   )
@@ -2976,65 +3072,75 @@ test('regression (#125): verifyToolBatchInTrajectory verified leading DONE 14 an
   )
 
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'empty-tool-res', {
+    verifyToolBatchWindow(home, 'empty-tool-res', {
       fromStepIdx: 0,
       toStepIdx: 0,
-      expectedCalls: [
+      segments: [
         {
-          name: 'read',
-          expectedResultText: '',
-          expectedResultImages: [{ data: toolImgB64, mimeType: 'image/png' }],
+          sentBlocks: [],
+          expectedCalls: [
+            {
+              name: 'read',
+              expectedResultText: '',
+              expectedResultImages: [{ data: toolImgB64, mimeType: 'image/png' }],
+            },
+          ],
         },
       ],
-    }).ok,
-    true,
+    }).status,
+    'proven',
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'empty-tool-res', {
+    verifyToolBatchWindow(home, 'empty-tool-res', {
       fromStepIdx: 1,
       toStepIdx: 1,
-      expectedCalls: [{ name: 'read', expectedResultText: '', expectedResultImages: [] }],
-    }).ok,
-    true,
+      segments: [{ sentBlocks: [], expectedCalls: [{ name: 'read', expectedResultText: '', expectedResultImages: [] }] }],
+    }).status,
+    'proven',
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'empty-tool-res', {
+    verifyToolBatchWindow(home, 'empty-tool-res', {
       fromStepIdx: 2,
       toStepIdx: 2,
-      expectedCalls: [
+      segments: [
         {
-          name: 'read',
-          expectedResultText: '',
-          expectedResultImages: [{ data: toolImgB64, mimeType: 'image/png' }],
+          sentBlocks: [],
+          expectedCalls: [
+            {
+              name: 'read',
+              expectedResultText: '',
+              expectedResultImages: [{ data: toolImgB64, mimeType: 'image/png' }],
+            },
+          ],
         },
       ],
-    }).ok,
-    true,
+    }).status,
+    'proven',
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'empty-tool-res', {
+    verifyToolBatchWindow(home, 'empty-tool-res', {
       fromStepIdx: 3,
       toStepIdx: 3,
-      expectedCalls: [{ name: 'read', expectedResultText: '', expectedResultImages: [] }],
-    }).ok,
-    true,
+      segments: [{ sentBlocks: [], expectedCalls: [{ name: 'read', expectedResultText: '', expectedResultImages: [] }] }],
+    }).status,
+    'proven',
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'empty-tool-res', {
+    verifyToolBatchWindow(home, 'empty-tool-res', {
       fromStepIdx: 4,
       toStepIdx: 4,
-      expectedCalls: [{ name: 'read', expectedResultText: '', expectedResultImages: [] }],
-    }).ok,
-    false,
+      segments: [{ sentBlocks: [], expectedCalls: [{ name: 'read', expectedResultText: '', expectedResultImages: [] }] }],
+    }).status,
+    'mismatch',
   )
   for (const noResIdx of [5, 6, 7, 8, 9]) {
     assert.equal(
-      verifyToolBatchInTrajectory(home, 'empty-tool-res', {
+      verifyToolBatchWindow(home, 'empty-tool-res', {
         fromStepIdx: noResIdx,
         toStepIdx: noResIdx,
-        expectedCalls: [{ name: 'read', expectedResultText: '', expectedResultImages: [] }],
-      }).ok,
-      false,
+        segments: [{ sentBlocks: [], expectedCalls: [{ name: 'read', expectedResultText: '', expectedResultImages: [] }] }],
+      }).status,
+      'mismatch',
       `no-result row idx=${noResIdx} must NOT pass expectedResultText: ''`,
     )
   }
@@ -3863,28 +3969,37 @@ test('regression (#228): calibrated agy 1.5.29 outer19/outer20/outer140 schema, 
   assert.equal(durableReal.inputStepIdx, 0)
   assert.equal(durableReal.answerStepIdx, 6)
 
-  // verifyToolBatchInTrajectory works on 14(6MB) -> 15(stop=2, f7) -> 132(s3) and on parallel batch with trailing plain 15.
-  const batchR1 = verifyToolBatchInTrajectory(home, 'real-1529', {
+  // verifyToolBatchWindow works on 14(6MB) -> 15(stop=2, f7) -> 132(s3) and on parallel batch with trailing plain 15.
+  const batchR1 = verifyToolBatchWindow(home, 'real-1529', {
     fromStepIdx: 0,
     toStepIdx: 2,
-    expectedLeadingInputTexts: [bigFull],
-    expectedCalls: [
-      { name: 'read', argumentsJson: '{"path":"src/a.ts"}', isError: false, expectedResultText: 'file-a-contents' },
+    segments: [
+      {
+        sentBlocks: [{ type: 'text', text: bigFull }],
+        expectedCalls: [
+          { name: 'read', argumentsJson: '{"path":"src/a.ts"}', isError: false, expectedResultText: 'file-a-contents' },
+        ],
+      },
     ],
   })
-  assert.equal(batchR1.ok, true)
+  assert.equal(batchR1.status, 'proven')
   assert.equal(batchR1.leadingInputStepIdx, 0)
   assert.equal(batchR1.batchEndStepIdx, 2)
 
-  const batchR2 = verifyToolBatchInTrajectory(home, 'real-1529', {
+  const batchR2 = verifyToolBatchWindow(home, 'real-1529', {
     fromStepIdx: 3,
     toStepIdx: 6,
-    expectedCalls: [
-      { name: 'grep', argumentsJson: '{"q":"foo"}', isError: false, expectedResultText: 'grep-ok' },
-      { name: 'read', argumentsJson: '{"path":"src/b.ts"}', isError: false, expectedResultText: 'file-b-contents' },
+    segments: [
+      {
+        sentBlocks: [],
+        expectedCalls: [
+          { name: 'grep', argumentsJson: '{"q":"foo"}', isError: false, expectedResultText: 'grep-ok' },
+          { name: 'read', argumentsJson: '{"path":"src/b.ts"}', isError: false, expectedResultText: 'file-b-contents' },
+        ],
+      },
     ],
   })
-  assert.equal(batchR2.ok, true)
+  assert.equal(batchR2.status, 'proven')
   assert.equal(batchR2.batchEndStepIdx, 5)
 
   // Trajectory digest with empty executor_metadata (lastExecMetaIdx: -1) succeeds.
@@ -3943,10 +4058,10 @@ test('regression (#228): calibrated agy 1.5.29 outer19/outer20/outer140 schema, 
     'missing_or_mismatched_tool_proof',
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'real-fail', {
+    verifyToolBatchWindow(home, 'real-fail', {
       fromStepIdx: 1,
       toStepIdx: 2,
-      expectedCalls: [{ name: 'read', argumentsJson: '{"path":"a"}', expectedResultText: 'ok' }],
+      segments: [{ sentBlocks: [], expectedCalls: [{ name: 'read', argumentsJson: '{"path":"a"}', expectedResultText: 'ok' }] }],
     }).reason,
     'missing_or_mismatched_tool_step',
   )
@@ -3961,10 +4076,10 @@ test('regression (#228): calibrated agy 1.5.29 outer19/outer20/outer140 schema, 
     makeReal132Outer('exec-f2', fCallA, { status: 7, resultText: 'err', outerErr: err132Det }),
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'real-fail', {
+    verifyToolBatchWindow(home, 'real-fail', {
       fromStepIdx: 4,
       toStepIdx: 5,
-      expectedCalls: [{ name: 'read', argumentsJson: '{"path":"a"}', isError: true, expectedResultText: 'err' }],
+      segments: [{ sentBlocks: [], expectedCalls: [{ name: 'read', argumentsJson: '{"path":"a"}', isError: true, expectedResultText: 'err' }] }],
     }).reason,
     'incomplete_tool_step',
   )
@@ -4013,18 +4128,25 @@ test('regression (#228): calibrated agy 1.5.29 outer19/outer20/outer140 schema, 
     makeReal132Outer('exec-f3', fCallA, { resultText: 'plain-res' }),
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'real-fail', {
+    verifyToolBatchWindow(home, 'real-fail', {
       fromStepIdx: 6,
       toStepIdx: 7,
-      expectedCalls: [{ name: 'read', isError: true, expectedResultText: 'plain-res' }],
+      segments: [{ sentBlocks: [], expectedCalls: [{ name: 'read', isError: true, expectedResultText: 'plain-res' }] }],
     }).reason,
     'missing_or_mismatched_tool_step',
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'real-fail', {
+    verifyToolBatchWindow(home, 'real-fail', {
       fromStepIdx: 6,
       toStepIdx: 7,
-      expectedCalls: [{ name: 'read', expectedResultText: 'plain-res', expectedResultImages: [{ data: Buffer.from('x').toString('base64'), mimeType: 'image/png' }] }],
+      segments: [
+        {
+          sentBlocks: [],
+          expectedCalls: [
+            { name: 'read', expectedResultText: 'plain-res', expectedResultImages: [{ data: Buffer.from('x').toString('base64'), mimeType: 'image/png' }] },
+          ],
+        },
+      ],
     }).reason,
     'missing_or_mismatched_tool_step',
   )
@@ -4035,10 +4157,10 @@ test('regression (#228): calibrated agy 1.5.29 outer19/outer20/outer140 schema, 
     makeReal132Outer('exec-f3', fCallA, { resultText: undefined, includeDetails: true }),
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'real-fail', {
+    verifyToolBatchWindow(home, 'real-fail', {
       fromStepIdx: 8,
       toStepIdx: 8,
-      expectedCalls: [{ name: 'read' }],
+      segments: [{ sentBlocks: [], expectedCalls: [{ name: 'read' }] }],
     }).reason,
     'undecodable_or_invalid_tool_step',
   )
@@ -4049,10 +4171,10 @@ test('regression (#228): calibrated agy 1.5.29 outer19/outer20/outer140 schema, 
     makeReal132Outer('exec-f3', fCallA, { resultText: 'ok', extraResultField: pbStringField(5, 'unknown') }),
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'real-fail', {
+    verifyToolBatchWindow(home, 'real-fail', {
       fromStepIdx: 9,
       toStepIdx: 9,
-      expectedCalls: [{ name: 'read', expectedResultText: 'ok' }],
+      segments: [{ sentBlocks: [], expectedCalls: [{ name: 'read', expectedResultText: 'ok' }] }],
     }).reason,
     'undecodable_or_invalid_tool_step',
   )
@@ -4066,10 +4188,17 @@ test('regression (#228): calibrated agy 1.5.29 outer19/outer20/outer140 schema, 
     }),
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'real-fail', {
+    verifyToolBatchWindow(home, 'real-fail', {
       fromStepIdx: 10,
       toStepIdx: 10,
-      expectedCalls: [{ name: 'read', expectedResultImages: [{ data: Buffer.from('img').toString('base64'), mimeType: 'image/png' }] }],
+      segments: [
+        {
+          sentBlocks: [],
+          expectedCalls: [
+            { name: 'read', expectedResultImages: [{ data: Buffer.from('img').toString('base64'), mimeType: 'image/png' }] },
+          ],
+        },
+      ],
     }).reason,
     'undecodable_or_invalid_tool_step',
   )
@@ -4082,10 +4211,10 @@ test('regression (#228): calibrated agy 1.5.29 outer19/outer20/outer140 schema, 
     makeReal132Outer('exec-f4', fCallA, { resultText: 'ok' }),
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'real-fail', {
+    verifyToolBatchWindow(home, 'real-fail', {
       fromStepIdx: 11,
       toStepIdx: 12,
-      expectedCalls: [{ name: 'read', expectedResultText: 'ok' }],
+      segments: [{ sentBlocks: [], expectedCalls: [{ name: 'read', expectedResultText: 'ok' }] }],
     }).reason,
     'missing_or_mismatched_tool_step',
   )
@@ -4261,21 +4390,25 @@ test('regression (#279 part2): observed 132 metadata.4 rejects standalone withou
     mk15Outer('ex1', { response: 'ans1' }),
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'native2-strict', {
+    verifyToolBatchWindow(home, 'native2-strict', {
       fromStepIdx: 1,
       toStepIdx: 1,
-      expectedCalls: [{ name: 'read', argumentsJson: '{"path":"a.ts"}', expectedResultText: 'r1' }],
+      segments: [{ sentBlocks: [], expectedCalls: [{ name: 'read', argumentsJson: '{"path":"a.ts"}', expectedResultText: 'r1' }] }],
     }).reason,
     'missing_or_mismatched_tool_step',
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'native2-strict', {
+    verifyToolBatchWindow(home, 'native2-strict', {
       fromStepIdx: 0,
       toStepIdx: 2,
-      expectedLeadingInputTexts: ['u1'],
-      expectedCalls: [
-        { name: 'read', expectedResultText: 'r1' },
-        { name: 'grep', expectedResultText: 'r2' },
+      segments: [
+        {
+          sentBlocks: [{ type: 'text', text: 'u1' }],
+          expectedCalls: [
+            { name: 'read', expectedResultText: 'r1' },
+            { name: 'grep', expectedResultText: 'r2' },
+          ],
+        },
       ],
     }).reason,
     'missing_or_mismatched_tool_step',
@@ -4310,10 +4443,10 @@ test('regression (#279 part2): observed 132 metadata.4 rejects standalone withou
     hybrid132,
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'native2-strict', {
+    verifyToolBatchWindow(home, 'native2-strict', {
       fromStepIdx: 4,
       toStepIdx: 4,
-      expectedCalls: [{ name: 'read', expectedResultText: 'ok' }],
+      segments: [{ sentBlocks: [], expectedCalls: [{ name: 'read', expectedResultText: 'ok' }] }],
     }).reason,
     'missing_or_mismatched_tool_step',
   )
@@ -4326,10 +4459,10 @@ test('regression (#279 part2): observed 132 metadata.4 rejects standalone withou
     mk132MetaOnly('ex2', c1, 'r1'),
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'native2-strict', {
+    verifyToolBatchWindow(home, 'native2-strict', {
       fromStepIdx: 10,
       toStepIdx: 11,
-      expectedCalls: [{ name: 'read', expectedResultText: 'r1' }],
+      segments: [{ sentBlocks: [], expectedCalls: [{ name: 'read', expectedResultText: 'r1' }] }],
     }).reason,
     'missing_or_mismatched_tool_step',
   )
@@ -4340,10 +4473,10 @@ test('regression (#279 part2): observed 132 metadata.4 rejects standalone withou
     mk132MetaOnly('ex2b', c1, 'r1'),
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'native2-strict', {
+    verifyToolBatchWindow(home, 'native2-strict', {
       fromStepIdx: 12,
       toStepIdx: 13,
-      expectedCalls: [{ name: 'read', expectedResultText: 'r1' }],
+      segments: [{ sentBlocks: [], expectedCalls: [{ name: 'read', expectedResultText: 'r1' }] }],
     }).reason,
     'missing_or_mismatched_tool_step',
   )
@@ -4356,18 +4489,23 @@ test('regression (#279 part2): observed 132 metadata.4 rejects standalone withou
     mk132MetaOnly('ex3', c1, 'r1'),
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'native2-strict', {
+    verifyToolBatchWindow(home, 'native2-strict', {
       fromStepIdx: 14,
       toStepIdx: 16,
-      expectedCalls: [
-        { name: 'grep', expectedResultText: 'r2' },
-        { name: 'read', expectedResultText: 'r1' },
+      segments: [
+        {
+          sentBlocks: [],
+          expectedCalls: [
+            { name: 'grep', expectedResultText: 'r2' },
+            { name: 'read', expectedResultText: 'r1' },
+          ],
+        },
       ],
     }).reason,
     'missing_or_mismatched_tool_step',
   )
 
-  // 3. Unproven step skips prevented in verifyToolBatchInTrajectory (23 CHECKPOINT, non-DONE 15, unsafe stop=3 15, empty 132, trailing 132 after plain 15).
+  // 3. Unproven step skips prevented in verifyToolBatchWindow (23 CHECKPOINT, non-DONE 15, unsafe stop=3 15, empty 132, trailing 132 after plain 15).
   db.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (20, 15, 3, ?, ?), (21, 23, 3, NULL, ?), (22, 132, 3, ?, ?)').run(
     mkMeta('ex4'),
     mk15Outer('ex4', { toolCalls: [c1] }),
@@ -4376,10 +4514,10 @@ test('regression (#279 part2): observed 132 metadata.4 rejects standalone withou
     mk132MetaOnly('ex4', c1, 'r1'),
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'native2-strict', {
+    verifyToolBatchWindow(home, 'native2-strict', {
       fromStepIdx: 20,
       toStepIdx: 22,
-      expectedCalls: [{ name: 'read', expectedResultText: 'r1' }],
+      segments: [{ sentBlocks: [], expectedCalls: [{ name: 'read', expectedResultText: 'r1' }] }],
     }).reason,
     'unexpected_step_type',
   )
@@ -4392,10 +4530,10 @@ test('regression (#279 part2): observed 132 metadata.4 rejects standalone withou
     mk132MetaOnly('ex5', c1, 'r1'),
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'native2-strict', {
+    verifyToolBatchWindow(home, 'native2-strict', {
       fromStepIdx: 23,
       toStepIdx: 25,
-      expectedCalls: [{ name: 'read', expectedResultText: 'r1' }],
+      segments: [{ sentBlocks: [], expectedCalls: [{ name: 'read', expectedResultText: 'r1' }] }],
     }).reason,
     'incomplete_tool_step',
   )
@@ -4408,10 +4546,10 @@ test('regression (#279 part2): observed 132 metadata.4 rejects standalone withou
     mk15Outer('ex6', { response: 'trunc', stopReason: 3 }),
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'native2-strict', {
+    verifyToolBatchWindow(home, 'native2-strict', {
       fromStepIdx: 26,
       toStepIdx: 28,
-      expectedCalls: [{ name: 'read', expectedResultText: 'r1' }],
+      segments: [{ sentBlocks: [], expectedCalls: [{ name: 'read', expectedResultText: 'r1' }] }],
     }).reason,
     'unsafe_planner_stop_reason',
   )
@@ -4424,10 +4562,10 @@ test('regression (#279 part2): observed 132 metadata.4 rejects standalone withou
     pbStringField(99, 'unknown-aux-132'),
   )
   assert.equal(
-    verifyToolBatchInTrajectory(home, 'native2-strict', {
+    verifyToolBatchWindow(home, 'native2-strict', {
       fromStepIdx: 29,
       toStepIdx: 31,
-      expectedCalls: [{ name: 'read', expectedResultText: 'r1' }],
+      segments: [{ sentBlocks: [], expectedCalls: [{ name: 'read', expectedResultText: 'r1' }] }],
     }).reason,
     'undecodable_or_invalid_tool_step',
   )
@@ -4437,15 +4575,20 @@ test('regression (#279 part2): observed 132 metadata.4 rejects standalone withou
     makeGenericToolDonePayload({ callId: 'sc1', name: 'read', resultText: 's1' }),
     makeGenericToolDonePayload({ callId: 'sc2', name: 'bash', resultText: 's2' }),
   )
-  const selfOk = verifyToolBatchInTrajectory(home, 'native2-strict', {
+  const selfOk = verifyToolBatchWindow(home, 'native2-strict', {
     fromStepIdx: 40,
     toStepIdx: 41,
-    expectedCalls: [
-      { name: 'read', expectedResultText: 's1' },
-      { name: 'bash', expectedResultText: 's2' },
+    segments: [
+      {
+        sentBlocks: [],
+        expectedCalls: [
+          { name: 'read', expectedResultText: 's1' },
+          { name: 'bash', expectedResultText: 's2' },
+        ],
+      },
     ],
   })
-  assert.equal(selfOk.ok, true)
+  assert.equal(selfOk.status, 'proven')
   assert.equal(selfOk.batchEndStepIdx, 41)
   db.close()
 })
@@ -4643,6 +4786,609 @@ test('CP3b r2: verifyControlledTurnEvidence enforces ordered steps, rejects 101/
       expectedAnswerText: 'part1 part2',
     }).reason,
     'reordered_or_extra_step',
+  )
+  db.close()
+})
+
+function makeToolWindowFixture(db) {
+  const mkMeta = (execId, tc) =>
+    Buffer.concat([
+      pbStringField(1, 'meta-v1'),
+      ...(tc
+        ? [
+            pbBytesField(
+              4,
+              Buffer.concat([
+                ...(tc.id !== undefined ? [pbStringField(1, tc.id)] : []),
+                ...(tc.name !== undefined ? [pbStringField(2, tc.name)] : []),
+                ...(tc.argumentsJson !== undefined ? [pbStringField(3, tc.argumentsJson)] : []),
+              ]),
+            ),
+          ]
+        : []),
+      pbStringField(12, execId),
+    ])
+  const mk14 = (execId, text) =>
+    Buffer.concat([
+      pbVarintField(1, 14),
+      pbVarintField(4, 3),
+      pbBytesField(5, mkMeta(execId)),
+      pbBytesField(19, pbStringField(2, text)),
+    ])
+  const mk15 = (execId, { response, stopReason = 2, toolCalls = [] } = {}) =>
+    Buffer.concat([
+      pbVarintField(1, 15),
+      pbVarintField(4, 3),
+      pbBytesField(5, mkMeta(execId)),
+      pbBytesField(20, makePlannerPayload(response, stopReason, toolCalls)),
+    ])
+  const mk132 = (execId, tc, resText = 'ok', status = 3) =>
+    Buffer.concat([
+      pbVarintField(1, 132),
+      pbVarintField(4, status),
+      pbBytesField(5, mkMeta(execId, tc)),
+      pbBytesField(
+        140,
+        Buffer.concat([
+          pbBytesField(2, Buffer.concat([pbStringField(1, resText), pbBytesField(3, pbStringField(5, 'det'))])),
+        ]),
+      ),
+    ])
+  const resetSteps = (rows) => {
+    db.exec('DELETE FROM steps')
+    const ins = db.prepare(
+      'INSERT INTO steps (idx, step_type, status, metadata, error_details, step_payload) VALUES (?, ?, ?, ?, ?, ?)',
+    )
+    for (const r of rows) {
+      ins.run(r.idx, r.stepType, r.status ?? 3, r.metadata ?? null, r.errorDetails ?? null, r.payload)
+    }
+  }
+  const exp = (tc, res) => ({ name: tc.name, argumentsJson: tc.argumentsJson, expectedResultText: res })
+  return { mkMeta, mk14, mk15, mk132, resetSteps, exp }
+}
+
+test('verifyToolBatchWindow: 3-state split progression, consecutive planner groups, mid-split steer, error fences, and fail-closed negative controls', (t) => {
+  const home = makeTempHome(t)
+  const sid = 'win-3state'
+  const { db } = openSessionDb(home, sid, { t })
+  const { mkMeta, mk14, mk15, mk132, resetSteps, exp } = makeToolWindowFixture(db)
+
+  const c1 = { id: 'call_1', name: 'read', argumentsJson: '{"path":"a.ts"}' }
+  const c2 = { id: 'call_2', name: 'grep', argumentsJson: '{"q":"foo"}' }
+  const c3 = { id: 'call_3', name: 'bash', argumentsJson: '{"cmd":"ls"}' }
+
+  // 1. 3-state progression across a 3-call PLANNER_RESPONSE: in_progress (1/3, 2/3) -> proven (3/3) with batchEndStepIdx = max(matchedSteps.idx).
+  resetSteps([
+    { idx: 0, stepType: 14, metadata: mkMeta('e1'), payload: mk14('e1', 'run 3 tools') },
+    { idx: 1, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { toolCalls: [c1, c2, c3] }) },
+    { idx: 2, stepType: 132, metadata: mkMeta('e1', c1), payload: mk132('e1', c1, 'r1') },
+    { idx: 3, stepType: 132, metadata: mkMeta('e1', c2), payload: mk132('e1', c2, 'r2') },
+    { idx: 4, stepType: 132, metadata: mkMeta('e1', c3), payload: mk132('e1', c3, 'r3') },
+    { idx: 5, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { response: 'done' }) },
+  ])
+  const seg1 = { sentBlocks: [{ type: 'text', text: 'run 3 tools' }], expectedCalls: [exp(c1, 'r1')] }
+  const seg2 = { sentBlocks: [], expectedCalls: [exp(c2, 'r2')] }
+  const seg3 = { sentBlocks: [], expectedCalls: [exp(c3, 'r3')] }
+
+  const p1 = verifyToolBatchWindow(home, sid, { fromStepIdx: 0, toStepIdx: 2, segments: [seg1] })
+  assert.equal(p1.status, 'in_progress')
+  assert.equal(p1.pendingPlannerRemaining, 2)
+  assert.equal(p1.matchedSteps.length, 1)
+
+  const p2 = verifyToolBatchWindow(home, sid, { fromStepIdx: 0, toStepIdx: 3, segments: [seg1, seg2] })
+  assert.equal(p2.status, 'in_progress')
+  assert.equal(p2.pendingPlannerRemaining, 1)
+  assert.equal(p2.matchedSteps.length, 2)
+
+  const p3 = verifyToolBatchWindow(home, sid, { fromStepIdx: 0, toStepIdx: 5, segments: [seg1, seg2, seg3] })
+  assert.equal(p3.status, 'proven')
+  assert.equal(p3.leadingInputStepIdx, 0)
+  assert.equal(p3.batchEndStepIdx, 4)
+  assert.equal(p3.matchedSteps.length, 3)
+
+  // 2. Multi-segment window spanning two consecutive PLANNER_RESPONSE groups, plus planner-coupling rejection of undeclared standalone tools.
+  resetSteps([
+    { idx: 0, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { toolCalls: [c1] }) },
+    { idx: 1, stepType: 132, metadata: mkMeta('e1', c1), payload: mk132('e1', c1, 'r1') },
+    { idx: 2, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { toolCalls: [c2] }) },
+    { idx: 3, stepType: 132, metadata: mkMeta('e1', c2), payload: mk132('e1', c2, 'r2') },
+  ])
+  const twoGroups = verifyToolBatchWindow(home, sid, {
+    fromStepIdx: 0,
+    toStepIdx: 3,
+    segments: [
+      { sentBlocks: [], expectedCalls: [exp(c1, 'r1')] },
+      { sentBlocks: [], expectedCalls: [exp(c2, 'r2')] },
+    ],
+  })
+  assert.equal(twoGroups.status, 'proven')
+  assert.equal(twoGroups.batchEndStepIdx, 3)
+
+  // Undeclared !requiresPrecedingPlanner tool (self-contained 132 or 38) after a closed planner group must fail closed.
+  for (const extraRow of [
+    { idx: 2, stepType: 132, payload: makeGenericToolDonePayload({ callId: 'sc-after', name: 'grep', resultText: 'r2' }) },
+    { idx: 2, stepType: 38, payload: makeMcpToolStepPayload({ id: 'mcp-after', name: 'grep', argumentsJson: '{"q":"foo"}', resultString: 'r2' }) },
+  ]) {
+    resetSteps([
+      { idx: 0, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { toolCalls: [c1] }) },
+      { idx: 1, stepType: 132, metadata: mkMeta('e1', c1), payload: mk132('e1', c1, 'r1') },
+      extraRow,
+    ])
+    assert.deepEqual(
+      verifyToolBatchWindow(home, sid, {
+        fromStepIdx: 0,
+        toStepIdx: 2,
+        segments: [
+          { sentBlocks: [], expectedCalls: [exp(c1, 'r1')] },
+          { sentBlocks: [], expectedCalls: [{ name: 'grep', expectedResultText: 'r2' }] },
+        ],
+      }),
+      { status: 'mismatch', reason: 'missing_or_mismatched_tool_step' },
+    )
+  }
+
+  // Tool-call PLANNER_RESPONSE after an unplanned self-contained tool must also fail closed.
+  resetSteps([
+    { idx: 0, stepType: 132, payload: makeGenericToolDonePayload({ callId: 'sc-first', name: 'read', resultText: 'r1' }) },
+    { idx: 1, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { toolCalls: [c2] }) },
+    { idx: 2, stepType: 132, metadata: mkMeta('e1', c2), payload: mk132('e1', c2, 'r2') },
+  ])
+  assert.deepEqual(
+    verifyToolBatchWindow(home, sid, {
+      fromStepIdx: 0,
+      toStepIdx: 2,
+      segments: [
+        { sentBlocks: [], expectedCalls: [{ name: 'read', expectedResultText: 'r1' }] },
+        { sentBlocks: [], expectedCalls: [exp(c2, 'r2')] },
+      ],
+    }),
+    { status: 'mismatch', reason: 'missing_or_mismatched_tool_step' },
+  )
+
+  // 3. Mid-split USER_INPUT (steerBlocks) between c1 and c2 of an open PLANNER_RESPONSE.
+  resetSteps([
+    { idx: 0, stepType: 14, metadata: mkMeta('e1'), payload: mk14('e1', 'initial') },
+    { idx: 1, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { toolCalls: [c1, c2, c3] }) },
+    { idx: 2, stepType: 132, metadata: mkMeta('e1', c1), payload: mk132('e1', c1, 'r1') },
+    { idx: 3, stepType: 14, metadata: mkMeta('e1'), payload: mk14('e1', 'mid steer') },
+    { idx: 4, stepType: 132, metadata: mkMeta('e1', c2), payload: mk132('e1', c2, 'r2') },
+    { idx: 5, stepType: 132, metadata: mkMeta('e1', c3), payload: mk132('e1', c3, 'r3') },
+  ])
+  const steerSegs = [
+    { sentBlocks: [{ type: 'text', text: 'initial' }], expectedCalls: [exp(c1, 'r1')] },
+    { sentBlocks: [{ type: 'text', text: 'mid steer' }], expectedCalls: [exp(c2, 'r2')] },
+    { sentBlocks: [], expectedCalls: [exp(c3, 'r3')] },
+  ]
+  const midProg = verifyToolBatchWindow(home, sid, { fromStepIdx: 0, toStepIdx: 4, segments: steerSegs.slice(0, 2) })
+  assert.equal(midProg.status, 'in_progress')
+  assert.equal(midProg.pendingPlannerRemaining, 1)
+  const midDone = verifyToolBatchWindow(home, sid, { fromStepIdx: 0, toStepIdx: 5, segments: steerSegs })
+  assert.equal(midDone.status, 'proven')
+  assert.equal(midDone.leadingInputStepIdx, 0)
+  assert.equal(midDone.batchEndStepIdx, 5)
+  assert.deepEqual(
+    verifyToolBatchWindow(home, sid, {
+      fromStepIdx: 0,
+      toStepIdx: 5,
+      segments: [
+        steerSegs[0],
+        { sentBlocks: [{ type: 'text', text: 'wrong steer' }], expectedCalls: [exp(c2, 'r2')] },
+        steerSegs[2],
+      ],
+    }),
+    { status: 'mismatch', reason: 'missing_or_mismatched_input' },
+  )
+
+  // 4. sawInputAfter fence & ERROR_MESSAGE before required segment USER_INPUT.
+  const err503 = makeErrorDetailsPayload({ fullError: 'UNAVAILABLE (code 503): down' })
+  resetSteps([
+    { idx: 0, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { toolCalls: [c1] }) },
+    { idx: 1, stepType: 132, metadata: mkMeta('e1', c1), payload: mk132('e1', c1, 'r1') },
+    { idx: 2, stepType: 17, status: 7, metadata: mkMeta('e1'), errorDetails: err503, payload: makeErrorMessagePayload(err503) },
+    { idx: 3, stepType: 14, metadata: mkMeta('e1'), payload: mk14('e1', 'steer after err') },
+    { idx: 4, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { toolCalls: [c2] }) },
+    { idx: 5, stepType: 132, metadata: mkMeta('e1', c2), payload: mk132('e1', c2, 'r2') },
+  ])
+  // ERROR_MESSAGE(e1) arrives while seg 1 awaits USER_INPUT('steer after err') -> rejected immediately before USER_INPUT!
+  assert.deepEqual(
+    verifyToolBatchWindow(home, sid, {
+      fromStepIdx: 0,
+      toStepIdx: 5,
+      segments: [
+        { sentBlocks: [], expectedCalls: [exp(c1, 'r1')] },
+        { sentBlocks: [{ type: 'text', text: 'steer after err' }], expectedCalls: [exp(c2, 'r2')] },
+      ],
+    }),
+    { status: 'mismatch', reason: 'unexpected_prompt_in_batch' },
+  )
+  // ERROR_MESSAGE(e1) mid-segment followed by USER_INPUT(steer, e1) -> PLANNER_RESPONSE(e1) MUST NOT clear unrecoveredError.
+  resetSteps([
+    { idx: 0, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { toolCalls: [c1, c2] }) },
+    { idx: 1, stepType: 17, status: 7, metadata: mkMeta('e1'), errorDetails: err503, payload: makeErrorMessagePayload(err503) },
+    { idx: 2, stepType: 132, metadata: mkMeta('e1', c1), payload: mk132('e1', c1, 'r1') },
+    { idx: 3, stepType: 14, metadata: mkMeta('e1'), payload: mk14('e1', 'steer') },
+    { idx: 4, stepType: 132, metadata: mkMeta('e1', c2), payload: mk132('e1', c2, 'r2') },
+    { idx: 5, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { response: 'cannot clear' }) },
+  ])
+  assert.deepEqual(
+    verifyToolBatchWindow(home, sid, {
+      fromStepIdx: 0,
+      toStepIdx: 5,
+      segments: [
+        { sentBlocks: [], expectedCalls: [exp(c1, 'r1')] },
+        { sentBlocks: [{ type: 'text', text: 'steer' }], expectedCalls: [exp(c2, 'r2')] },
+      ],
+    }),
+    { status: 'mismatch', reason: 'unrecovered_step_error' },
+  )
+
+  // 5. Negative controls:
+  // 5a. Extra trailing GENERIC row after final segment -> mismatch (no TypeError / sqlite_error).
+  resetSteps([
+    { idx: 0, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { toolCalls: [c1, c2] }) },
+    { idx: 1, stepType: 132, metadata: mkMeta('e1', c1), payload: mk132('e1', c1, 'r1') },
+    { idx: 2, stepType: 132, metadata: mkMeta('e1', c2), payload: mk132('e1', c2, 'r2') },
+  ])
+  assert.deepEqual(
+    verifyToolBatchWindow(home, sid, {
+      fromStepIdx: 0,
+      toStepIdx: 2,
+      segments: [{ sentBlocks: [], expectedCalls: [exp(c1, 'r1')] }],
+    }),
+    { status: 'mismatch', reason: 'missing_or_mismatched_tool_step' },
+  )
+
+  // 5b. Pre-created sibling RUNNING row after final matched segment -> recoverable incomplete_tool_step.
+  resetSteps([
+    { idx: 0, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { toolCalls: [c1, c2] }) },
+    { idx: 1, stepType: 132, metadata: mkMeta('e1', c1), payload: mk132('e1', c1, 'r1') },
+    { idx: 2, stepType: 132, status: 8, metadata: mkMeta('e1', c2), payload: makeGenericToolCallOnly(c2.id, c2.name) },
+  ])
+  assert.deepEqual(
+    verifyToolBatchWindow(home, sid, {
+      fromStepIdx: 0,
+      toStepIdx: 2,
+      segments: [{ sentBlocks: [], expectedCalls: [exp(c1, 'r1')] }],
+    }),
+    { status: 'mismatch', reason: 'incomplete_tool_step' },
+  )
+
+  // 5c. Open PLANNER_RESPONSE with 0 executed tools -> mismatch (never in_progress).
+  resetSteps([
+    { idx: 0, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { toolCalls: [c1] }) },
+    { idx: 1, stepType: 132, metadata: mkMeta('e1', c1), payload: mk132('e1', c1, 'r1') },
+    { idx: 2, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { toolCalls: [c2, c3] }) },
+  ])
+  assert.deepEqual(
+    verifyToolBatchWindow(home, sid, {
+      fromStepIdx: 0,
+      toStepIdx: 2,
+      segments: [{ sentBlocks: [], expectedCalls: [exp(c1, 'r1')] }],
+    }),
+    { status: 'mismatch', reason: 'missing_or_mismatched_tool_step' },
+  )
+
+  // 5d. Malformed open PLANNER_RESPONSE (missing id/name, duplicate id, bad argumentsJson) -> mismatch (never in_progress).
+  for (const badCalls of [
+    [c1, { name: 'grep', argumentsJson: '{}' }],
+    [c1, { id: 'call_2', argumentsJson: '{}' }],
+    [c1, { id: c1.id, name: 'grep', argumentsJson: '{}' }],
+    [c1, { id: 'call_2', name: 'grep', argumentsJson: '{not-json' }],
+  ]) {
+    resetSteps([
+      { idx: 0, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { toolCalls: badCalls }) },
+      { idx: 1, stepType: 132, metadata: mkMeta('e1', c1), payload: mk132('e1', c1, 'r1') },
+    ])
+    assert.deepEqual(
+      verifyToolBatchWindow(home, sid, {
+        fromStepIdx: 0,
+        toStepIdx: 1,
+        segments: [{ sentBlocks: [], expectedCalls: [exp(c1, 'r1')] }],
+      }),
+      { status: 'mismatch', reason: 'missing_or_mismatched_tool_step' },
+    )
+  }
+
+  // 5e. Trailing plain PLANNER_RESPONSE while pendingPlannerCalls is still open -> mismatch.
+  resetSteps([
+    { idx: 0, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { toolCalls: [c1, c2] }) },
+    { idx: 1, stepType: 132, metadata: mkMeta('e1', c1), payload: mk132('e1', c1, 'r1') },
+    { idx: 2, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { response: 'premature' }) },
+  ])
+  assert.deepEqual(
+    verifyToolBatchWindow(home, sid, {
+      fromStepIdx: 0,
+      toStepIdx: 2,
+      segments: [{ sentBlocks: [], expectedCalls: [exp(c1, 'r1')] }],
+    }),
+    { status: 'mismatch', reason: 'missing_or_mismatched_tool_step' },
+  )
+  db.close()
+})
+
+test('verifyControlledTurnEvidence with toolSegments: split tools, trailing steer + max_tokens continuation, error fence, unexpected step types, and unclosed planner fail-closed', (t) => {
+  const home = makeTempHome(t)
+  const sid = 'ctrl-toolsegs'
+  const { db } = openSessionDb(home, sid, { t })
+  const { mkMeta, mk14, mk15, mk132, resetSteps, exp } = makeToolWindowFixture(db)
+
+  const c1 = { id: 'ct_1', name: 'read', argumentsJson: '{"path":"a.ts"}' }
+  const c2 = { id: 'ct_2', name: 'grep', argumentsJson: '{"q":"bar"}' }
+  const c3 = { id: 'ct_3', name: 'bash', argumentsJson: '{"cmd":"pwd"}' }
+
+  // 1. Split 3-call PLANNER_RESPONSE + trailing answer.
+  resetSteps([
+    { idx: 0, stepType: 14, metadata: mkMeta('e1'), payload: mk14('e1', 'do 3 tools') },
+    { idx: 1, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { toolCalls: [c1, c2, c3] }) },
+    { idx: 2, stepType: 132, metadata: mkMeta('e1', c1), payload: mk132('e1', c1, 'r1') },
+    { idx: 3, stepType: 132, metadata: mkMeta('e1', c2), payload: mk132('e1', c2, 'r2') },
+    { idx: 4, stepType: 132, metadata: mkMeta('e1', c3), payload: mk132('e1', c3, 'r3') },
+    { idx: 5, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { response: 'final answer' }) },
+  ])
+  assert.deepEqual(
+    verifyControlledTurnEvidence(home, sid, {
+      afterStepIdx: -1,
+      endStepIdx: 5,
+      toolSegments: [
+        { sentBlocks: [{ type: 'text', text: 'do 3 tools' }], expectedCalls: [exp(c1, 'r1')] },
+        { sentBlocks: [], expectedCalls: [exp(c2, 'r2')] },
+        { sentBlocks: [], expectedCalls: [exp(c3, 'r3')] },
+      ],
+      expectInput: false,
+      continuations: 0,
+      expectedAnswerText: 'final answer',
+    }),
+    { ok: true, answerStepIdx: 5, inputStepIdx: 0 },
+  )
+
+  // 2. Split tools + trailing steerBlocks + max_tokens continuation (continuations = 1).
+  resetSteps([
+    { idx: 0, stepType: 14, metadata: mkMeta('e1'), payload: mk14('e1', 'start') },
+    { idx: 1, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { toolCalls: [c1, c2] }) },
+    { idx: 2, stepType: 132, metadata: mkMeta('e1', c1), payload: mk132('e1', c1, 'r1') },
+    { idx: 3, stepType: 132, metadata: mkMeta('e1', c2), payload: mk132('e1', c2, 'r2') },
+    { idx: 4, stepType: 14, metadata: mkMeta('e1'), payload: mk14('e1', 'steer final') },
+    { idx: 5, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { response: 'chunk1 ', stopReason: 3 }) },
+    { idx: 6, stepType: 14, metadata: mkMeta('e2'), payload: mk14('e2', 'CONTINUE') },
+    { idx: 7, stepType: 15, metadata: mkMeta('e2'), payload: mk15('e2', { response: 'chunk2', stopReason: 2 }) },
+  ])
+  assert.deepEqual(
+    verifyControlledTurnEvidence(home, sid, {
+      afterStepIdx: -1,
+      endStepIdx: 7,
+      toolSegments: [
+        { sentBlocks: [{ type: 'text', text: 'start' }], expectedCalls: [exp(c1, 'r1')] },
+        { sentBlocks: [], expectedCalls: [exp(c2, 'r2')] },
+      ],
+      expectInput: true,
+      expectedInputText: 'steer final',
+      continuePromptText: 'CONTINUE',
+      continuations: 1,
+      expectedAnswerText: 'chunk1 chunk2',
+    }),
+    { ok: true, answerStepIdx: 7, inputStepIdx: 0 },
+  )
+
+  // 3. Unclosed pendingPlannerCalls at end of turn fails closed (both with trailing plain 15 and at EOF).
+  resetSteps([
+    { idx: 0, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { toolCalls: [c1, c2] }) },
+    { idx: 1, stepType: 132, metadata: mkMeta('e1', c1), payload: mk132('e1', c1, 'r1') },
+    { idx: 2, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { response: 'ans' }) },
+  ])
+  assert.deepEqual(
+    verifyControlledTurnEvidence(home, sid, {
+      afterStepIdx: -1,
+      endStepIdx: 2,
+      toolSegments: [{ sentBlocks: [], expectedCalls: [exp(c1, 'r1')] }],
+      expectInput: false,
+      continuations: 0,
+      expectedAnswerText: 'ans',
+    }),
+    { ok: false, reason: 'missing_or_mismatched_tool_step' },
+  )
+  assert.deepEqual(
+    verifyControlledTurnEvidence(home, sid, {
+      afterStepIdx: -1,
+      endStepIdx: 1,
+      toolSegments: [{ sentBlocks: [], expectedCalls: [exp(c1, 'r1')] }],
+      expectInput: false,
+      continuations: 0,
+      expectedAnswerText: '',
+    }),
+    { ok: false, reason: 'missing_or_mismatched_tool_step' },
+  )
+
+  // 4. sawInputAfter fence across toolSegments -> trailing steer -> trailing planner, plus ERROR_MESSAGE before required USER_INPUT.
+  const err503 = makeErrorDetailsPayload({ fullError: 'UNAVAILABLE (code 503): down' })
+  resetSteps([
+    { idx: 0, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { toolCalls: [c1] }) },
+    { idx: 1, stepType: 17, status: 7, metadata: mkMeta('e1'), errorDetails: err503, payload: makeErrorMessagePayload(err503) },
+    { idx: 2, stepType: 132, metadata: mkMeta('e1', c1), payload: mk132('e1', c1, 'r1') },
+    { idx: 3, stepType: 14, metadata: mkMeta('e1'), payload: mk14('e1', 'steer') },
+    { idx: 4, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { response: 'ans' }) },
+  ])
+  assert.deepEqual(
+    verifyControlledTurnEvidence(home, sid, {
+      afterStepIdx: -1,
+      endStepIdx: 4,
+      toolSegments: [{ sentBlocks: [], expectedCalls: [exp(c1, 'r1')] }],
+      expectInput: true,
+      expectedInputText: 'steer',
+      continuations: 0,
+      expectedAnswerText: 'ans',
+    }),
+    { ok: false, reason: 'unrecovered_step_error' },
+  )
+  resetSteps([
+    { idx: 0, stepType: 17, status: 7, metadata: mkMeta('e1'), errorDetails: err503, payload: makeErrorMessagePayload(err503) },
+    { idx: 1, stepType: 14, metadata: mkMeta('e1'), payload: mk14('e1', 'prompt') },
+    { idx: 2, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { toolCalls: [c1] }) },
+    { idx: 3, stepType: 132, metadata: mkMeta('e1', c1), payload: mk132('e1', c1, 'r1') },
+    { idx: 4, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { response: 'ans' }) },
+  ])
+  assert.deepEqual(
+    verifyControlledTurnEvidence(home, sid, {
+      afterStepIdx: -1,
+      endStepIdx: 4,
+      toolSegments: [{ sentBlocks: [{ type: 'text', text: 'prompt' }], expectedCalls: [exp(c1, 'r1')] }],
+      expectInput: false,
+      continuations: 0,
+      expectedAnswerText: 'ans',
+    }),
+    { ok: false, reason: 'reordered_or_extra_step' },
+  )
+
+  // 5. Unexpected step types (23, 101, 999) inside toolSegments fail closed with unexpected_step_type.
+  for (const [stepType, payload] of [
+    [23, Buffer.from('cp')],
+    [101, makeStepOuter(101, 3, 114, pbStringField(1, 'injected'))],
+    [999, Buffer.from('unknown')],
+  ]) {
+    resetSteps([
+      { idx: 0, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { toolCalls: [c1] }) },
+      { idx: 1, stepType, metadata: mkMeta('e1'), payload },
+      { idx: 2, stepType: 132, metadata: mkMeta('e1', c1), payload: mk132('e1', c1, 'r1') },
+      { idx: 3, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { response: 'ans' }) },
+    ])
+    assert.deepEqual(
+      verifyControlledTurnEvidence(home, sid, {
+        afterStepIdx: -1,
+        endStepIdx: 3,
+        toolSegments: [{ sentBlocks: [], expectedCalls: [exp(c1, 'r1')] }],
+        expectInput: false,
+        continuations: 0,
+        expectedAnswerText: 'ans',
+      }),
+      { ok: false, reason: 'unexpected_step_type' },
+      `stepType=${stepType} inside toolSegments must fail closed`,
+    )
+  }
+  db.close()
+})
+
+test('unrecoveredError overwrite fence: preserves sawInputAfter and cross-execution errors across verifyToolBatchWindow, verifyControlledTurnEvidence, and verifyDurableTurnProof', (t) => {
+  const home = makeTempHome(t)
+  const sid = 'err-overwrite-fence'
+  const { db } = openSessionDb(home, sid, { t })
+  const { mkMeta, mk14, mk15, mk132, resetSteps, exp } = makeToolWindowFixture(db)
+  const err503 = makeErrorDetailsPayload({ fullError: 'UNAVAILABLE (code 503): down' })
+  const c1 = { id: 'ov_1', name: 'read', argumentsJson: '{"path":"a.ts"}' }
+  const c2 = { id: 'ov_2', name: 'grep', argumentsJson: '{"q":"x"}' }
+
+  // Counterexample A1 & A2 (verifyToolBatchWindow): ERROR(e1) -> USER_INPUT(steer, e1) -> second ERROR(e1) or error PLANNER(e1) MUST NOT reset sawInputAfter.
+  for (const secondErrRow of [
+    { idx: 4, stepType: 17, status: 7, metadata: mkMeta('e1'), errorDetails: err503, payload: makeErrorMessagePayload(err503) },
+    { idx: 4, stepType: 15, status: 7, metadata: mkMeta('e1'), errorDetails: err503, payload: mk15('e1', { response: 'err' }) },
+  ]) {
+    resetSteps([
+      { idx: 0, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { toolCalls: [c1, c2] }) },
+      { idx: 1, stepType: 17, status: 7, metadata: mkMeta('e1'), errorDetails: err503, payload: makeErrorMessagePayload(err503) },
+      { idx: 2, stepType: 132, metadata: mkMeta('e1', c1), payload: mk132('e1', c1, 'r1') },
+      { idx: 3, stepType: 14, metadata: mkMeta('e1'), payload: mk14('e1', 'steer') },
+      secondErrRow,
+      { idx: 5, stepType: 132, metadata: mkMeta('e1', c2), payload: mk132('e1', c2, 'r2') },
+      { idx: 6, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { response: 'cannot clear' }) },
+    ])
+    assert.deepEqual(
+      verifyToolBatchWindow(home, sid, {
+        fromStepIdx: 0,
+        toStepIdx: 6,
+        segments: [
+          { sentBlocks: [], expectedCalls: [exp(c1, 'r1')] },
+          { sentBlocks: [{ type: 'text', text: 'steer' }], expectedCalls: [exp(c2, 'r2')] },
+        ],
+      }),
+      { status: 'mismatch', reason: 'unrecovered_step_error' },
+    )
+  }
+
+  // Counterexample B (verifyToolBatchWindow): ERROR(e0) -> ERROR(e1) / error PLANNER(e1) -> PLANNER(e1) MUST NOT launder unrecovered e0.
+  for (const secondErrRow of [
+    { idx: 2, stepType: 17, status: 7, metadata: mkMeta('e1'), errorDetails: err503, payload: makeErrorMessagePayload(err503) },
+    { idx: 2, stepType: 15, status: 7, metadata: mkMeta('e1'), errorDetails: err503, payload: mk15('e1', { response: 'err' }) },
+  ]) {
+    resetSteps([
+      { idx: 0, stepType: 15, metadata: mkMeta('e0'), payload: mk15('e0', { toolCalls: [c1] }) },
+      { idx: 1, stepType: 17, status: 7, metadata: mkMeta('e0'), errorDetails: err503, payload: makeErrorMessagePayload(err503) },
+      secondErrRow,
+      { idx: 3, stepType: 132, metadata: mkMeta('e0', c1), payload: mk132('e0', c1, 'r1') },
+      { idx: 4, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { response: 'cannot launder e0' }) },
+    ])
+    assert.deepEqual(
+      verifyToolBatchWindow(home, sid, {
+        fromStepIdx: 0,
+        toStepIdx: 4,
+        segments: [{ sentBlocks: [], expectedCalls: [exp(c1, 'r1')] }],
+      }),
+      { status: 'mismatch', reason: 'unrecovered_step_error' },
+    )
+  }
+
+  // Positive control (verifyToolBatchWindow): consecutive same-execution ERROR(e1) -> ERROR(e1) without USER_INPUT still recovers on PLANNER(e1).
+  resetSteps([
+    { idx: 0, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { toolCalls: [c1] }) },
+    { idx: 1, stepType: 17, status: 7, metadata: mkMeta('e1'), errorDetails: err503, payload: makeErrorMessagePayload(err503) },
+    { idx: 2, stepType: 17, status: 7, metadata: mkMeta('e1'), errorDetails: err503, payload: makeErrorMessagePayload(err503) },
+    { idx: 3, stepType: 132, metadata: mkMeta('e1', c1), payload: mk132('e1', c1, 'r1') },
+    { idx: 4, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { response: 'recovered' }) },
+  ])
+  assert.equal(
+    verifyToolBatchWindow(home, sid, {
+      fromStepIdx: 0,
+      toStepIdx: 4,
+      segments: [{ sentBlocks: [], expectedCalls: [exp(c1, 'r1')] }],
+    }).status,
+    'proven',
+  )
+
+  // Counterexample A (verifyControlledTurnEvidence): ERROR(e1) -> c1 -> USER_INPUT(steer, e1) -> trailing ERROR(e1) -> PLANNER(e1) stays unrecovered.
+  resetSteps([
+    { idx: 0, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { toolCalls: [c1] }) },
+    { idx: 1, stepType: 17, status: 7, metadata: mkMeta('e1'), errorDetails: err503, payload: makeErrorMessagePayload(err503) },
+    { idx: 2, stepType: 132, metadata: mkMeta('e1', c1), payload: mk132('e1', c1, 'r1') },
+    { idx: 3, stepType: 14, metadata: mkMeta('e1'), payload: mk14('e1', 'steer') },
+    { idx: 4, stepType: 17, status: 7, metadata: mkMeta('e1'), errorDetails: err503, payload: makeErrorMessagePayload(err503) },
+    { idx: 5, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { response: 'ans' }) },
+  ])
+  assert.deepEqual(
+    verifyControlledTurnEvidence(home, sid, {
+      afterStepIdx: -1,
+      endStepIdx: 5,
+      toolSegments: [{ sentBlocks: [], expectedCalls: [exp(c1, 'r1')] }],
+      expectInput: true,
+      expectedInputText: 'steer',
+      continuations: 0,
+      expectedAnswerText: 'ans',
+    }),
+    { ok: false, reason: 'unrecovered_step_error' },
+  )
+
+  // Counterexample B (verifyControlledTurnEvidence & verifyDurableTurnProof): ERROR(e0) -> ERROR(e1) -> PLANNER(e1) stays unrecovered.
+  resetSteps([
+    { idx: 0, stepType: 14, metadata: mkMeta('e0'), payload: mk14('e0', 'hello') },
+    { idx: 1, stepType: 17, status: 7, metadata: mkMeta('e0'), errorDetails: err503, payload: makeErrorMessagePayload(err503) },
+    { idx: 2, stepType: 17, status: 7, metadata: mkMeta('e1'), errorDetails: err503, payload: makeErrorMessagePayload(err503) },
+    { idx: 3, stepType: 15, metadata: mkMeta('e1'), payload: mk15('e1', { response: 'ans' }) },
+  ])
+  assert.deepEqual(
+    verifyControlledTurnEvidence(home, sid, {
+      afterStepIdx: -1,
+      endStepIdx: 3,
+      expectInput: true,
+      expectedInputText: 'hello',
+      continuations: 0,
+      expectedAnswerText: 'ans',
+    }),
+    { ok: false, reason: 'unrecovered_step_error' },
+  )
+  assert.deepEqual(
+    verifyDurableTurnProof(home, sid, {
+      afterStepIdx: -1,
+      endStepIdx: 3,
+      expectedInputTexts: ['hello'],
+      expectedAnswerText: 'ans',
+    }),
+    { ok: false, reason: 'unrecovered_step_error' },
   )
   db.close()
 })

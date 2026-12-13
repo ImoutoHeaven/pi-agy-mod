@@ -93,22 +93,32 @@ export type DurableProofResult =
     }
   | { readonly ok: false; readonly reason: string }
 
-export type ToolBatchProofRequest =
+export interface ToolProofSegment {
+  readonly sentBlocks: readonly AcpPromptBlock[]
+  readonly expectedCalls: readonly ExpectedToolCallProof[]
+}
+
+export interface ToolBatchWindowRequest {
+  readonly fromStepIdx: number
+  readonly toStepIdx: number
+  readonly segments: readonly ToolProofSegment[]
+}
+
+export type ToolBatchWindowResult =
   | {
-      readonly fromStepIdx: number
-      readonly toStepIdx: number
-      readonly expectedCalls: readonly ExpectedToolCallProof[]
-      readonly sentBlocks: readonly AcpPromptBlock[]
-      readonly expectedLeadingInputTexts?: never
-      readonly expectedLeadingInputImages?: never
+      readonly status: 'proven'
+      readonly batchEndStepIdx: number
+      readonly matchedSteps: readonly VerifiedToolStep[]
+      readonly leadingInputStepIdx?: number
     }
   | {
-      readonly fromStepIdx: number
-      readonly toStepIdx?: number
-      readonly expectedCalls: readonly ExpectedToolCallProof[]
-      readonly sentBlocks?: never
-      readonly expectedLeadingInputTexts?: readonly string[]
-      readonly expectedLeadingInputImages?: readonly ExpectedImageContent[]
+      readonly status: 'in_progress'
+      readonly matchedSteps: readonly VerifiedToolStep[]
+      readonly pendingPlannerRemaining: number
+    }
+  | {
+      readonly status: 'mismatch'
+      readonly reason: string
     }
 
 function isValidSentPromptBlocks(blocks: unknown): blocks is readonly AcpPromptBlock[] {
@@ -124,14 +134,22 @@ function isValidSentPromptBlocks(blocks: unknown): blocks is readonly AcpPromptB
   return true
 }
 
-export type ToolBatchProofResult =
-  | {
-      readonly ok: true
-      readonly batchEndStepIdx: number
-      readonly matchedSteps: readonly VerifiedToolStep[]
-      readonly leadingInputStepIdx?: number
+function areValidToolSegments(
+  segments: readonly ToolProofSegment[],
+): boolean {
+  if (!Array.isArray(segments) || segments.length === 0) return false
+  for (const seg of segments) {
+    if (
+      !isRecord(seg) ||
+      !Array.isArray(seg.expectedCalls) ||
+      seg.expectedCalls.length === 0 ||
+      !isValidSentPromptBlocks(seg.sentBlocks)
+    ) {
+      return false
     }
-  | { readonly ok: false; readonly reason: string }
+  }
+  return true
+}
 
 export function isValidTrajectoryTarget(target: TrajectoryTarget): boolean {
   return (
@@ -820,29 +838,38 @@ export function isToolCallPlannerStep(
   )
 }
 
-function reconcilePendingPlannerCalls(
-  pendingCalls: readonly { id?: string; name?: string; argumentsJson?: string }[],
-  completedTools: readonly VerifiedToolStep[],
+function matchesPlannerCallAt(
+  tc: { readonly id?: string; readonly name?: string; readonly argumentsJson?: string },
+  actual: VerifiedToolStep,
 ): boolean {
-  if (pendingCalls.length !== completedTools.length) return false
-  for (let i = 0; i < pendingCalls.length; i++) {
-    const tc = pendingCalls[i]!
-    const actual = completedTools[i]!
+  if (!tc.id || !tc.name) return false
+  if (
+    actual.requiresPrecedingPlanner &&
+    (tc.argumentsJson === undefined) !== (actual.argumentsJson === undefined)
+  ) {
+    return false
+  }
+  return matchToolCallProof(actual, {
+    name: tc.name,
+    agyToolCallId: tc.id,
+    ...(tc.argumentsJson !== undefined
+      ? { argumentsJson: tc.argumentsJson }
+      : {}),
+  })
+}
+
+function validatePlannerToolCalls(
+  toolCalls: readonly { id?: string; name?: string; argumentsJson?: string }[],
+): boolean {
+  if (toolCalls.length === 0) return false
+  const seen = new Set<string>()
+  for (const tc of toolCalls) {
     if (!tc.id || !tc.name) return false
+    if (seen.has(tc.id)) return false
+    seen.add(tc.id)
     if (
-      actual.requiresPrecedingPlanner &&
-      (tc.argumentsJson === undefined) !== (actual.argumentsJson === undefined)
-    ) {
-      return false
-    }
-    if (
-      !matchToolCallProof(actual, {
-        name: tc.name,
-        agyToolCallId: tc.id,
-        ...(tc.argumentsJson !== undefined
-          ? { argumentsJson: tc.argumentsJson }
-          : {}),
-      })
+      tc.argumentsJson !== undefined &&
+      !canonicalArgumentsDigest(tc.argumentsJson)
     ) {
       return false
     }
@@ -850,9 +877,332 @@ function reconcilePendingPlannerCalls(
   return true
 }
 
+function reconcilePendingPlannerCalls(
+  pendingCalls: readonly { id?: string; name?: string; argumentsJson?: string }[],
+  completedTools: readonly VerifiedToolStep[],
+): boolean {
+  if (pendingCalls.length !== completedTools.length) return false
+  for (let i = 0; i < pendingCalls.length; i++) {
+    if (!matchesPlannerCallAt(pendingCalls[i]!, completedTools[i]!)) {
+      return false
+    }
+  }
+  return true
+}
+
+interface ToolSegmentScanState {
+  segIdx: number
+  segInputMatched: boolean
+  segCallsMatched: number
+  leadingInputStepIdx?: number
+  matchedSteps: VerifiedToolStep[]
+  seenCallIds: Set<string>
+  sawPlannerToolGroup: boolean
+  sawUnplannedTool: boolean
+  pendingPlannerCalls?: readonly {
+    id?: string
+    name?: string
+    argumentsJson?: string
+  }[]
+  pendingExecutedTools: VerifiedToolStep[]
+  sawTrailingPlainPlanner: boolean
+  unrecoveredError?: { executionId?: string; sawInputAfter: boolean }
+}
+
+function createToolSegmentScanState(
+  segments: readonly ToolProofSegment[],
+): ToolSegmentScanState {
+  return {
+    segIdx: 0,
+    segInputMatched: segments[0]!.sentBlocks.length === 0,
+    segCallsMatched: 0,
+    matchedSteps: [],
+    seenCallIds: new Set<string>(),
+    sawPlannerToolGroup: false,
+    sawUnplannedTool: false,
+    pendingExecutedTools: [],
+    sawTrailingPlainPlanner: false,
+  }
+}
+
+function advanceCompletedSegments(
+  state: ToolSegmentScanState,
+  segments: readonly ToolProofSegment[],
+): void {
+  while (
+    state.segIdx < segments.length &&
+    state.segInputMatched &&
+    state.segCallsMatched === segments[state.segIdx]!.expectedCalls.length
+  ) {
+    state.segIdx++
+    state.segCallsMatched = 0
+    state.segInputMatched =
+      state.segIdx < segments.length
+        ? segments[state.segIdx]!.sentBlocks.length === 0
+        : true
+  }
+}
+
+function recordUnrecoveredError(
+  current: { executionId?: string; sawInputAfter: boolean } | undefined,
+  executionId: string | undefined,
+): { executionId?: string; sawInputAfter: boolean } {
+  if (
+    current !== undefined &&
+    (current.sawInputAfter || current.executionId !== executionId)
+  ) {
+    current.sawInputAfter = true
+    return current
+  }
+  return { executionId, sawInputAfter: false }
+}
+
+// shortcut: pendingPlannerCalls prefix matching requires in-order tool execution (matching agy.exe serial MCP execution and existing reconcilePendingPlannerCalls), and concurrent pre-created RUNNING sibling rows rely on transient incomplete_tool_step retry in priorUncommitted rather than ignoring non-DONE rows inside the window; upgrade to callId-keyed unordered reconciliation only if a future agy version executes MCP tools concurrently out of order.
+function scanToolSegmentRow(
+  row: StreamedStepRow,
+  state: ToolSegmentScanState,
+  segments: readonly ToolProofSegment[],
+  mode: 'batch_window' | 'controlled_turn',
+): string | undefined {
+  if (mode === 'controlled_turn' && !isTerminalAllowedInPrefix(row.status)) {
+    return 'non_terminal_step'
+  }
+  if (row.stepType === STEP_TYPE.SYSTEM_MESSAGE) {
+    return mode === 'batch_window'
+      ? 'unexpected_prompt_in_batch'
+      : 'unexpected_step_type'
+  }
+  if (row.stepType === STEP_TYPE.USER_INPUT) {
+    if (
+      state.segIdx >= segments.length ||
+      state.segInputMatched ||
+      state.segCallsMatched !== 0
+    ) {
+      return mode === 'batch_window'
+        ? 'unexpected_prompt_in_batch'
+        : 'reordered_or_extra_step'
+    }
+    const uiRes = decodeValidatedUserInput(row, true)
+    if (!uiRes.ok) {
+      return uiRes.reason
+    }
+    const projected = extractPromptTextAndImages(
+      segments[state.segIdx]!.sentBlocks,
+    )
+    if (
+      !matchesProjectedUserInput(uiRes, projected.joinedText, projected.images)
+    ) {
+      return 'missing_or_mismatched_input'
+    }
+    if (state.unrecoveredError !== undefined) {
+      state.unrecoveredError.sawInputAfter = true
+    }
+    state.segInputMatched = true
+    if (state.segIdx === 0) {
+      state.leadingInputStepIdx = uiRes.idx
+    }
+    return undefined
+  }
+  if (row.stepType === STEP_TYPE.ERROR_MESSAGE) {
+    if (mode === 'batch_window' && !isTerminalAllowedInPrefix(row.status)) {
+      return 'non_terminal_step'
+    }
+    if (!state.segInputMatched) {
+      return mode === 'batch_window'
+        ? 'unexpected_prompt_in_batch'
+        : 'reordered_or_extra_step'
+    }
+    const execRes = resolveErrorStepExecutionId(row)
+    if (!execRes.ok) {
+      return 'contradictory_step_metadata'
+    }
+    state.unrecoveredError = recordUnrecoveredError(
+      state.unrecoveredError,
+      execRes.executionId,
+    )
+    return undefined
+  }
+  if (row.stepType === STEP_TYPE.PLANNER_RESPONSE) {
+    if (!state.segInputMatched) {
+      return 'missing_or_mismatched_input'
+    }
+    let pr: NonNullable<ReturnType<typeof decodePlannerResponse>>
+    let executionId: string | undefined
+    if (mode === 'batch_window') {
+      let hasNonBenignError = false
+      if (row.errorDetailsBytes && row.errorDetailsBytes.byteLength > 0) {
+        const err = decodeErrorDetails(row.errorDetailsBytes)
+        if (err === null || !err.isBenign) hasNonBenignError = true
+      }
+      const unwrapped = unwrapStepPayload(
+        row.stepType,
+        row.payloadBytes,
+        row.status,
+      )
+      if (
+        unwrapped !== null &&
+        unwrapped.outerErrorBytes &&
+        unwrapped.outerErrorBytes.byteLength > 0
+      ) {
+        const err = decodeErrorDetails(unwrapped.outerErrorBytes)
+        if (err === null || !err.isBenign) hasNonBenignError = true
+      }
+      const execRes =
+        unwrapped !== null
+          ? resolveConsistentExecutionId(
+              row.metadataBytes,
+              unwrapped.outerMetadataBytes,
+            )
+          : resolveConsistentExecutionId(row.metadataBytes)
+      if (!execRes.ok) {
+        return 'contradictory_step_metadata'
+      }
+      if (hasNonBenignError) {
+        if (!isTerminalAllowedInPrefix(row.status)) {
+          return 'incomplete_tool_step'
+        }
+        state.unrecoveredError = recordUnrecoveredError(
+          state.unrecoveredError,
+          execRes.executionId,
+        )
+        return undefined
+      }
+      if (row.status !== STEP_STATUS.DONE) {
+        return 'incomplete_tool_step'
+      }
+      if (unwrapped === null) {
+        return 'undecodable_planner_response'
+      }
+      const decodedPr = decodePlannerResponse(unwrapped.innerBytes)
+      if (decodedPr === null) {
+        return 'undecodable_planner_response'
+      }
+      pr = decodedPr
+      executionId = execRes.executionId
+    } else {
+      if (row.status !== STEP_STATUS.DONE) {
+        return 'planner_not_done'
+      }
+      const decoded = decodeValidatedPlannerStep(row)
+      if (!decoded.ok) {
+        return decoded.reason
+      }
+      pr = decoded.pr
+      executionId = decoded.executionId
+    }
+    if (
+      pr.stopReason === undefined ||
+      !CLEAN_PLANNER_STOP_REASONS.has(pr.stopReason)
+    ) {
+      return 'unsafe_planner_stop_reason'
+    }
+    if (
+      state.unrecoveredError !== undefined &&
+      !state.unrecoveredError.sawInputAfter &&
+      state.unrecoveredError.executionId === executionId
+    ) {
+      state.unrecoveredError = undefined
+    }
+    if (state.sawTrailingPlainPlanner) {
+      return 'unexpected_prompt_in_batch'
+    }
+    const toolCalls =
+      pr.toolCalls.length > 0 ? pr.toolCalls : pr.nestedToolCalls
+    if (isToolCallPlannerStep(pr.stopReason, toolCalls.length)) {
+      if (state.sawUnplannedTool || !validatePlannerToolCalls(toolCalls)) {
+        return 'missing_or_mismatched_tool_step'
+      }
+      if (state.pendingPlannerCalls !== undefined) {
+        return 'missing_or_mismatched_tool_step'
+      }
+      state.sawPlannerToolGroup = true
+      state.pendingPlannerCalls = toolCalls
+      state.pendingExecutedTools = []
+      return undefined
+    }
+    if (pr.toolCalls.length > 0 || pr.nestedToolCalls.length > 0) {
+      return 'unexpected_tool_calls'
+    }
+    if (mode === 'controlled_turn') {
+      return 'missing_or_mismatched_tool_step'
+    }
+    if (
+      state.matchedSteps.length === 0 ||
+      state.pendingPlannerCalls !== undefined
+    ) {
+      return 'missing_or_mismatched_tool_step'
+    }
+    state.sawTrailingPlainPlanner = true
+    return undefined
+  }
+  if (
+    row.stepType === STEP_TYPE.GENERIC ||
+    row.stepType === STEP_TYPE.MCP_TOOL
+  ) {
+    if (state.sawTrailingPlainPlanner) {
+      return 'unexpected_prompt_in_batch'
+    }
+    if (!state.segInputMatched) {
+      return 'missing_or_mismatched_input'
+    }
+    const verified = extractVerifiedToolStep(row)
+    if (verified === null) {
+      return row.status !== STEP_STATUS.DONE
+        ? 'incomplete_tool_step'
+        : 'undecodable_or_invalid_tool_step'
+    }
+    if (
+      (verified.requiresPrecedingPlanner || state.sawPlannerToolGroup) &&
+      state.pendingPlannerCalls === undefined
+    ) {
+      return 'missing_or_mismatched_tool_step'
+    }
+    if (!state.sawPlannerToolGroup) {
+      state.sawUnplannedTool = true
+    }
+    if (state.seenCallIds.has(verified.callId)) {
+      return 'duplicate_tool_call_id'
+    }
+    state.seenCallIds.add(verified.callId)
+    if (state.segIdx >= segments.length) {
+      return 'missing_or_mismatched_tool_step'
+    }
+    if (
+      !matchToolCallProof(
+        verified,
+        segments[state.segIdx]!.expectedCalls[state.segCallsMatched]!,
+      )
+    ) {
+      return 'missing_or_mismatched_tool_step'
+    }
+    if (state.pendingPlannerCalls !== undefined) {
+      const k = state.pendingExecutedTools.length
+      if (
+        k >= state.pendingPlannerCalls.length ||
+        !matchesPlannerCallAt(state.pendingPlannerCalls[k]!, verified)
+      ) {
+        return 'missing_or_mismatched_tool_step'
+      }
+      state.pendingExecutedTools.push(verified)
+      if (
+        state.pendingExecutedTools.length === state.pendingPlannerCalls.length
+      ) {
+        state.pendingPlannerCalls = undefined
+        state.pendingExecutedTools = []
+      }
+    }
+    state.matchedSteps.push(verified)
+    state.segCallsMatched++
+    advanceCompletedSegments(state, segments)
+    return undefined
+  }
+  return 'unexpected_step_type'
+}
+
 export interface ControlledTurnEvidenceRequest {
   readonly afterStepIdx: number
   readonly endStepIdx: number
+  readonly toolSegments?: readonly ToolProofSegment[]
   readonly expectInput: boolean
   readonly expectedInputText?: string
   readonly expectedInputImages?: readonly ExpectedImageContent[]
@@ -862,10 +1212,9 @@ export interface ControlledTurnEvidenceRequest {
 }
 
 /**
- * Verify §3 durable evidence for a completed controlled RPC turn in
- * `steps (afterStepIdx .. endStepIdx]`. Unlike §2 `verifyDurableTurnProof`, this
- * supports real `agy 1.5.29` mixed text+image `USER_INPUT`, `max_tokens`
- * continuations, and post-delivery remainder windows without synthetic rules.
+ * Verify durable evidence for a completed controlled RPC turn in
+ * `steps (afterStepIdx .. endStepIdx]`, supporting mixed text+image
+ * `USER_INPUT`, multi-segment tool windows, and `max_tokens` continuations.
  */
 export function verifyControlledTurnEvidence(
   home: string,
@@ -878,7 +1227,9 @@ export function verifyControlledTurnEvidence(
     !Number.isSafeInteger(request.endStepIdx) ||
     request.endStepIdx <= request.afterStepIdx ||
     !Number.isSafeInteger(request.continuations) ||
-    request.continuations < 0
+    request.continuations < 0 ||
+    (request.toolSegments !== undefined &&
+      !areValidToolSegments(request.toolSegments))
   ) {
     return { ok: false, reason: 'invalid_range' }
   }
@@ -897,17 +1248,28 @@ export function verifyControlledTurnEvidence(
       if (!rowExistsAtIdx(db, 'steps', request.endStepIdx)) {
         return { ok: false, reason: 'cursor_not_found' }
       }
+      const toolState =
+        request.toolSegments !== undefined
+          ? createToolSegmentScanState(request.toolSegments)
+          : undefined
       const state: {
-        phase: 'await_input' | 'await_planner' | 'done'
+        phase: 'tool_segments' | 'await_input' | 'await_planner' | 'done'
         isInitialSegment: boolean
+        trailingInputMatched: boolean
+        trailingInputStepIdx: number | undefined
         continuationsSeen: number
-        inputStepIdx: number | undefined
         lastAnswerStepIdx: number | undefined
       } = {
-        phase: request.expectInput ? 'await_input' : 'await_planner',
+        phase:
+          toolState !== undefined
+            ? 'tool_segments'
+            : request.expectInput
+              ? 'await_input'
+              : 'await_planner',
         isInitialSegment: true,
+        trailingInputMatched: !request.expectInput,
+        trailingInputStepIdx: undefined,
         continuationsSeen: 0,
-        inputStepIdx: undefined,
         lastAnswerStepIdx: undefined,
       }
       const answerChunks: string[] = []
@@ -925,6 +1287,28 @@ export function verifyControlledTurnEvidence(
             earlyFailure = { ok: false, reason: 'non_terminal_step' }
             return false
           }
+          if (state.phase === 'tool_segments') {
+            const failure = scanToolSegmentRow(
+              row,
+              toolState!,
+              request.toolSegments!,
+              'controlled_turn',
+            )
+            if (failure !== undefined) {
+              earlyFailure = { ok: false, reason: failure }
+              return false
+            }
+            if (
+              toolState!.segIdx === request.toolSegments!.length &&
+              toolState!.pendingPlannerCalls === undefined
+            ) {
+              unrecoveredError = toolState!.unrecoveredError
+              state.phase = request.expectInput
+                ? 'await_input'
+                : 'await_planner'
+            }
+            return true
+          }
           if (state.phase === 'done') {
             earlyFailure = { ok: false, reason: 'trailing_step_after_answer' }
             return false
@@ -939,10 +1323,10 @@ export function verifyControlledTurnEvidence(
               earlyFailure = { ok: false, reason: 'contradictory_step_metadata' }
               return false
             }
-            unrecoveredError = {
-              executionId: execRes.executionId,
-              sawInputAfter: false,
-            }
+            unrecoveredError = recordUnrecoveredError(
+              unrecoveredError,
+              execRes.executionId,
+            )
             return true
           }
           if (row.stepType === STEP_TYPE.USER_INPUT) {
@@ -966,7 +1350,7 @@ export function verifyControlledTurnEvidence(
             if (unrecoveredError !== undefined) {
               unrecoveredError.sawInputAfter = true
             }
-            if (request.expectInput && state.inputStepIdx === undefined) {
+            if (!state.trailingInputMatched) {
               if (
                 !matchesProjectedUserInput(
                   uiRes,
@@ -977,7 +1361,8 @@ export function verifyControlledTurnEvidence(
                 earlyFailure = { ok: false, reason: 'missing_or_mismatched_input' }
                 return false
               }
-              state.inputStepIdx = uiRes.idx
+              state.trailingInputMatched = true
+              state.trailingInputStepIdx = uiRes.idx
             } else {
               if (
                 !matchesProjectedUserInput(
@@ -1065,13 +1450,25 @@ export function verifyControlledTurnEvidence(
       )
       if (!scan.ok) return { ok: false, reason: scan.reason }
       if (earlyFailure !== undefined) return earlyFailure
+      if (state.phase === 'tool_segments') {
+        if (toolState!.unrecoveredError !== undefined) {
+          return { ok: false, reason: 'unrecovered_step_error' }
+        }
+        if (
+          toolState!.segIdx < request.toolSegments!.length &&
+          !toolState!.segInputMatched
+        ) {
+          return { ok: false, reason: 'missing_or_mismatched_input' }
+        }
+        return { ok: false, reason: 'missing_or_mismatched_tool_step' }
+      }
       if (unrecoveredError !== undefined) {
         return { ok: false, reason: 'unrecovered_step_error' }
       }
       if (state.phase !== 'done' || state.lastAnswerStepIdx === undefined) {
         if (
           state.phase === 'await_input' &&
-          ((request.expectInput && state.inputStepIdx === undefined) ||
+          (!state.trailingInputMatched ||
             state.continuationsSeen < request.continuations)
         ) {
           return { ok: false, reason: 'missing_or_mismatched_input' }
@@ -1085,12 +1482,12 @@ export function verifyControlledTurnEvidence(
         return { ok: false, reason: 'answer_text_mismatch' }
       }
 
+      const inputStepIdx =
+        toolState?.leadingInputStepIdx ?? state.trailingInputStepIdx
       return {
         ok: true,
         answerStepIdx: state.lastAnswerStepIdx,
-        ...(state.inputStepIdx !== undefined
-          ? { inputStepIdx: state.inputStepIdx }
-          : {}),
+        ...(inputStepIdx !== undefined ? { inputStepIdx } : {}),
       }
     },
   )
@@ -1393,10 +1790,10 @@ export function verifyDurableTurnProof(
               earlyFailure = { ok: false, reason: 'contradictory_step_metadata' }
               return false
             }
-            segState.unrecoveredError = {
-              executionId: execRes.executionId,
-              sawInputAfter: false,
-            }
+            segState.unrecoveredError = recordUnrecoveredError(
+              segState.unrecoveredError,
+              execRes.executionId,
+            )
             return true
           }
           if (row.stepType === STEP_TYPE.USER_INPUT) {
@@ -1594,358 +1991,98 @@ export function verifyDurableTurnProof(
 }
 
 /**
- * Verify that an entire delivered tool batch completed in SQLite (`132`
- * appended or updated in-place to `status=3` DONE, or `38`), matching call
- * correlation, names, arguments, error bits, and result payloads/images.
+ * Verify one or more delivered tool-call segments over `steps [fromStepIdx .. toStepIdx]`,
+ * returning `proven` at a closed planner boundary, `in_progress` inside an open
+ * multi-call `PLANNER_RESPONSE` prefix, or `mismatch` on any discrepancy.
  */
-export function verifyToolBatchInTrajectory(
+export function verifyToolBatchWindow(
   home: string,
   sessionId: string,
-  request: ToolBatchProofRequest,
-): ToolBatchProofResult {
-  const { sentBlocks } = request
-  const hasSentBlocks = sentBlocks !== undefined
-  const hasRawLeadingInput =
-    request.expectedLeadingInputTexts !== undefined ||
-    request.expectedLeadingInputImages !== undefined
+  request: ToolBatchWindowRequest,
+): ToolBatchWindowResult {
   if (
     !Number.isSafeInteger(request.fromStepIdx) ||
     request.fromStepIdx < 0 ||
-    (request.toStepIdx !== undefined &&
-      (!Number.isSafeInteger(request.toStepIdx) ||
-        request.toStepIdx < request.fromStepIdx)) ||
-    request.expectedCalls.length === 0 ||
-    (hasSentBlocks &&
-      (hasRawLeadingInput ||
-        request.toStepIdx === undefined ||
-        !isValidSentPromptBlocks(sentBlocks)))
+    !Number.isSafeInteger(request.toStepIdx) ||
+    request.toStepIdx < request.fromStepIdx ||
+    !areValidToolSegments(request.segments)
   ) {
-    return { ok: false, reason: 'invalid_args' }
+    return { status: 'mismatch', reason: 'invalid_args' }
   }
-  return withReadSnapshot<ToolBatchProofResult>(
+  return withReadSnapshot<ToolBatchWindowResult>(
     home,
     sessionId,
-    () => ({ ok: false, reason: 'invalid_or_missing_db' }),
-    () => ({ ok: false, reason: 'sqlite_error' }),
+    () => ({ status: 'mismatch', reason: 'invalid_or_missing_db' }),
+    () => ({ status: 'mismatch', reason: 'sqlite_error' }),
     (db, _stamp, tables) => {
       if (!tables.has('steps') || !has1529StepsColumns(stepsColumns(db))) {
-        return { ok: false, reason: 'missing_tables' }
+        return { status: 'mismatch', reason: 'missing_tables' }
       }
-      if (
-        request.toStepIdx !== undefined &&
-        !rowExistsAtIdx(db, 'steps', request.toStepIdx)
-      ) {
-        return { ok: false, reason: 'cursor_not_found' }
+      if (!rowExistsAtIdx(db, 'steps', request.toStepIdx)) {
+        return { status: 'mismatch', reason: 'cursor_not_found' }
       }
-      const projectedSentInput = hasSentBlocks
-        ? extractPromptTextAndImages(sentBlocks)
-        : undefined
-      const expectsLeadingInput = hasSentBlocks
-        ? sentBlocks.length > 0
-        : hasRawLeadingInput
-      if (
-        !hasSentBlocks &&
-        (request.expectedLeadingInputTexts?.length ?? 0) > 0 &&
-        (request.expectedLeadingInputImages?.length ?? 0) > 0
-      ) {
-        return { ok: false, reason: 'ambiguous_mixed_input_order' }
-      }
-      const candidates: VerifiedToolStep[] = []
-      const seenCallIds = new Set<string>()
-      const batchState: {
-        atBatchStart: boolean
-        leadingInputStepIdx?: number
-        pendingPlannerCalls?: readonly {
-          id?: string
-          name?: string
-          argumentsJson?: string
-        }[]
-        pendingExecutedTools: VerifiedToolStep[]
-        sawTrailingPlainPlanner: boolean
-      } = {
-        atBatchStart: true,
-        pendingExecutedTools: [],
-        sawTrailingPlainPlanner: false,
-      }
-      let unrecoveredError: { executionId?: string } | undefined
-      let earlyFailure: ToolBatchProofResult | undefined
+
+      const state = createToolSegmentScanState(request.segments)
+      let earlyFailure: ToolBatchWindowResult | undefined
 
       const scan = forEachBoundedSegmentStep(
         db,
         request.fromStepIdx,
         request.toStepIdx,
         (row) => {
-          if (row.stepType === STEP_TYPE.SYSTEM_MESSAGE) {
-            earlyFailure = { ok: false, reason: 'unexpected_prompt_in_batch' }
+          const failure = scanToolSegmentRow(
+            row,
+            state,
+            request.segments,
+            'batch_window',
+          )
+          if (failure !== undefined) {
+            earlyFailure = { status: 'mismatch', reason: failure }
             return false
-          }
-          if (row.stepType === STEP_TYPE.USER_INPUT) {
-            if (!expectsLeadingInput || !batchState.atBatchStart) {
-              earlyFailure = { ok: false, reason: 'unexpected_prompt_in_batch' }
-              return false
-            }
-            const uiRes = decodeValidatedUserInput(row, hasSentBlocks)
-            if (!uiRes.ok) {
-              earlyFailure = { ok: false, reason: uiRes.reason }
-              return false
-            }
-            const inputMatches =
-              projectedSentInput !== undefined
-                ? matchesProjectedUserInput(
-                    uiRes,
-                    projectedSentInput.joinedText,
-                    projectedSentInput.images,
-                  )
-                : matchesExpectedUserInput(
-                    uiRes,
-                    request.expectedLeadingInputTexts,
-                    request.expectedLeadingInputImages,
-                  )
-            if (!inputMatches) {
-              earlyFailure = { ok: false, reason: 'missing_or_mismatched_input' }
-              return false
-            }
-            batchState.atBatchStart = false
-            batchState.leadingInputStepIdx = uiRes.idx
-            return true
-          }
-          batchState.atBatchStart = false
-          if (row.stepType === STEP_TYPE.ERROR_MESSAGE) {
-            const execRes = resolveErrorStepExecutionId(row)
-            if (!execRes.ok) {
-              earlyFailure = { ok: false, reason: 'contradictory_step_metadata' }
-              return false
-            }
-            unrecoveredError = { executionId: execRes.executionId }
-            return true
-          }
-          if (row.stepType === STEP_TYPE.PLANNER_RESPONSE) {
-            let hasNonBenignError = false
-            if (row.errorDetailsBytes && row.errorDetailsBytes.byteLength > 0) {
-              const err = decodeErrorDetails(row.errorDetailsBytes)
-              if (err === null || !err.isBenign) hasNonBenignError = true
-            }
-            const unwrapped = unwrapStepPayload(
-              row.stepType,
-              row.payloadBytes,
-              row.status,
-            )
-            if (
-              unwrapped !== null &&
-              unwrapped.outerErrorBytes &&
-              unwrapped.outerErrorBytes.byteLength > 0
-            ) {
-              const err = decodeErrorDetails(unwrapped.outerErrorBytes)
-              if (err === null || !err.isBenign) hasNonBenignError = true
-            }
-            const execRes =
-              unwrapped !== null
-                ? resolveConsistentExecutionId(
-                    row.metadataBytes,
-                    unwrapped.outerMetadataBytes,
-                  )
-                : resolveConsistentExecutionId(row.metadataBytes)
-            if (!execRes.ok) {
-              earlyFailure = { ok: false, reason: 'contradictory_step_metadata' }
-              return false
-            }
-            if (hasNonBenignError) {
-              unrecoveredError = { executionId: execRes.executionId }
-              return true
-            }
-            if (row.status !== STEP_STATUS.DONE) {
-              earlyFailure = { ok: false, reason: 'incomplete_tool_step' }
-              return false
-            }
-            if (unwrapped === null) {
-              earlyFailure = { ok: false, reason: 'undecodable_planner_response' }
-              return false
-            }
-            const pr = decodePlannerResponse(unwrapped.innerBytes)
-            if (pr === null) {
-              earlyFailure = { ok: false, reason: 'undecodable_planner_response' }
-              return false
-            }
-            if (
-              pr.stopReason === undefined ||
-              !CLEAN_PLANNER_STOP_REASONS.has(pr.stopReason)
-            ) {
-              earlyFailure = { ok: false, reason: 'unsafe_planner_stop_reason' }
-              return false
-            }
-            if (
-              unrecoveredError !== undefined &&
-              unrecoveredError.executionId === execRes.executionId
-            ) {
-              unrecoveredError = undefined
-            }
-            if (batchState.sawTrailingPlainPlanner) {
-              earlyFailure = { ok: false, reason: 'unexpected_prompt_in_batch' }
-              return false
-            }
-            const toolCalls =
-              pr.toolCalls.length > 0 ? pr.toolCalls : pr.nestedToolCalls
-            const isToolCallStep = isToolCallPlannerStep(
-              pr.stopReason,
-              toolCalls.length,
-            )
-            if (isToolCallStep) {
-              if (
-                toolCalls.length === 0 ||
-                (candidates.length > 0 &&
-                  batchState.pendingPlannerCalls === undefined)
-              ) {
-                earlyFailure = {
-                  ok: false,
-                  reason: 'missing_or_mismatched_tool_step',
-                }
-                return false
-              }
-              if (
-                batchState.pendingPlannerCalls !== undefined &&
-                !reconcilePendingPlannerCalls(
-                  batchState.pendingPlannerCalls,
-                  batchState.pendingExecutedTools,
-                )
-              ) {
-                earlyFailure = {
-                  ok: false,
-                  reason: 'missing_or_mismatched_tool_step',
-                }
-                return false
-              }
-              batchState.pendingPlannerCalls = toolCalls
-              batchState.pendingExecutedTools = []
-            } else if (
-              pr.toolCalls.length > 0 ||
-              pr.nestedToolCalls.length > 0
-            ) {
-              earlyFailure = { ok: false, reason: 'unexpected_tool_calls' }
-              return false
-            } else {
-              if (candidates.length === 0) {
-                earlyFailure = {
-                  ok: false,
-                  reason: 'missing_or_mismatched_tool_step',
-                }
-                return false
-              }
-              if (batchState.pendingPlannerCalls !== undefined) {
-                if (
-                  !reconcilePendingPlannerCalls(
-                    batchState.pendingPlannerCalls,
-                    batchState.pendingExecutedTools,
-                  )
-                ) {
-                  earlyFailure = {
-                    ok: false,
-                    reason: 'missing_or_mismatched_tool_step',
-                  }
-                  return false
-                }
-                batchState.pendingPlannerCalls = undefined
-                batchState.pendingExecutedTools = []
-              }
-              batchState.sawTrailingPlainPlanner = true
-            }
-            return true
-          }
-          if (
-            row.stepType !== STEP_TYPE.GENERIC &&
-            row.stepType !== STEP_TYPE.MCP_TOOL
-          ) {
-            earlyFailure = { ok: false, reason: 'unexpected_step_type' }
-            return false
-          }
-          if (batchState.sawTrailingPlainPlanner) {
-            earlyFailure = { ok: false, reason: 'unexpected_prompt_in_batch' }
-            return false
-          }
-          const verified = extractVerifiedToolStep(row)
-          if (verified === null) {
-            if (row.status !== STEP_STATUS.DONE) {
-              earlyFailure = { ok: false, reason: 'incomplete_tool_step' }
-              return false
-            }
-            earlyFailure = { ok: false, reason: 'undecodable_or_invalid_tool_step' }
-            return false
-          }
-          if (
-            verified.requiresPrecedingPlanner &&
-            batchState.pendingPlannerCalls === undefined
-          ) {
-            earlyFailure = {
-              ok: false,
-              reason: 'missing_or_mismatched_tool_step',
-            }
-            return false
-          }
-          if (seenCallIds.has(verified.callId)) {
-            earlyFailure = { ok: false, reason: 'duplicate_tool_call_id' }
-            return false
-          }
-          seenCallIds.add(verified.callId)
-          candidates.push(verified)
-          if (batchState.pendingPlannerCalls !== undefined) {
-            if (
-              batchState.pendingExecutedTools.length >=
-              batchState.pendingPlannerCalls.length
-            ) {
-              earlyFailure = {
-                ok: false,
-                reason: 'missing_or_mismatched_tool_step',
-              }
-              return false
-            }
-            batchState.pendingExecutedTools.push(verified)
           }
           return true
         },
       )
-      if (!scan.ok) return { ok: false, reason: scan.reason }
+      if (!scan.ok) return { status: 'mismatch', reason: scan.reason }
       if (earlyFailure !== undefined) return earlyFailure
 
-      if (unrecoveredError !== undefined) {
-        return { ok: false, reason: 'unrecovered_step_error' }
+      if (state.unrecoveredError !== undefined) {
+        return { status: 'mismatch', reason: 'unrecovered_step_error' }
       }
-      if (
-        batchState.pendingPlannerCalls !== undefined &&
-        !reconcilePendingPlannerCalls(
-          batchState.pendingPlannerCalls,
-          batchState.pendingExecutedTools,
-        )
-      ) {
-        return { ok: false, reason: 'missing_or_mismatched_tool_step' }
-      }
-      if (
-        expectsLeadingInput &&
-        batchState.leadingInputStepIdx === undefined
-      ) {
-        return { ok: false, reason: 'missing_or_mismatched_input' }
-      }
-      if (candidates.length !== request.expectedCalls.length) {
-        return { ok: false, reason: 'missing_or_mismatched_tool_step' }
-      }
-
-      const matchedSteps: VerifiedToolStep[] = []
-      let batchEndStepIdx = request.fromStepIdx - 1
-      for (let i = 0; i < request.expectedCalls.length; i++) {
-        const cand = candidates[i]!
-        if (!matchToolCallProof(cand, request.expectedCalls[i]!)) {
-          return { ok: false, reason: 'missing_or_mismatched_tool_step' }
+      if (state.segIdx < request.segments.length) {
+        if (!state.segInputMatched) {
+          return { status: 'mismatch', reason: 'missing_or_mismatched_input' }
         }
-        matchedSteps.push(cand)
-        if (cand.idx > batchEndStepIdx) batchEndStepIdx = cand.idx
+        return { status: 'mismatch', reason: 'missing_or_mismatched_tool_step' }
       }
-
-      return {
-        ok: true,
-        batchEndStepIdx,
-        matchedSteps,
-        ...(batchState.leadingInputStepIdx !== undefined
-          ? { leadingInputStepIdx: batchState.leadingInputStepIdx }
-          : {}),
+      if (state.pendingPlannerCalls === undefined) {
+        const batchEndStepIdx = state.matchedSteps.reduce(
+          (max, step) => Math.max(max, step.idx),
+          request.fromStepIdx - 1,
+        )
+        return {
+          status: 'proven',
+          batchEndStepIdx,
+          matchedSteps: state.matchedSteps,
+          ...(state.leadingInputStepIdx !== undefined
+            ? { leadingInputStepIdx: state.leadingInputStepIdx }
+            : {}),
+        }
       }
+      if (
+        state.pendingExecutedTools.length > 0 &&
+        state.pendingExecutedTools.length < state.pendingPlannerCalls.length &&
+        !state.sawTrailingPlainPlanner
+      ) {
+        return {
+          status: 'in_progress',
+          matchedSteps: state.matchedSteps,
+          pendingPlannerRemaining:
+            state.pendingPlannerCalls.length -
+            state.pendingExecutedTools.length,
+        }
+      }
+      return { status: 'mismatch', reason: 'missing_or_mismatched_tool_step' }
     },
   )
 }

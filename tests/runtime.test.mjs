@@ -15,6 +15,7 @@ import {
 } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
+import { PassThrough } from 'node:stream'
 import {
   isContextOverflow,
   isRetryableAssistantError,
@@ -50,6 +51,7 @@ import {
   readSessionCursors,
   readSessionToolsSidecar,
   removeSessionArtifacts,
+  writeSessionToolsSidecar,
 } from '../src/session-db.ts'
 import { AcpTurn, pumpStep, settleSegment } from '../src/turn.ts'
 import { digest, KeyedMutex } from '../src/util.ts'
@@ -57,6 +59,8 @@ import { addCleanup, makeTempDir } from './helpers/temp.mjs'
 import {
   encodeGenaiStruct,
   encodeStepMeta,
+  makeErrorDetailsPayload,
+  makeErrorMessagePayload,
   makePlannerPayload,
   pbBytesField,
   pbStringField,
@@ -6703,7 +6707,7 @@ test('v0.4 §6: parked batch verification checks full results, error bits, and e
   const sid = conv.session.sessionId
 
   // Case 1: Completed turn where Pi says isError=false & text='' while SQLite 132 recorded non-empty result ->
-  // verifyParkedBatch MUST fail on success path too, refusing snapshot advance & clean checkpoint!
+  // verifyControlledTurnEvidence MUST fail on success path too, refusing snapshot advance & clean checkpoint!
   const step2 = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
@@ -11042,6 +11046,7 @@ test('CP3b r2 (#282): absent B2 after proven B1 fences B3 progress at B1 and rep
   const home = makeTempDir(t, 'pi-agy-absent-b2-')
   const openDbs = []
   const seenPrompts = []
+  const warnLogs = []
   let promptNum = 0
   let sidCount = 0
   const varint = pbVarint
@@ -11151,7 +11156,7 @@ test('CP3b r2 (#282): absent B2 after proven B1 fences B3 progress at B1 and rep
       return { stdin, stdout, exited: exited.promise, terminate, stderrTail: () => '' }
     },
     runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
-    log: { info() {}, warn() {} },
+    log: { info() {}, warn(msg) { warnLogs.push(msg) } },
     onModelsChanged() {},
   })
   addCleanup(t, () => runtime.dispose())
@@ -11175,8 +11180,11 @@ test('CP3b r2 (#282): absent B2 after proven B1 fences B3 progress at B1 and rep
   const m2 = [...m1, { id: 'a2', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [c2] }, { id: 'tr2', role: 'tool', toolCallId: c2.id, content: [{ type: 'text', text: 'B2_RES' }] }]
   const r3 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-ABS-B2', tools, messages: m2 }))
   const c3 = r3.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
-  assert.equal(conv.parkedHandoff?.unprovenPriorBatch, true, 'absent B2 must fence subsequent parked handoffs')
   assert.equal(conv.snapshot?.prefixKeys?.length, 3)
+  assert.ok(
+    warnLogs.some((m) => m.includes('parked_handoff: path=window_mismatch') && m.includes('reason=missing_or_mismatched_tool_step')),
+    `expected window_mismatch warn log, got: ${JSON.stringify(warnLogs)}`,
+  )
 
   const m3 = [...m2, { id: 'a3', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [c3] }, { id: 'tr3', role: 'tool', toolCallId: c3.id, content: [{ type: 'text', text: 'B3_RES' }] }]
   const rFinal = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: 'S-ABS-B2', tools, messages: m3 }))
@@ -11185,6 +11193,10 @@ test('CP3b r2 (#282): absent B2 after proven B1 fences B3 progress at B1 and rep
   assert.equal(conv.snapshot?.cursors?.lastStepIdx, 2)
   assert.equal(conv.liveDirty, true)
   assert.equal(runtime.captureCheckpoint('S-ABS-B2'), undefined)
+  assert.ok(
+    warnLogs.some((m) => m.includes('completed_stream: path=live_dirty') && m.includes('reason=missing_or_mismatched_tool_step')),
+    `expected completed_stream live_dirty warn log, got: ${JSON.stringify(warnLogs)}`,
+  )
 
   const rNext = await collect(
     runtime.stream({
@@ -13733,4 +13745,754 @@ test('CP5 #418.1: same-chunk config_option_update on session/new/resume/fork+tru
   assert.equal(prompted.length - promptsBefore2b, 1, 'CONTINUE_PROMPT must NOT be dispatched after effort drift')
   assert.equal(runtime.isolatedSids.has(effSid), true)
   assert.equal(convEff.session, undefined)
+})
+
+function makeSplitProofRuntime(t, onPrompt) {
+  const home = makeTempDir(t, 'pi-agy-split-proof-')
+  const openDbs = []
+  const seenPrompts = []
+  const infoLogs = []
+  const warnLogs = []
+  let sidCount = 0
+  let promptNum = 0
+
+  const fakeSig = Buffer.from([0x00, 0x0a, 0xff, 0xfe, 0x80, 0x01, 0x12, 0x34])
+  const mkChatCall = (tc) =>
+    Buffer.concat([
+      pbStringField(1, tc.id),
+      pbStringField(2, tc.name),
+      pbStringField(3, tc.argumentsJson),
+      pbBytesField(7, fakeSig),
+    ])
+  const mkMeta = (execId, tc) =>
+    Buffer.concat([...(tc ? [pbBytesField(4, mkChatCall(tc))] : []), pbStringField(12, execId)])
+  const mkUser14 = (execId, text) =>
+    Buffer.concat([
+      pbVarintField(1, 14),
+      pbVarintField(4, 3),
+      pbBytesField(5, mkMeta(execId)),
+      pbBytesField(19, Buffer.concat([pbStringField(2, text), pbBytesField(3, pbStringField(1, text))])),
+    ])
+  const mkPlanner15 = (execId, { response, stopReason = 2, toolCalls = [] } = {}) =>
+    Buffer.concat([
+      pbVarintField(1, 15),
+      pbVarintField(4, 3),
+      pbBytesField(5, mkMeta(execId)),
+      pbBytesField(
+        20,
+        Buffer.concat([
+          ...(response !== undefined ? [pbStringField(1, response)] : []),
+          ...toolCalls.map((tc) => pbBytesField(7, mkChatCall(tc))),
+          pbVarintField(12, stopReason),
+        ]),
+      ),
+    ])
+  const mk132 = (execId, tc, { status = 3, resultText } = {}) => {
+    const inner = resultText !== undefined
+      ? pbBytesField(2, Buffer.concat([pbStringField(1, resultText), pbBytesField(3, pbStringField(5, 'det'))]))
+      : Buffer.alloc(0)
+    return Buffer.concat([
+      pbVarintField(1, 132),
+      pbVarintField(4, status),
+      pbBytesField(5, mkMeta(execId, tc)),
+      pbBytesField(140, inner),
+    ])
+  }
+
+  let currentDb = null
+  const runtime = new AntigravityRuntime({
+    config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false, parkSettleMs: 30 },
+    spawnAcp: () => {
+      const stdin = new PassThrough()
+      const stdout = new PassThrough()
+      const exited = Promise.withResolvers()
+      let db = null
+      let sIdx = 0
+      let gIdx = 0
+      let mcp = null
+      let activeSid = null
+      let activePrompt = null
+
+      const send = (msg) => stdout.write(`${JSON.stringify(msg)}\n`)
+      const terminate = () => {
+        for (const d of openDbs) {
+          try { d.close() } catch {}
+        }
+        stdin.destroy()
+        stdout.end()
+        exited.resolve({ code: 0, signal: null })
+      }
+
+      const helpers = {
+        get db() { return db },
+        get activeSid() { return activeSid },
+        get activePrompt() { return activePrompt },
+        set activePrompt(v) { activePrompt = v },
+        insertUser(execId, text) {
+          const idx = sIdx++
+          db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 14, 3, 0, ?, ?)').run(
+            idx,
+            mkMeta(execId),
+            mkUser14(execId, text),
+          )
+          db.prepare('INSERT INTO gen_metadata (idx, data, size) VALUES (?, ?, 0)').run(gIdx++, Buffer.alloc(0))
+          return idx
+        },
+        insertPlanner(execId, opts) {
+          const idx = sIdx++
+          db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, 3, 0, ?, ?)').run(
+            idx,
+            mkMeta(execId),
+            mkPlanner15(execId, opts),
+          )
+          return idx
+        },
+        insertError503(execId) {
+          const idx = sIdx++
+          const det = makeErrorDetailsPayload({ fullError: 'UNAVAILABLE (code 503): down' })
+          db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, error_details, step_payload) VALUES (?, 17, 7, 0, ?, ?, ?)').run(
+            idx,
+            mkMeta(execId),
+            det,
+            makeErrorMessagePayload(det),
+          )
+          return idx
+        },
+        async runTool(execId, tc, { overrideResultText, skipUpdate } = {}) {
+          const idx = sIdx++
+          db.prepare('INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 132, 9, 0, ?, ?)').run(
+            idx,
+            mkMeta(execId, tc),
+            mk132(execId, tc, { status: 9 }),
+          )
+          const headers = { 'content-type': 'application/json', accept: 'application/json, text/event-stream' }
+          for (const h of mcp?.headers ?? []) headers[h.name.toLowerCase()] = h.value
+          const resText = await fetch(mcp.url, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              method: 'tools/call',
+              params: {
+                name: tc.name,
+                arguments: JSON.parse(tc.argumentsJson),
+                _meta: { 'antigravity.google/conversation_id': activeSid },
+              },
+            }),
+          }).then((r) => r.text())
+          let resultText = overrideResultText
+          if (resultText === undefined) {
+            const dataLine = resText
+              .split(/\r?\n/)
+              .find((l) => l.startsWith('data:'))
+            const parsed = JSON.parse(dataLine ? dataLine.slice(5).trim() : resText)
+            resultText = parsed?.result?.content?.find((c) => c.type === 'text')?.text ?? ''
+          }
+          if (!skipUpdate) {
+            db.prepare('UPDATE steps SET status = 3, step_payload = ? WHERE idx = ?').run(
+              mk132(execId, tc, { status: 3, resultText }),
+              idx,
+            )
+          }
+          return idx
+        },
+        emitText(text) {
+          send({
+            jsonrpc: '2.0',
+            method: 'session/update',
+            params: { sessionId: activeSid, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } },
+          })
+        },
+        finishActivePrompt(stopReason = 'end_turn') {
+          const id = activePrompt.id
+          activePrompt = null
+          send({ jsonrpc: '2.0', id, result: { stopReason } })
+        },
+        failActivePrompt503() {
+          const id = activePrompt.id
+          activePrompt = null
+          send({ jsonrpc: '2.0', id, error: { code: -32603, message: 'UNAVAILABLE (code 503): down' } })
+        },
+      }
+
+      stdin.on('data', (chunk) => {
+        for (const line of String(chunk).split('\n').filter(Boolean)) {
+          const req = JSON.parse(line)
+          if (req.method === 'initialize') {
+            send({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1, agentInfo: { name: 'fake', version: '1.5.30' } } })
+          } else if (req.method === 'session/new') {
+            activeSid = `s-split-${++sidCount}`
+            mcp = req.params.mcpServers?.[0] ?? null
+            const convDir = join(home, 'agy', 'conversations')
+            mkdirSync(convDir, { recursive: true })
+            db = new DatabaseSync(join(convDir, `${activeSid}.db`))
+            currentDb = db
+            openDbs.push(db)
+            db.exec('CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER NOT NULL, status INTEGER NOT NULL, has_subtrajectory INTEGER NOT NULL DEFAULT 0, metadata BLOB, error_details BLOB, task_details BLOB, step_payload BLOB); CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL, size INTEGER NOT NULL DEFAULT 0); CREATE TABLE executor_metadata (idx INTEGER PRIMARY KEY, data BLOB NOT NULL);')
+            sIdx = 0
+            gIdx = 0
+            send({ jsonrpc: '2.0', id: req.id, result: { sessionId: activeSid, configOptions: [] } })
+          } else if (req.method === 'session/resume') {
+            activeSid = req.params.sessionId
+            mcp = req.params.mcpServers?.[0] ?? null
+            db = new DatabaseSync(join(home, 'agy', 'conversations', `${activeSid}.db`))
+            currentDb = db
+            openDbs.push(db)
+            sIdx = Number(db.prepare('SELECT COALESCE(MAX(idx) + 1, 0) AS n FROM steps').get().n)
+            gIdx = Number(db.prepare('SELECT COALESCE(MAX(idx) + 1, 0) AS n FROM gen_metadata').get().n)
+            send({ jsonrpc: '2.0', id: req.id, result: { sessionId: activeSid, configOptions: [] } })
+          } else if (req.method === 'session/set_config_option') {
+            send({ jsonrpc: '2.0', id: req.id, result: { configOptions: [] } })
+          } else if (req.method === 'session/cancel') {
+            send({ jsonrpc: '2.0', id: req.id, result: {} })
+          } else if (req.method === 'session/close') {
+            try { db?.close() } catch {}
+            send({ jsonrpc: '2.0', id: req.id, result: {} })
+          } else if (req.method === 'session/prompt') {
+            const text = req.params.prompt.filter((b) => b.type === 'text').map((b) => b.text).join('')
+            seenPrompts.push(text)
+            if (activePrompt !== null) {
+              // Mid-turn steer: write USER_INPUT, ack prior prompt, transfer completion to steer id.
+              const prevId = activePrompt.id
+              activePrompt.id = req.id
+              helpers.insertUser(activePrompt.execId, text)
+              send({ jsonrpc: '2.0', id: prevId, result: { stopReason: 'end_turn' } })
+            } else {
+              promptNum++
+              const execId = `exec-${promptNum}`
+              activePrompt = { id: req.id, execId }
+              void Promise.resolve(onPrompt(promptNum, text, execId, helpers)).catch((err) => {
+                if (activePrompt !== null) {
+                  const id = activePrompt.id
+                  activePrompt = null
+                  send({ jsonrpc: '2.0', id, error: { code: -32603, message: String(err) } })
+                }
+              })
+            }
+          }
+        }
+      })
+      return { stdin, stdout, exited: exited.promise, terminate, stderrTail: () => '' }
+    },
+    runCommand: async () => ({ code: 0, stdout: '1.5.30', stderr: '' }),
+    log: {
+      info(msg) { infoLogs.push(msg) },
+      warn(msg) { warnLogs.push(msg) },
+    },
+    onModelsChanged() {},
+  })
+  addCleanup(t, () => runtime.dispose())
+  return {
+    runtime,
+    home,
+    seenPrompts,
+    infoLogs,
+    warnLogs,
+    get db() { return currentDb },
+  }
+}
+
+test('DP3 E2E: 3-call serial split PLANNER_RESPONSE finishes clean with checkpoint, merged issuedIds, info-only in_progress logs, and live_fast follow-up', async (t) => {
+  const c1 = { id: 'agy-s1', name: 't1', argumentsJson: '{"i":1}' }
+  const c2 = { id: 'agy-s2', name: 't2', argumentsJson: '{"i":2}' }
+  const c3 = { id: 'agy-s3', name: 't3', argumentsJson: '{"i":3}' }
+
+  const { runtime, seenPrompts, infoLogs, warnLogs } = makeSplitProofRuntime(t, async (promptNum, text, execId, h) => {
+    h.insertUser(execId, text)
+    if (promptNum === 1) {
+      h.insertPlanner(execId, { toolCalls: [c1, c2, c3] })
+      await h.runTool(execId, c1)
+      await h.runTool(execId, c2)
+      await h.runTool(execId, c3)
+      h.insertPlanner(execId, { response: 'ALL_THREE_DONE' })
+      h.emitText('ALL_THREE_DONE')
+      h.finishActivePrompt('end_turn')
+    } else {
+      h.insertPlanner(execId, { response: 'FOLLOW_UP_OK' })
+      h.emitText('FOLLOW_UP_OK')
+      h.finishActivePrompt('end_turn')
+    }
+  })
+
+  const tools = [
+    { name: 't1', description: 'T1', parameters: { type: 'object' } },
+    { name: 't2', description: 'T2', parameters: { type: 'object' } },
+    { name: 't3', description: 'T3', parameters: { type: 'object' } },
+  ]
+  const sid = 'S-SPLIT-3'
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'run 3 serial tools' }] }
+  const r1 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools, messages: [u1] }))
+  const call1 = r1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  assert.ok(call1)
+  const conv = runtime.conversations.get(sid)
+  const initialSid = conv.session.sessionId
+  warnLogs.length = 0
+
+  const m1 = [u1, { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [call1] }, { id: 'tr1', role: 'tool', toolCallId: call1.id, content: [{ type: 'text', text: 'R1' }] }]
+  const r2 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools, messages: m1 }))
+  const call2 = r2.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  assert.ok(call2)
+
+  const m2 = [...m1, { id: 'a2', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [call2] }, { id: 'tr2', role: 'tool', toolCallId: call2.id, content: [{ type: 'text', text: 'R2' }] }]
+  const r3 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools, messages: m2 }))
+  const call3 = r3.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  assert.ok(call3)
+
+  const m3 = [...m2, { id: 'a3', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [call3] }, { id: 'tr3', role: 'tool', toolCallId: call3.id, content: [{ type: 'text', text: 'R3' }] }]
+  const rFinal = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools, messages: m3 }))
+  assert.equal(rFinal.at(-1)?.reason.kind, 'stop')
+  assert.equal(textFromChunks(rFinal), 'ALL_THREE_DONE')
+  assert.equal(conv.liveDirty, false)
+
+  const cp = runtime.captureCheckpoint(sid)
+  assert.ok(cp, 'clean 3-call split turn must produce a valid checkpoint')
+  assert.deepEqual(cp.issuedIds, [call1.id, call2.id, call3.id])
+  assert.equal(warnLogs.length, 0, `expected zero warn logs after initial open, got: ${JSON.stringify(warnLogs)}`)
+  assert.ok(infoLogs.some((m) => m.includes('parked_handoff: path=window_in_progress remaining=2')))
+  assert.ok(infoLogs.some((m) => m.includes('parked_handoff: path=window_in_progress remaining=1')))
+
+  // Next user turn must hit live_fast with zero <conversation_history> replay and zero warns.
+  const u2 = { id: 'u2', role: 'user', content: [{ type: 'text', text: 'next turn clean' }] }
+  const rNext = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools, messages: [...m3, makeOwnAssistant('a4', rFinal), u2] }),
+  )
+  assert.equal(rNext.at(-1)?.reason.kind, 'stop')
+  assert.equal(conv.session?.sessionId, initialSid)
+  assert.equal(seenPrompts.at(-1), 'next turn clean')
+  assert.ok(warnLogs.some((m) => m.includes('recovery: path=live_delta covered=8 tail=1')))
+  assert.equal(
+    warnLogs.filter((m) => !m.startsWith('recovery: path=live_delta')).length,
+    0,
+    `expected zero non-live_delta warns on Turn 2, got: ${JSON.stringify(warnLogs)}`,
+  )
+})
+
+test('DP3 E2E: 3-call serial split closed mid-turn by 2nd tool group advances verifiedToolSnapshot with merged issuedIds', async (t) => {
+  const c1 = { id: 'agy-g1-1', name: 't1', argumentsJson: '{"i":1}' }
+  const c2 = { id: 'agy-g1-2', name: 't2', argumentsJson: '{"i":2}' }
+  const c3 = { id: 'agy-g1-3', name: 't3', argumentsJson: '{"i":3}' }
+  const c4 = { id: 'agy-g2-1', name: 't1', argumentsJson: '{"i":4}' }
+  let c3Idx = -1
+
+  const { runtime, seenPrompts, warnLogs } = makeSplitProofRuntime(t, async (promptNum, text, execId, h) => {
+    h.insertUser(execId, text)
+    if (promptNum === 1) {
+      h.insertPlanner(execId, { toolCalls: [c1, c2, c3] })
+      await h.runTool(execId, c1)
+      await h.runTool(execId, c2)
+      c3Idx = await h.runTool(execId, c3)
+      h.insertPlanner(execId, { toolCalls: [c4] })
+      await h.runTool(execId, c4)
+      h.insertPlanner(execId, { response: 'TWO_GROUPS_DONE' })
+      h.emitText('TWO_GROUPS_DONE')
+      h.finishActivePrompt('end_turn')
+    } else {
+      h.insertPlanner(execId, { response: 'TURN2_OK' })
+      h.emitText('TURN2_OK')
+      h.finishActivePrompt('end_turn')
+    }
+  })
+
+  const tools = [
+    { name: 't1', description: 'T1', parameters: { type: 'object' } },
+    { name: 't2', description: 'T2', parameters: { type: 'object' } },
+    { name: 't3', description: 'T3', parameters: { type: 'object' } },
+  ]
+  const sid = 'S-SPLIT-2GRP'
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'two groups' }] }
+  const r1 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools, messages: [u1] }))
+  const call1 = r1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  const conv = runtime.conversations.get(sid)
+  const initialSid = conv.session.sessionId
+  warnLogs.length = 0
+
+  const m1 = [u1, { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [call1] }, { id: 'tr1', role: 'tool', toolCallId: call1.id, content: [{ type: 'text', text: 'R1' }] }]
+  const r2 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools, messages: m1 }))
+  const call2 = r2.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+
+  const m2 = [...m1, { id: 'a2', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [call2] }, { id: 'tr2', role: 'tool', toolCallId: call2.id, content: [{ type: 'text', text: 'R2' }] }]
+  const r3 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools, messages: m2 }))
+  const call3 = r3.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  // Mid-group: verifiedToolSnapshot must NOT advance yet.
+  assert.equal(conv.verifiedToolSnapshot, undefined)
+
+  // Delivering c3 closes P1 while c4 parks: verifiedToolSnapshot MUST advance over all 3 calls!
+  const m3 = [...m2, { id: 'a3', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [call3] }, { id: 'tr3', role: 'tool', toolCallId: call3.id, content: [{ type: 'text', text: 'R3' }] }]
+  const r4 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools, messages: m3 }))
+  const call4 = r4.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  assert.ok(call4)
+  assert.equal(conv.verifiedToolSnapshot?.prefixKeys?.length, 7)
+  assert.equal(conv.verifiedToolSnapshot?.cursors?.lastStepIdx, c3Idx)
+  assert.deepEqual(conv.verifiedToolSnapshot?.issuedIds, [call1.id, call2.id, call3.id])
+
+  const m4 = [...m3, { id: 'a4', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [call4] }, { id: 'tr4', role: 'tool', toolCallId: call4.id, content: [{ type: 'text', text: 'R4' }] }]
+  const rFinal = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools, messages: m4 }))
+  assert.equal(rFinal.at(-1)?.reason.kind, 'stop')
+  assert.equal(conv.liveDirty, false)
+  const cp = runtime.captureCheckpoint(sid)
+  assert.ok(cp)
+  assert.deepEqual(cp.issuedIds, [call1.id, call2.id, call3.id, call4.id])
+  assert.equal(warnLogs.length, 0)
+
+  const u2 = { id: 'u2', role: 'user', content: [{ type: 'text', text: 'after two groups' }] }
+  const rNext = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools, messages: [...m4, makeOwnAssistant('a5', rFinal), u2] }),
+  )
+  assert.equal(rNext.at(-1)?.reason.kind, 'stop')
+  assert.equal(conv.session?.sessionId, initialSid)
+  assert.equal(seenPrompts.at(-1), 'after two groups')
+})
+
+test('DP3 E2E: split group with mid-group steerBlocks succeeds clean, and end-of-group steerBlocks + tool delta hitting 503 preserves preSteerKnownTools and pre-steer cursor', async (t) => {
+  const c1 = { id: 'agy-st1', name: 't1', argumentsJson: '{"i":1}' }
+  const c2 = { id: 'agy-st2', name: 't2', argumentsJson: '{"i":2}' }
+  const c3 = { id: 'agy-st3', name: 't3', argumentsJson: '{"i":3}' }
+  const baseTools = [
+    { name: 't1', description: 'T1', parameters: { type: 'object' } },
+    { name: 't2', description: 'T2', parameters: { type: 'object' } },
+    { name: 't3', description: 'T3', parameters: { type: 'object' } },
+  ]
+  const expandedTools = [
+    ...baseTools,
+    { name: 't4', description: 'T4 added on steer', parameters: { type: 'object' } },
+  ]
+
+  // Sub-case A: mid-group steerBlocks between c1 and c2 finishes cleanly with checkpoint.
+  {
+    const { runtime, seenPrompts, warnLogs } = makeSplitProofRuntime(t, async (promptNum, text, execId, h) => {
+      h.insertUser(execId, text)
+      if (promptNum === 1) {
+        h.insertPlanner(execId, { toolCalls: [c1, c2, c3] })
+        await h.runTool(execId, c1)
+        await h.runTool(execId, c2)
+        await h.runTool(execId, c3)
+        h.insertPlanner(execId, { response: 'MID_STEER_DONE' })
+        h.emitText('MID_STEER_DONE')
+        h.finishActivePrompt('end_turn')
+      } else {
+        h.insertPlanner(execId, { response: 'NEXT_OK' })
+        h.emitText('NEXT_OK')
+        h.finishActivePrompt('end_turn')
+      }
+    })
+    const sid = 'S-MID-STEER'
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'start mid steer' }] }
+    const r1 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: baseTools, messages: [u1] }))
+    const call1 = r1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    const conv = runtime.conversations.get(sid)
+    const initialSid = conv.session.sessionId
+    warnLogs.length = 0
+
+    const uSteer = { id: 'u-steer', role: 'user', content: [{ type: 'text', text: 'steer mid split' }] }
+    const m1 = [u1, { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [call1] }, { id: 'tr1', role: 'tool', toolCallId: call1.id, content: [{ type: 'text', text: 'R1' }] }, uSteer]
+    const r2 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: baseTools, messages: m1 }))
+    const call2 = r2.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+
+    const m2 = [...m1, { id: 'a2', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [call2] }, { id: 'tr2', role: 'tool', toolCallId: call2.id, content: [{ type: 'text', text: 'R2' }] }]
+    const r3 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: baseTools, messages: m2 }))
+    const call3 = r3.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+
+    const m3 = [...m2, { id: 'a3', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [call3] }, { id: 'tr3', role: 'tool', toolCallId: call3.id, content: [{ type: 'text', text: 'R3' }] }]
+    const rFinal = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: baseTools, messages: m3 }))
+    assert.equal(rFinal.at(-1)?.reason.kind, 'stop')
+    assert.equal(conv.liveDirty, false)
+    const cp = runtime.captureCheckpoint(sid)
+    assert.ok(cp)
+    assert.deepEqual(cp.issuedIds, [call1.id, call2.id, call3.id])
+    assert.equal(warnLogs.length, 0)
+
+    const u2 = { id: 'u2', role: 'user', content: [{ type: 'text', text: 'post steer turn' }] }
+    const rNext = await collect(
+      runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: baseTools, messages: [...m3, makeOwnAssistant('a4', rFinal), u2] }),
+    )
+    assert.equal(rNext.at(-1)?.reason.kind, 'stop')
+    assert.equal(conv.session?.sessionId, initialSid)
+    assert.equal(seenPrompts.at(-1), 'post steer turn')
+  }
+
+  // Sub-case B: end-of-group steerBlocks + tool delta hitting 503 preserves preSteerKnownTools & pre-steer cursor on verifiedToolSnapshot.
+  {
+    let c3Idx = -1
+    const { runtime } = makeSplitProofRuntime(t, async (promptNum, text, execId, h) => {
+      h.insertUser(execId, text)
+      if (promptNum === 1) {
+        h.insertPlanner(execId, { toolCalls: [c1, c2, c3] })
+        await h.runTool(execId, c1)
+        await h.runTool(execId, c2)
+        c3Idx = await h.runTool(execId, c3)
+        h.insertError503(execId)
+        h.failActivePrompt503()
+      }
+    })
+    const sid = 'S-END-STEER-503'
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'end steer 503' }] }
+    const r1 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: baseTools, messages: [u1] }))
+    const call1 = r1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    const conv = runtime.conversations.get(sid)
+
+    const m1 = [u1, { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [call1] }, { id: 'tr1', role: 'tool', toolCallId: call1.id, content: [{ type: 'text', text: 'R1' }] }]
+    const r2 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: baseTools, messages: m1 }))
+    const call2 = r2.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+
+    const m2 = [...m1, { id: 'a2', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [call2] }, { id: 'tr2', role: 'tool', toolCallId: call2.id, content: [{ type: 'text', text: 'R2' }] }]
+    const r3 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: baseTools, messages: m2 }))
+    const call3 = r3.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+
+    const uSteer = { id: 'u-steer-end', role: 'user', content: [{ type: 'text', text: 'steer at close' }] }
+    const m3 = [...m2, { id: 'a3', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [call3] }, { id: 'tr3', role: 'tool', toolCallId: call3.id, content: [{ type: 'text', text: 'R3' }] }, uSteer]
+    await assert.rejects(
+      () => collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: expandedTools, messages: m3 })),
+      (err) => err instanceof LlmError && err.kind === 'server_unavailable',
+    )
+    assert.ok(conv.verifiedToolSnapshot, 'closing call before steer+503 must promote verifiedToolSnapshot')
+    assert.equal(conv.verifiedToolSnapshot.cursors.lastStepIdx, c3Idx)
+    assert.equal(conv.verifiedToolSnapshot.prefixKeys.length, 7)
+    assert.deepEqual(conv.verifiedToolSnapshot.issuedIds, [call1.id, call2.id, call3.id])
+    assert.equal('t4' in conv.verifiedToolSnapshot.knownTools, false, 'verifiedToolSnapshot must preserve preSteerKnownTools without t4')
+    assert.equal('t1' in conv.verifiedToolSnapshot.knownTools, true)
+  }
+})
+
+test('DP3 E2E: split tool group followed by max_tokens continuation finishes clean with checkpoint and live_fast follow-up', async (t) => {
+  const c1 = { id: 'agy-mt1', name: 't1', argumentsJson: '{"i":1}' }
+  const c2 = { id: 'agy-mt2', name: 't2', argumentsJson: '{"i":2}' }
+  const c3 = { id: 'agy-mt3', name: 't3', argumentsJson: '{"i":3}' }
+
+  const { runtime, seenPrompts, warnLogs } = makeSplitProofRuntime(t, async (promptNum, text, execId, h) => {
+    h.insertUser(execId, text)
+    if (promptNum === 1) {
+      h.insertPlanner(execId, { toolCalls: [c1, c2, c3] })
+      await h.runTool(execId, c1)
+      await h.runTool(execId, c2)
+      await h.runTool(execId, c3)
+      h.insertPlanner(execId, { response: 'Split part 1 ', stopReason: 3 })
+      h.emitText('Split part 1 ')
+      h.finishActivePrompt('max_tokens')
+    } else if (promptNum === 2) {
+      h.insertPlanner(execId, { response: 'Split part 2', stopReason: 2 })
+      h.emitText('Split part 2')
+      h.finishActivePrompt('end_turn')
+    } else {
+      h.insertPlanner(execId, { response: 'AFTER_CONT' })
+      h.emitText('AFTER_CONT')
+      h.finishActivePrompt('end_turn')
+    }
+  })
+
+  const tools = [
+    { name: 't1', description: 'T1', parameters: { type: 'object' } },
+    { name: 't2', description: 'T2', parameters: { type: 'object' } },
+    { name: 't3', description: 'T3', parameters: { type: 'object' } },
+  ]
+  const sid = 'S-SPLIT-MAXTOK'
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'split then max_tokens' }] }
+  const r1 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools, messages: [u1] }))
+  const call1 = r1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  const conv = runtime.conversations.get(sid)
+  const initialSid = conv.session.sessionId
+  warnLogs.length = 0
+
+  const m1 = [u1, { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [call1] }, { id: 'tr1', role: 'tool', toolCallId: call1.id, content: [{ type: 'text', text: 'R1' }] }]
+  const r2 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools, messages: m1 }))
+  const call2 = r2.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+
+  const m2 = [...m1, { id: 'a2', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [call2] }, { id: 'tr2', role: 'tool', toolCallId: call2.id, content: [{ type: 'text', text: 'R2' }] }]
+  const r3 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools, messages: m2 }))
+  const call3 = r3.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+
+  const m3 = [...m2, { id: 'a3', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [call3] }, { id: 'tr3', role: 'tool', toolCallId: call3.id, content: [{ type: 'text', text: 'R3' }] }]
+  const rFinal = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools, messages: m3 }))
+  assert.equal(rFinal.at(-1)?.reason.kind, 'stop')
+  assert.equal(textFromChunks(rFinal), 'Split part 1 Split part 2')
+  assert.equal(conv.liveDirty, false)
+  const cp = runtime.captureCheckpoint(sid)
+  assert.ok(cp)
+  assert.deepEqual(cp.issuedIds, [call1.id, call2.id, call3.id])
+  assert.equal(warnLogs.length, 0)
+
+  const u2 = { id: 'u2', role: 'user', content: [{ type: 'text', text: 'after split continuation' }] }
+  const rNext = await collect(
+    runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools, messages: [...m3, makeOwnAssistant('a4', rFinal), u2] }),
+  )
+  assert.equal(rNext.at(-1)?.reason.kind, 'stop')
+  assert.equal(conv.session?.sessionId, initialSid)
+  assert.equal(seenPrompts.at(-1), 'after split continuation')
+})
+
+test('DP3 E2E: error mid-split-group stays fenced at prior closed boundary while error after closing call promotes all 3 calls', async (t) => {
+  const tools = [
+    { name: 't1', description: 'T1', parameters: { type: 'object' } },
+    { name: 't2', description: 'T2', parameters: { type: 'object' } },
+    { name: 't3', description: 'T3', parameters: { type: 'object' } },
+  ]
+
+  // Sub-case A: Group 1 (c0) closes, Group 2 (c1, c2, c3) errors on c2 -> verifiedToolSnapshot stays fenced at c0.
+  {
+    const c0 = { id: 'agy-e0', name: 't1', argumentsJson: '{"i":0}' }
+    const c1 = { id: 'agy-e1', name: 't1', argumentsJson: '{"i":1}' }
+    const c2 = { id: 'agy-e2', name: 't2', argumentsJson: '{"i":2}' }
+    const c3 = { id: 'agy-e3', name: 't3', argumentsJson: '{"i":3}' }
+    let c0Idx = -1
+    const { runtime } = makeSplitProofRuntime(t, async (_promptNum, text, execId, h) => {
+      h.insertUser(execId, text)
+      h.insertPlanner(execId, { toolCalls: [c0] })
+      c0Idx = await h.runTool(execId, c0)
+      h.insertPlanner(execId, { toolCalls: [c1, c2, c3] })
+      await h.runTool(execId, c1)
+      await h.runTool(execId, c2)
+      h.insertError503(execId)
+      h.failActivePrompt503()
+    })
+    const sid = 'S-ERR-MID'
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'err mid group' }] }
+    const r0 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools, messages: [u1] }))
+    const call0 = r0.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    const conv = runtime.conversations.get(sid)
+
+    const m0 = [u1, { id: 'a0', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [call0] }, { id: 'tr0', role: 'tool', toolCallId: call0.id, content: [{ type: 'text', text: 'R0' }] }]
+    const r1 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools, messages: m0 }))
+    const call1 = r1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    assert.equal(conv.verifiedToolSnapshot?.cursors?.lastStepIdx, c0Idx)
+
+    const m1 = [...m0, { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [call1] }, { id: 'tr1', role: 'tool', toolCallId: call1.id, content: [{ type: 'text', text: 'R1' }] }]
+    const r2 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools, messages: m1 }))
+    const call2 = r2.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+
+    const m2 = [...m1, { id: 'a2', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [call2] }, { id: 'tr2', role: 'tool', toolCallId: call2.id, content: [{ type: 'text', text: 'R2' }] }]
+    await assert.rejects(
+      () => collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools, messages: m2 })),
+      (err) => err instanceof LlmError && err.kind === 'server_unavailable',
+    )
+    assert.equal(conv.verifiedToolSnapshot?.cursors?.lastStepIdx, c0Idx, 'mid-group error must stay fenced at prior closed boundary')
+    assert.deepEqual(conv.verifiedToolSnapshot?.issuedIds, [call0.id])
+  }
+
+  // Sub-case B: Error after closing call c3 promotes all 3 calls cleanly.
+  {
+    const c1 = { id: 'agy-ec1', name: 't1', argumentsJson: '{"i":1}' }
+    const c2 = { id: 'agy-ec2', name: 't2', argumentsJson: '{"i":2}' }
+    const c3 = { id: 'agy-ec3', name: 't3', argumentsJson: '{"i":3}' }
+    let c3Idx = -1
+    const { runtime } = makeSplitProofRuntime(t, async (_promptNum, text, execId, h) => {
+      h.insertUser(execId, text)
+      h.insertPlanner(execId, { toolCalls: [c1, c2, c3] })
+      await h.runTool(execId, c1)
+      await h.runTool(execId, c2)
+      c3Idx = await h.runTool(execId, c3)
+      h.insertError503(execId)
+      h.failActivePrompt503()
+    })
+    const sid = 'S-ERR-AFTER-CLOSE'
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'err after close' }] }
+    const r1 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools, messages: [u1] }))
+    const call1 = r1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    const conv = runtime.conversations.get(sid)
+
+    const m1 = [u1, { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [call1] }, { id: 'tr1', role: 'tool', toolCallId: call1.id, content: [{ type: 'text', text: 'R1' }] }]
+    const r2 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools, messages: m1 }))
+    const call2 = r2.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+
+    const m2 = [...m1, { id: 'a2', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [call2] }, { id: 'tr2', role: 'tool', toolCallId: call2.id, content: [{ type: 'text', text: 'R2' }] }]
+    const r3 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools, messages: m2 }))
+    const call3 = r3.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+
+    const m3 = [...m2, { id: 'a3', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [call3] }, { id: 'tr3', role: 'tool', toolCallId: call3.id, content: [{ type: 'text', text: 'R3' }] }]
+    await assert.rejects(
+      () => collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools, messages: m3 })),
+      (err) => err instanceof LlmError && err.kind === 'server_unavailable',
+    )
+    assert.equal(conv.verifiedToolSnapshot?.cursors?.lastStepIdx, c3Idx)
+    assert.equal(conv.verifiedToolSnapshot?.prefixKeys?.length, 7)
+    assert.deepEqual(conv.verifiedToolSnapshot?.issuedIds, [call1.id, call2.id, call3.id])
+  }
+})
+
+test('DP3 E2E: finalizeCompletedStream base DB or tools sidecar tamper fails closed, warns, sets liveDirty, and does not re-promote corrupted preSnapshot', async (t) => {
+  const tools = [
+    { name: 't1', description: 'T1', parameters: { type: 'object' } },
+    { name: 't2', description: 'T2', parameters: { type: 'object' } },
+  ]
+  const c1 = { id: 'agy-bt1', name: 't1', argumentsJson: '{"i":1}' }
+  const c2 = { id: 'agy-bt2', name: 't2', argumentsJson: '{"i":2}' }
+
+  for (const mode of ['db_tamper', 'sidecar_tamper']) {
+    const h = makeSplitProofRuntime(t, async (_promptNum, text, execId, srv) => {
+      srv.insertUser(execId, text)
+      srv.insertPlanner(execId, { toolCalls: [c1] })
+      await srv.runTool(execId, c1)
+      srv.insertPlanner(execId, { toolCalls: [c2] })
+      await srv.runTool(execId, c2)
+      srv.insertPlanner(execId, { response: 'TAMPER_CHECK_DONE' })
+      srv.emitText('TAMPER_CHECK_DONE')
+      srv.finishActivePrompt('end_turn')
+    })
+    const { runtime, home, warnLogs } = h
+
+    const sid = `S-TAMPER-${mode}`
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'two batches then tamper' }] }
+    const r1 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools, messages: [u1] }))
+    const call1 = r1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    const conv = runtime.conversations.get(sid)
+    const acpSid = conv.session.sessionId
+
+    // Deliver c1 so B1 is proven and promoted to conv.verifiedToolSnapshot while c2 parks.
+    const m1 = [u1, { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [call1] }, { id: 'tr1', role: 'tool', toolCallId: call1.id, content: [{ type: 'text', text: 'R1' }] }]
+    const r2 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools, messages: m1 }))
+    const call2 = r2.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    assert.ok(conv.verifiedToolSnapshot, `${mode}: B1 must be promoted before tampering`)
+
+    // Clear cached trajectoryState and tamper with the committed B1 base before delivering c2.
+    conv.session.trajectoryState = undefined
+    if (mode === 'db_tamper') {
+      h.db.prepare('UPDATE steps SET step_payload = ? WHERE idx = 0').run(Buffer.from('tampered-user-payload'))
+    } else {
+      assert.equal(
+        writeSessionToolsSidecar(home, acpSid, [{ name: 'tampered', description: 'T', inputSchema: { type: 'object' } }]),
+        true,
+      )
+    }
+
+    const m2 = [...m1, { id: 'a2', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [call2] }, { id: 'tr2', role: 'tool', toolCallId: call2.id, content: [{ type: 'text', text: 'R2' }] }]
+    const rFinal = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools, messages: m2 }))
+    assert.equal(rFinal.at(-1)?.reason.kind, 'stop')
+    assert.equal(conv.liveDirty, true, `${mode}: tampered base must set liveDirty`)
+    assert.equal(conv.verifiedToolSnapshot, undefined, `${mode}: invalidated preSnapshot must NOT be re-promoted`)
+    assert.equal(runtime.captureCheckpoint(sid), undefined)
+    const expectedReason = mode === 'db_tamper' ? 'base_digest_mismatch' : 'tools_sidecar_mismatch'
+    assert.ok(
+      warnLogs.some((m) => m.includes('completed_stream: path=live_dirty') && m.includes(`reason=${expectedReason}`)),
+      `${mode}: expected ${expectedReason} warn log, got: ${JSON.stringify(warnLogs)}`,
+    )
+  }
+})
+
+test('DP3 E2E: mutated tool result in SQLite emits host.log.warn with mismatch reason and fences checkpointing', async (t) => {
+  const c1 = { id: 'agy-dur1', name: 't1', argumentsJson: '{"i":1}' }
+  const { runtime, warnLogs } = makeSplitProofRuntime(t, async (_promptNum, text, execId, h) => {
+    h.insertUser(execId, text)
+    h.insertPlanner(execId, { toolCalls: [c1] })
+    // Simulate unpatched toolTimestampTool prefixing "Duration: 12s\n" before SQLite persistence.
+    await h.runTool(execId, c1, { overrideResultText: 'Duration: 12s\nREAL_OUT' })
+    h.insertPlanner(execId, { response: 'DONE_WITH_DURATION_MUTATION' })
+    h.emitText('DONE_WITH_DURATION_MUTATION')
+    h.finishActivePrompt('end_turn')
+  })
+
+  const tools = [{ name: 't1', description: 'T1', parameters: { type: 'object' } }]
+  const sid = 'S-BAD-RESULT-WARN'
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'run slow tool' }] }
+  const r1 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools, messages: [u1] }))
+  const call1 = r1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+  const conv = runtime.conversations.get(sid)
+
+  const m1 = [u1, { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [call1] }, { id: 'tr1', role: 'tool', toolCallId: call1.id, content: [{ type: 'text', text: 'REAL_OUT' }] }]
+  const rFinal = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools, messages: m1 }))
+  assert.equal(rFinal.at(-1)?.reason.kind, 'stop')
+  assert.equal(conv.liveDirty, true)
+  assert.equal(runtime.captureCheckpoint(sid), undefined)
+  assert.ok(
+    warnLogs.some((m) => m.includes('completed_stream: path=live_dirty') && m.includes('reason=missing_or_mismatched_tool_step')),
+    `expected live_dirty mismatch warn log, got: ${JSON.stringify(warnLogs)}`,
+  )
 })
