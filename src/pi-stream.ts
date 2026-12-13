@@ -206,7 +206,9 @@ const PI_KIND_MESSAGES: Partial<Record<FailureKind, string>> = {
     'Antigravity rejected empty request: no prompt content or tool continuation to send',
   invalid_image:
     'Antigravity rejected request: unsupported image or unable to process input image',
-  malformed_tool_call: 'Antigravity model generated a malformed tool call',
+  // shortcut: relies on Pi RETRYABLE_PROVIDER_ERROR_PATTERN matching "provider stopped with: malformed_response" (Pi 1.9.1/1.10.0), update if Pi adds a dedicated retryable error code.
+  malformed_tool_call:
+    'Antigravity provider stopped with: malformed_response (malformed tool call)',
 }
 
 class PayloadValidationError extends LlmError {

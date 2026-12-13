@@ -148,7 +148,10 @@ test('shipped agy-mods/*.json matches REQUIRED_DOORSTOP_MODS and mod_loader.c sc
   const files = readdirSync(modsDir)
     .filter((entry) => entry.endsWith('.json'))
     .sort()
+  assert.equal(REQUIRED_DOORSTOP_MODS.length, 22)
   assert.deepEqual(files, [...REQUIRED_DOORSTOP_MODS])
+  assert.ok(REQUIRED_DOORSTOP_MODS.includes('pre-stream-api-retry.json'))
+  assert.ok(!REQUIRED_DOORSTOP_MODS.includes('no-internal-retry.json'))
 
   const inlinePatchKeys = [
     'symbol',
@@ -266,6 +269,54 @@ test('shipped agy-mods/*.json matches REQUIRED_DOORSTOP_MODS and mod_loader.c sc
       }
     }
   }
+
+  const preStreamRetry = JSON.parse(
+    readFileSync(join(modsDir, 'pre-stream-api-retry.json'), 'utf8'),
+  )
+  assert.deepEqual(preStreamRetry.patches, [
+    {
+      symbol:
+        'google3/third_party/oneharness/internal/core/core.(*Machine).completeModelError',
+      match_mode: 'pattern',
+      pattern:
+        '4c 8b 2f 0f 1f 44 00 00 49 81 fd ff ff ff 7f 73 20 4d 8b 7c 24 20 49 83 ff 01 7e 15',
+      patch_offset: 3,
+      patch: '49 83 39 00 75 28 48 83 7c 24 70 00 7f 20',
+    },
+    {
+      symbol:
+        'google3/third_party/oneharness/internal/core/core.(*Machine).completeModelError',
+      match_mode: 'pattern',
+      pattern:
+        '49 8d 4f ff 0f 1f 84 00 00 00 00 00 49 39 cd 0f 8c ?? ?? ?? ??',
+      patch_offset: 4,
+      patch: '49 83 fd 02 73 0b 66 90',
+    },
+  ])
+
+  const noRetryNotices = JSON.parse(
+    readFileSync(join(modsDir, 'no-retry-notices.json'), 'utf8'),
+  )
+  assert.deepEqual(noRetryNotices.patches, [
+    {
+      symbol:
+        'google3/third_party/oneharness/internal/core/core.(*Machine).completeModelError',
+      match_mode: 'pattern',
+      pattern:
+        '45 31 c9 41 ba 04 00 00 00 48 8b 84 24 ?? ?? ?? ?? 48 8b 9c 24 ?? ?? ?? ?? e8 ?? ?? ?? ??',
+      patch_offset: 25,
+      patch: '90 90 90 90 90',
+    },
+    {
+      symbol:
+        'google3/third_party/oneharness/internal/core/core.(*Machine).finishModelOutput',
+      match_mode: 'pattern',
+      pattern:
+        '48 8b 50 08 48 8b 4a 48 0f b6 7a 50 8b 72 54 48 8d 44 24 48 e8 ?? ?? ?? ??',
+      patch_offset: 4,
+      patch: '31 c9 90 90',
+    },
+  ])
 })
 
 test('runtime enforces doorstop alignment when requireDoorstop is true', async () => {

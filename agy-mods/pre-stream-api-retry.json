@@ -1,0 +1,20 @@
+{
+  "name": "pre-stream-api-retry",
+  "enabled": true,
+  "patches": [
+    {
+      "symbol": "google3/third_party/oneharness/internal/core/core.(*Machine).completeModelError",
+      "match_mode": "pattern",
+      "pattern": "4c 8b 2f 0f 1f 44 00 00 49 81 fd ff ff ff 7f 73 20 4d 8b 7c 24 20 49 83 ff 01 7e 15",
+      "patch_offset": 3,
+      "patch": "49 83 39 00 75 28 48 83 7c 24 70 00 7f 20"
+    },
+    {
+      "symbol": "google3/third_party/oneharness/internal/core/core.(*Machine).completeModelError",
+      "match_mode": "pattern",
+      "pattern": "49 8d 4f ff 0f 1f 84 00 00 00 00 00 49 39 cd 0f 8c ?? ?? ?? ??",
+      "patch_offset": 4,
+      "patch": "49 83 fd 02 73 0b 66 90"
+    }
+  ]
+}

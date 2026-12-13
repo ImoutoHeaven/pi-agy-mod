@@ -646,7 +646,7 @@ export function classifyFailure(
     return {
       kind: 'malformed_tool_call',
       code: 'PROVIDER_ERROR',
-      disposition: 'permanent',
+      disposition: 'transient',
       message: 'Antigravity model generated a malformed tool call',
     }
   }
@@ -773,7 +773,7 @@ export function classifyStepErrorPayload(
     return {
       kind: 'malformed_tool_call',
       code: 'PROVIDER_ERROR',
-      disposition: 'permanent',
+      disposition: 'transient',
       message: 'Antigravity model generated a malformed tool call',
     }
   }

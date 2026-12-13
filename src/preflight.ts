@@ -565,7 +565,6 @@ export const REQUIRED_DOORSTOP_MODS = [
   'no-customization-truncation.json',
   'no-dynamic-reminders.json',
   'no-error-chunks.json',
-  'no-internal-retry.json',
   'no-lazy-mcp.json',
   'no-mcp-desc-prefix.json',
   'no-mcp-prefix.json',
@@ -577,6 +576,7 @@ export const REQUIRED_DOORSTOP_MODS = [
   'no-tool-output-truncation.json',
   'no-tool-summary.json',
   'no-tool-timestamp.json',
+  'pre-stream-api-retry.json',
 ] as const
 
 const DEFAULT_HOME_PID_OWNER = Symbol('defaultHomePidOwner')

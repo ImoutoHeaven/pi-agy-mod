@@ -1562,13 +1562,18 @@ test('worker exit excludes stderr from decision/logs and failed model switch coo
   }
 })
 
-test('streamPi enforces malformed_tool_call parity, real Pi retry/overflow=false, no tool execution or clean checkpoint', async () => {
+test('streamPi classifies malformed_tool_call as transient and Pi-retryable without overflow or tool execution', async () => {
   const bait =
     'HTTP 503 429 context_length_exceeded quota exceeded EOF retryDelay:"8s" api_key="sk-secret" 550e8400-e29b-4099-a500-446655440000'
   const raw17 =
     `agent executor error: generating and executing: A response attempt was discarded because it contained an improperly formatted function call: Malformed function call: call:default_api:redacted_tool{query:"${bait}"} Output retries exhausted after 4 attempts | Agent execution terminated due to error.`
 
   const fromSqlite = classifyStepErrorPayload(raw17, true)
+  const fromSqliteEcho = classifyStepErrorPayload(
+    'HTTP 503 service unavailable',
+    true,
+    true,
+  )
   const fromRpc = mapError(
     new JsonRpcRemoteError('session/prompt', {
       code: -32603,
@@ -1577,10 +1582,17 @@ test('streamPi enforces malformed_tool_call parity, real Pi retry/overflow=false
     { reachedModel: true },
   )
   assert.equal(fromSqlite?.kind, 'malformed_tool_call')
+  assert.equal(fromSqlite?.code, 'PROVIDER_ERROR')
+  assert.equal(fromSqlite?.disposition, 'transient')
+  assert.equal(fromSqliteEcho?.kind, 'malformed_tool_call')
+  assert.equal(fromSqliteEcho?.code, 'PROVIDER_ERROR')
+  assert.equal(fromSqliteEcho?.disposition, 'transient')
   assert.equal(fromRpc.kind, 'malformed_tool_call')
   assert.equal(fromRpc.code, 'PROVIDER_ERROR')
-  assert.equal(fromRpc.disposition, 'permanent')
+  assert.equal(fromRpc.disposition, 'transient')
 
+  const expectedPiMessage =
+    'Antigravity provider stopped with: malformed_response (malformed tool call)'
   for (const mode of ['throw', 'finish']) {
     const out = await result(
       {
@@ -1593,7 +1605,7 @@ test('streamPi enforces malformed_tool_call parity, real Pi retry/overflow=false
               failure: {
                 code: 'PROVIDER_ERROR',
                 kind: 'malformed_tool_call',
-                disposition: 'permanent',
+                disposition: 'transient',
                 message: raw17,
               },
             },
@@ -1603,31 +1615,19 @@ test('streamPi enforces malformed_tool_call parity, real Pi retry/overflow=false
       context(user('hi')),
     )
     assert.equal(out.message.stopReason, 'error', mode)
-    assert.equal(
-      out.message.errorMessage,
-      'Antigravity model generated a malformed tool call',
-      mode,
-    )
+    assert.equal(out.message.errorMessage, expectedPiMessage, mode)
     assert.doesNotMatch(
       out.message.errorMessage ?? '',
       /redacted_tool|sk-secret|550e8400|Output retries exhausted|terminated|MALFORMED_FUNCTION_CALL/i,
     )
-    assert.equal(isRetryableAssistantError(out.message), false, mode)
+    assert.equal(isRetryableAssistantError(out.message), true, mode)
     assert.equal(isContextOverflow(out.message), false, mode)
   }
 
-  // Real Pi AgentSession with retry enabled does NOT retry malformed_tool_call, executes 0 tools, and emits no clean checkpoint.
+  // Real Pi AgentSession retries malformed_tool_call up to maxRetries without executing tools or triggering compaction.
   const agentDir = mkdtempSync(join(tmpdir(), 'pi-agent-malformed-'))
-  const home = mkdtempSync(join(tmpdir(), 'pi-agy-malformed-'))
   let toolExecutions = 0
   let attempts = 0
-  const rt = new AntigravityRuntime({
-    config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false },
-    spawnAcp: spawnFakeAcp,
-    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
-    log: { info() {}, warn() {} },
-    onModelsChanged() {},
-  })
   let session
   try {
     const modelRuntime = await ModelRuntime.create({
@@ -1703,21 +1703,22 @@ test('streamPi enforces malformed_tool_call parity, real Pi retry/overflow=false
     const events = []
     session.subscribe((ev) => events.push(ev))
     await session.prompt('trigger malformed')
-    assert.equal(attempts, 1)
+    assert.equal(attempts, 3)
     assert.equal(toolExecutions, 0)
-    assert.equal(events.some((e) => e.type === 'auto_retry_start'), false)
+    const retryStarts = events.filter((e) => e.type === 'auto_retry_start')
+    assert.deepEqual(
+      retryStarts.map((e) => e.attempt),
+      [1, 2],
+    )
     assert.equal(events.some((e) => e.type === 'auto_compaction_start'), false)
-    assert.equal(rt.captureCheckpoint('missing-session'), undefined)
     const assistant = session.state.messages.filter((m) => m.role === 'assistant').at(-1)
     assert.equal(assistant?.stopReason, 'error')
-    assert.equal(assistant?.errorMessage, 'Antigravity model generated a malformed tool call')
-    assert.equal(isRetryableAssistantError(assistant), false)
+    assert.equal(assistant?.errorMessage, expectedPiMessage)
+    assert.equal(isRetryableAssistantError(assistant), true)
     assert.equal(isContextOverflow(assistant), false)
   } finally {
     await session?.dispose()
-    await rt.dispose()
     rmSync(agentDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
-    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   }
 })
 
