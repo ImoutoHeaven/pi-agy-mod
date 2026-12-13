@@ -15,10 +15,8 @@ import {
 } from '@earendil-works/pi-coding-agent'
 import extension from '../index.ts'
 import {
-  computeBranchPayloadDigest,
-  computeCheckpointProjectionDigest,
-  messagePrefixKey,
   splitSystem,
+  wireMessageKey,
 } from '../src/history.ts'
 import { requestMessages } from '../src/pi-stream.ts'
 import { AntigravityRuntime } from '../src/runtime.ts'
@@ -2215,65 +2213,34 @@ const makeAssistantMsg = (text, { stopReason = 'stop', msgProvider = provider, t
 
 function buildBranchCp(branchEntries, anchorId, acpSessionId, lastStepIdx, opts = {}) {
   const proj = buildSessionProjection(branchEntries, anchorId)
-  const confirmedOwnIndices = new Set()
   const req = []
   let seenNonSystem = false
   for (const entry of proj.entries) {
     if (entry.messages.length === 0) continue
     const converted = requestMessages(convertToLlm(entry.messages))
-    const src = entry.sourceEntry
-    const isConfirmed =
-      src.type === 'message' &&
-      src.message?.role === 'assistant' &&
-      src.message?.provider === provider &&
-      (src.message?.stopReason === 'stop' || src.message?.stopReason === 'toolUse')
     for (const m of converted) {
       if (!seenNonSystem && m.role === 'system') continue
       seenNonSystem = true
-      if (isConfirmed) confirmedOwnIndices.add(req.length)
       req.push(m)
     }
   }
-  const prefix = req.slice(0, -1)
-  const anchor = req[req.length - 1]
-  const knownIds = prefix.map((m, i) =>
-    messagePrefixKey(m, i, provider, confirmedOwnIndices.has(i)),
-  )
+  const wirePrefixKeys = req.map((m) => wireMessageKey(m, provider))
   const knownTools = opts.knownTools ?? { bash: 'd-bash' }
   const toolsDigest = opts.toolsDigest ?? digest([])
   const systemHash = opts.systemHash ?? 'hash-1'
-  const branchPayloadDigest = computeBranchPayloadDigest(
-    prefix,
-    anchor,
-    provider,
-    confirmedOwnIndices,
-  )
-  const projectionDigest = computeCheckpointProjectionDigest({
-    systemHash,
-    branchPayloadDigest,
-    toolsDigest,
-    knownTools,
-    anchorEntryId: anchorId,
-  })
   return {
-    version: 1,
+    version: 2,
     acpSessionId,
     lastStepIdx,
     lastGenMetaIdx: 1,
     lastExecMetaIdx: 0,
+    anchorEntryId: anchorId,
     systemHash,
-    knownIds,
-    issuedIds: [],
+    wirePrefixKeys,
     toolsDigest,
     knownTools,
+    trajectoryDigest: opts.trajectoryDigest ?? `sha256:v1:${'0'.repeat(64)}`,
     hasHistory: false,
-    ...(opts.legacy
-      ? {}
-      : {
-          anchorEntryId: anchorId,
-          projectionDigest,
-          trajectoryDigest: opts.trajectoryDigest ?? `sha256:v1:${'0'.repeat(64)}`,
-        }),
   }
 }
 
@@ -2312,7 +2279,8 @@ test('extension persists deduplicated checkpoints on clean settle, stages on tre
   handlers.get('agent_settled')({ aborted: false }, makeCtx('e2', branchEntries))
   assert.equal(captureCalls.length, 2)
   assert.equal(captureCalls[0][1]?.anchorEntryId, 'e2')
-  assert.equal(captureCalls[0][1]?.isCleanAssistant, true)
+  assert.equal(captureCalls[0][1]?.answerText, 'ok')
+  assert.equal(captureCalls[0][1]?.answerHasImage, false)
   assert.equal(appended.length, 1)
   assert.equal(appended[0].customType, 'pi-agy-checkpoint')
   assert.equal(appended[0].data.acpSessionId, 'acp-1')
@@ -2367,7 +2335,7 @@ test('committed branch discovery handles branch_summary siblings, all metadata t
   }
   const summaryOnA1 = { id: 'sum1', parentId: 'a1', type: 'branch_summary', timestamp: ts, fromId: 'a2', summary: 'branch sum' }
   const cm1 = { id: 'cm1', parentId: 'a1', type: 'custom_message', timestamp: ts, customType: 'note', content: 'custom note', display: true }
-  const cpCustomMsg = buildBranchCp([u1, a1], 'a1', 'acp-4', 12, { legacy: true })
+  const cpCustomMsg = buildBranchCp([u1, a1], 'a1', 'acp-4', 12)
   const cpCmEntry = {
     id: 'cp-cm',
     parentId: 'cm1',
@@ -3137,7 +3105,7 @@ test('agent_settled skipping captureCheckpoint due to trailing boundary compacti
     .result()
   assert.equal(res.stopReason, 'stop')
   assert.equal(
-    runtime.conversations.get('pi-compacted')?.lastCleanCheckpoint?.acpSessionId,
+    runtime.conversations.get('pi-compacted')?.lastCleanSnapshot?.acpSessionId,
     's-unpersisted',
   )
   assert.equal(runtime.checkpointedAcpIds.has('s-unpersisted'), false)
@@ -3318,8 +3286,10 @@ test('real SessionManager lifecycle binds anchor/projectionDigest without re-rea
   const entriesAfterT1 = sm.getEntries()
   const cp1Entries = entriesAfterT1.filter((e) => e.type === 'custom' && e.customType === 'pi-agy-checkpoint')
   assert.equal(cp1Entries.length, 1)
+  assert.equal(cp1Entries[0].data.version, 2)
   assert.equal(cp1Entries[0].data.anchorEntryId, a1Id)
-  assert.match(cp1Entries[0].data.projectionDigest ?? '', /^sha256:v1:[0-9a-f]{64}$/)
+  assert.equal(cp1Entries[0].data.wirePrefixKeys.length, 2)
+  assert.match(cp1Entries[0].data.trajectoryDigest ?? '', /^sha256:v1:[0-9a-f]{64}$/)
   assert.equal(cp1Entries[0].data.lastStepIdx, 1, 'must bind turn answer cursor, not re-read MAX=99 at settle')
 
   // Repeated agent_settled is idempotent and does not duplicate checkpoint entry.
@@ -3425,17 +3395,20 @@ test('real SessionManager lifecycle binds anchor/projectionDigest without re-rea
   assert.deepEqual(forkedRuntime.branchStates.get(sm.getSessionId())?.candidates, [])
   assert.equal(forkedRuntime.checkpointedAcpIds.has('s-real-1'), false)
 
-  // 6. agent_settled alreadyOnBranch does not substitute current anchorId onto legacy candidates (anchorEntryId === undefined).
+  // 6. Legacy v1 checkpoint entries on branch are rejected by v2 parser, and next settled turn writes a fresh v2 checkpoint.
   sm.branch(u1Id)
   await forkedHandlers.get('session_tree')({}, makeCtx())
   const legAId = sm.appendMessage(makeAssistantMsg('answer', { timestamp: 10 }))
   const legCp = {
-    ...cp1Entries[0].data,
+    version: 1,
     acpSessionId: 's-real-2',
-    anchorEntryId: undefined,
-    projectionDigest: undefined,
-    trajectoryDigest: undefined,
-    knownTools: undefined,
+    lastStepIdx: 1,
+    lastGenMetaIdx: -1,
+    lastExecMetaIdx: -1,
+    systemHash: cp1Entries[0].data.systemHash,
+    knownIds: ['legacy-u1'],
+    issuedIds: [],
+    hasHistory: false,
   }
   sm.appendCustomEntry('pi-agy-checkpoint', legCp)
   const uNewId = sm.appendMessage(makeUserMsg('new-turn', 11))
@@ -3675,7 +3648,7 @@ test('§6 real SessionManager multi-candidate fallback forks earlier valid check
   await mOcc.shutdown('quit')
   releaseLiveSession(home, s2, 'feedface00000001')
 
-  // 4. Only modifying or deleting cp2.knownTools while keeping S2.db and S2.tools.json intact -> rejects cp2, forks S1, zero session/new.
+  // 4. Tampering cp2.toolsDigest or deleting cp2.knownTools while keeping S2.db and S2.tools.json intact -> rejects cp2, forks S1, zero session/new.
   const s2DbBytes = readFileSync(join(home, 'agy', 'conversations', `${s2}.db`))
   const s2SidecarBytes = readFileSync(join(home, 'agy', 'conversations', `${s2}.tools.json`))
   const rawLines = readFileSync(sessionFile, 'utf8').trim().split('\n')
@@ -3683,10 +3656,10 @@ test('§6 real SessionManager multi-candidate fallback forks earlier valid check
   assert.ok(cp2LineIdx > 0)
   const parsedCp2Entry = JSON.parse(rawLines[cp2LineIdx])
 
-  const mutatedFile = join(sessionDir, 'tampered-knowntools.jsonl')
+  const mutatedFile = join(sessionDir, 'tampered-toolsdigest.jsonl')
   const mutatedEntry = {
     ...parsedCp2Entry,
-    data: { ...parsedCp2Entry.data, knownTools: { echo: '0'.repeat(64) } },
+    data: { ...parsedCp2Entry.data, toolsDigest: '0'.repeat(24) },
   }
   writeFileSync(
     mutatedFile,
@@ -3695,11 +3668,7 @@ test('§6 real SessionManager multi-candidate fallback forks earlier valid check
   const smMut = SessionManager.open(mutatedFile, sessionDir)
   const mMut = mountOnSm(smMut)
   await mMut.handlers.get('session_start')({ reason: 'resume' }, mMut.ctx)
-  assert.deepEqual(
-    mMut.runtime.branchStates.get(smMut.getSessionId())?.candidates.map((c) => c.acpSessionId),
-    [s1],
-  )
-  smMut.appendMessage(makeUserMsg('turn 3 mutated knowntools', 6))
+  smMut.appendMessage(makeUserMsg('turn 3 mutated toolsDigest', 6))
   const resMut = await mMut.reg
     .streamSimple(
       model,
@@ -3836,8 +3805,7 @@ test('§6 real SessionManager multi-candidate fallback forks earlier valid check
   assert.equal(mTree.trace.newCount, 1, 'compaction invalidates pre-compaction checkpoints -> single session/new')
   await mTree.shutdown('quit')
 
-  // 5b. Real Pi SessionManager legacy public v1 multi-turn checkpoint (no anchorEntryId/projectionDigest/trajectoryDigest/knownTools)
-  //     forks S2 via inspectCommittedBranch projectedStrictKeys + multi-turn verifyDurableTurnProof, and still enforces onPayload guard.
+  // 5b. Legacy v1 multi-turn checkpoint is rejected on load, while v2 multi-turn checkpoint enforces own-assistant wire matching.
   const cp1LineIdx = rawLines.findIndex((line) => line.includes(`"acpSessionId":"${s1}"`))
   assert.ok(cp1LineIdx > 0)
   const parsedCp1Entry = JSON.parse(rawLines[cp1LineIdx])
@@ -3850,8 +3818,8 @@ test('§6 real SessionManager multi-candidate fallback forks earlier valid check
       lastGenMetaIdx: parsedCp2Entry.data.lastGenMetaIdx,
       lastExecMetaIdx: parsedCp2Entry.data.lastExecMetaIdx,
       systemHash: parsedCp2Entry.data.systemHash,
-      knownIds: parsedCp2Entry.data.knownIds,
-      issuedIds: parsedCp2Entry.data.issuedIds,
+      knownIds: ['legacy-u1', 'legacy-a1', 'legacy-u2'],
+      issuedIds: [],
       toolsDigest: parsedCp2Entry.data.toolsDigest,
       hasHistory: parsedCp2Entry.data.hasHistory,
     },
@@ -3873,33 +3841,18 @@ test('§6 real SessionManager multi-candidate fallback forks earlier valid check
   const mLegV1 = mountOnSm(smLegV1)
   await mLegV1.handlers.get('session_start')({ reason: 'resume' }, mLegV1.ctx)
   assert.deepEqual(
-    mLegV1.runtime.branchStates.get(smLegV1.getSessionId())?.candidates.map((c) => c.acpSessionId),
-    [s2],
+    mLegV1.runtime.branchStates.get(smLegV1.getSessionId())?.candidates,
+    [],
+    'v1 checkpoints must be ignored on clean v2 cut',
   )
-  smLegV1.appendMessage(makeUserMsg('turn 3 legacy v1', 110))
-  const resLegV1 = await mLegV1.reg
-    .streamSimple(
-      model,
-      { messages: [sysWithEcho, ...convertToLlm(smLegV1.buildSessionContext().messages)] },
-      { sessionId: smLegV1.getSessionId() },
-    )
-    .result()
-  assert.equal(resLegV1.stopReason, 'stop')
-  assert.equal(mLegV1.trace.newCount, 0, 'real Pi legacy public v1 multi-turn must fork S2 with 0 session/new')
-  assert.deepEqual(mLegV1.trace.forks, [s2])
-  const legV1Prompt = promptText(mLegV1.trace.prompts[0])
-  assert.equal(legV1Prompt.includes('turn 1'), false)
-  assert.equal(legV1Prompt.includes('turn 2'), false)
-  assert.equal(legV1Prompt.includes('<conversation_history>'), false)
-  assert.equal(legV1Prompt.includes('turn 3 legacy v1'), true)
   await mLegV1.shutdown('quit')
 
-  // onPayload mutation of first answer vs committed projectedStrictKeys must still be rejected (no guard bypass).
-  const smLegGuard = SessionManager.open(legacyMultiFile, sessionDir)
-  const mLegGuard = mountOnSm(smLegGuard)
-  await mLegGuard.handlers.get('session_start')({ reason: 'resume' }, mLegGuard.ctx)
-  smLegGuard.appendMessage(makeUserMsg('turn 3 legacy guard', 111))
-  const llmMsgs = convertToLlm(smLegGuard.buildSessionContext().messages)
+  // Mutating own-provider assistant text (a1) in outbound request must reject v2 checkpoint fork and rebuild via session/new.
+  const smV2Guard = SessionManager.open(sessionFile, sessionDir)
+  const mV2Guard = mountOnSm(smV2Guard)
+  await mV2Guard.handlers.get('session_start')({ reason: 'resume' }, mV2Guard.ctx)
+  smV2Guard.appendMessage(makeUserMsg('turn 3 v2 guard', 111))
+  const llmMsgs = convertToLlm(smV2Guard.buildSessionContext().messages)
   const firstAssistantIdx = llmMsgs.findIndex((m) => m.role === 'assistant')
   assert.ok(firstAssistantIdx > 0)
   const mutatedLlmMsgs = llmMsgs.map((m, idx) =>
@@ -3907,17 +3860,17 @@ test('§6 real SessionManager multi-candidate fallback forks earlier valid check
       ? { ...m, content: [{ type: 'text', text: 'onPayload-tampered a1' }] }
       : m,
   )
-  const resLegGuard = await mLegGuard.reg
+  const resV2Guard = await mV2Guard.reg
     .streamSimple(
       model,
       { messages: [sysWithEcho, ...mutatedLlmMsgs] },
-      { sessionId: smLegGuard.getSessionId() },
+      { sessionId: smV2Guard.getSessionId() },
     )
     .result()
-  assert.equal(resLegGuard.stopReason, 'stop')
-  assert.equal(mLegGuard.trace.forks.length, 0, 'onPayload mutation on a1 must not bypass projectedStrictKeys guard')
-  assert.equal(mLegGuard.trace.newCount, 1)
-  await mLegGuard.shutdown('quit')
+  assert.equal(resV2Guard.stopReason, 'stop')
+  assert.equal(mV2Guard.trace.forks.length, 0, 'mutated own-assistant text must reject v2 fork')
+  assert.equal(mV2Guard.trace.newCount, 1)
+  await mV2Guard.shutdown('quit')
 
   // 6. Latest cp2 (S2) DB corrupt on disk -> falls back to earlier cp1 (S1) via fork, zero session/new.
   const s2DbPath = join(home, 'agy', 'conversations', `${s2}.db`)
@@ -4141,7 +4094,7 @@ test('#367.9: appendEntry failure leaves markers and tool proof intact for retry
         .result()
       assert.equal(r2.stopReason, 'stop')
       h.sm.appendMessage(r2)
-      const cleanSid = h.runtime.conversations.get(h.piSid)?.lastCleanCheckpoint?.acpSessionId
+      const cleanSid = h.runtime.conversations.get(h.piSid)?.lastCleanSnapshot?.acpSessionId
       assert.ok(cleanSid)
       assert.notEqual(cleanSid, toolSid)
 
@@ -4308,7 +4261,7 @@ test('#367.9: appendEntry failure leaves markers and tool proof intact for retry
         .result()
       assert.equal(r2.stopReason, 'stop')
       h.sm.appendMessage(r2)
-      const cleanSid = h.runtime.conversations.get(h.piSid)?.lastCleanCheckpoint?.acpSessionId
+      const cleanSid = h.runtime.conversations.get(h.piSid)?.lastCleanSnapshot?.acpSessionId
       assert.ok(cleanSid)
 
       const { inspectCommittedBranch } = await import('../src/branch.ts')

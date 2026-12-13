@@ -615,7 +615,7 @@ export default function (
               checkpointDedupKey(existing, existing.anchorEntryId) ===
                 checkpointDedupKey(cp, anchorId),
           )
-          const marker = `${cp.acpSessionId}:${cp.lastStepIdx}:${cp.lastGenMetaIdx}:${cp.lastExecMetaIdx}:${cp.anchorEntryId ?? ''}`
+          const marker = checkpointDedupKey(cp, anchorId)
           if (alreadyOnBranch || lastPersistedCheckpoint.get(sid) === marker) {
             capturedClean = true
             lastPersistedCheckpoint.set(sid, marker)

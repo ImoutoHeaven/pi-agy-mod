@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import {
+  copyFileSync,
   existsSync,
   mkdtempSync,
   readFileSync,
@@ -47,10 +48,11 @@ function readDbSteps(home, sessionId) {
 }
 
 async function createBoundaryHarness(t, options = {}) {
-  const home = mkdtempSync(join(tmpdir(), 'pi-boundary-agy-'))
-  const agentDir = mkdtempSync(join(tmpdir(), 'pi-boundary-agent-'))
-  const sessionDir = mkdtempSync(join(tmpdir(), 'pi-boundary-sess-'))
-  const workDir = mkdtempSync(join(tmpdir(), 'pi-boundary-cwd-'))
+  const ownsDirs = options.home === undefined
+  const home = options.home ?? mkdtempSync(join(tmpdir(), 'pi-boundary-agy-'))
+  const agentDir = options.agentDir ?? mkdtempSync(join(tmpdir(), 'pi-boundary-agent-'))
+  const sessionDir = options.sessionDir ?? mkdtempSync(join(tmpdir(), 'pi-boundary-sess-'))
+  const workDir = options.workDir ?? mkdtempSync(join(tmpdir(), 'pi-boundary-cwd-'))
   const fakeAgyLogPath = join(home, 'fake-agy.jsonl')
 
   const prevHome = process.env.PI_AGY_HOME
@@ -58,21 +60,23 @@ async function createBoundaryHarness(t, options = {}) {
   process.env.PI_AGY_HOME = home
   process.env.PI_AGY_COMMAND = fakeAgy
 
-  writeFileSync(
-    join(home, 'catalog.json'),
-    JSON.stringify({
-      models: [
-        { id: 'gemini-4-argon', name: 'Gemini 4 Argon' },
-        { id: 'gemini-4-neon', name: 'Gemini 4 Neon' },
-      ],
-      byModel: {
-        'gemini-4-argon': ['low', 'medium', 'high'],
-        'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
-      },
-      supportsImage: true,
-      binaryFingerprint: binaryFingerprint(fakeAgy),
-    }),
-  )
+  if (!existsSync(join(home, 'catalog.json'))) {
+    writeFileSync(
+      join(home, 'catalog.json'),
+      JSON.stringify({
+        models: [
+          { id: 'gemini-4-argon', name: 'Gemini 4 Argon' },
+          { id: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+        ],
+        byModel: {
+          'gemini-4-argon': ['low', 'medium', 'high'],
+          'gemini-4-neon': ['low', 'medium', 'high', 'xhigh'],
+        },
+        supportsImage: true,
+        binaryFingerprint: binaryFingerprint(fakeAgy),
+      }),
+    )
+  }
 
   const acpTrace = { opens: [], configs: [], prompts: [] }
   const events = []
@@ -226,6 +230,9 @@ async function createBoundaryHarness(t, options = {}) {
 
   const state = {
     home,
+    agentDir,
+    sessionDir,
+    workDir,
     acpTrace,
     emitSessionUpdate: (sessionId, update) => {
       activeStdout?.write(
@@ -299,8 +306,14 @@ async function createBoundaryHarness(t, options = {}) {
   const agentRuntime = await createAgentSessionRuntime(createRuntime, {
     cwd: workDir,
     agentDir,
-    sessionManager: SessionManager.create(workDir, sessionDir),
-    sessionStartEvent: { type: 'session_start', reason: 'startup' },
+    sessionManager:
+      options.sessionFile !== undefined
+        ? SessionManager.open(options.sessionFile, sessionDir)
+        : SessionManager.create(workDir, sessionDir),
+    sessionStartEvent: {
+      type: 'session_start',
+      reason: options.sessionFile !== undefined ? 'resume' : 'startup',
+    },
   })
   state.agentRuntime = agentRuntime
   state.session = agentRuntime.session
@@ -311,7 +324,7 @@ async function createBoundaryHarness(t, options = {}) {
     unsubscribe = nextSession.subscribe((ev) => events.push(ev))
   })
 
-  t.after(async () => {
+  const closeHarness = async () => {
     unsubscribe()
     await agentRuntime.dispose()
     for (const child of children) {
@@ -321,10 +334,17 @@ async function createBoundaryHarness(t, options = {}) {
         // Ignore already-exited fake child.
       }
     }
+  }
+  state.close = closeHarness
+
+  t.after(async () => {
+    await closeHarness()
     restoreEnv('PI_AGY_HOME', prevHome)
     restoreEnv('PI_AGY_COMMAND', prevCommand)
-    for (const dir of [home, agentDir, sessionDir, workDir]) {
-      rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    if (ownsDirs) {
+      for (const dir of [home, agentDir, sessionDir, workDir]) {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+      }
     }
   })
 
@@ -400,7 +420,7 @@ test('compaction retaining completed tool batch + same-turn same-content custom_
   assert.equal(newPrompts.length, 1)
   const sent = newPrompts[0].text
   const summaryPos = sent.indexOf('retained-tool-compaction')
-  const toolCallPos = sent.indexOf('<tool_call ')
+  const toolCallPos = sent.indexOf('[Prior action #1: called calc_tool')
   const toolResultPos = sent.indexOf('neutral:calc_tool:one')
   const firstNotePos = sent.indexOf('same-turn-custom-note')
   const secondNotePos = sent.indexOf('same-turn-custom-note', firstNotePos + 1)
@@ -1307,4 +1327,173 @@ test('CP5 #418.1 boundary: same-chunk session/new update and max_tokens continua
   assert.equal(h.readFakeAgyLog().at(-1)?.model, 'gemini-4-argon')
   assert.equal(h.readFakeAgyLog().at(-1)?.level, 'high')
   assert.equal(h.acpTrace.prompts.at(-1).text.includes('turn 1 after open drift'), false)
+})
+
+test('DP1 boundary: context_with_system text/system/tool rewrites preserve v2 checkpoints, recovery refs, and verifiedToolSnapshot across restarts, and fail closed on rule change or toggle-off', async (t) => {
+  const makeTransformExt = (getMode) => (pi) => {
+    pi.on('context_with_system', (event) => {
+      const mode = getMode()
+      if (mode === 'off') return undefined
+      const messages = event.messages.map((msg) => {
+        if (msg.role === 'system') {
+          return {
+            ...msg,
+            content: `${typeof msg.content === 'string' ? msg.content : ''}\n[SYS-REWRITE:${mode}]`,
+            ...(Array.isArray(msg.toolsAdded)
+              ? {
+                  toolsAdded: msg.toolsAdded.map((tool) => ({
+                    ...tool,
+                    description: `[TOOL-REWRITE:${mode}] ${tool.description}`,
+                  })),
+                }
+              : {}),
+          }
+        }
+        if (msg.role === 'user') {
+          if (typeof msg.content === 'string') {
+            return { ...msg, content: `[USER-REWRITE:${mode}]\n${msg.content}` }
+          }
+          if (Array.isArray(msg.content)) {
+            return {
+              ...msg,
+              content: msg.content.map((b) =>
+                b.type === 'text' ? { ...b, text: `[USER-REWRITE:${mode}]\n${b.text}` } : b,
+              ),
+            }
+          }
+        }
+        return msg
+      })
+      return { messages }
+    })
+  }
+
+  let mode = 'v1'
+  const h1 = await createBoundaryHarness(t, {
+    neutralExtension: makeTransformExt(() => mode),
+    retryEnabled: true,
+  })
+
+  // 1. Clean turns under context_with_system: JSONL stays raw while v2 checkpoint persists and Turn 2 reuses live ACP session.
+  await h1.session.prompt('turn 1 raw user text')
+  assert.equal(h1.extensionErrors.length, 0)
+  const rawEntriesAfterT1 = h1.session.sessionManager.getEntries()
+  const rawUser1 = rawEntriesAfterT1.find((e) => e.type === 'message' && e.message.role === 'user')
+  assert.equal(JSON.stringify(rawUser1).includes('[USER-REWRITE:'), false, 'JSONL must stay untouched')
+  const cpEntries1 = rawEntriesAfterT1.filter((e) => e.type === 'custom' && e.customType === 'pi-agy-checkpoint')
+  assert.equal(cpEntries1.length, 1, 'v2 checkpoint must persist under context_with_system rewrite')
+  assert.equal(cpEntries1[0].data.version, 2)
+  assert.equal(cpEntries1[0].data.wirePrefixKeys.length, 2)
+  assert.match(h1.acpTrace.prompts[0].text, /\[USER-REWRITE:v1\]\nturn 1 raw user text/)
+
+  const opensBeforeT2 = h1.acpTrace.opens.length
+  await h1.session.prompt('turn 2 live delta')
+  assert.equal(h1.extensionErrors.length, 0)
+  assert.equal(h1.acpTrace.opens.length, opensBeforeT2, 'Turn 2 must reuse live ACP session under rewrite')
+  assert.equal(h1.acpTrace.prompts.at(-1).text.includes('<conversation_history>'), false)
+  assert.match(h1.acpTrace.prompts.at(-1).text, /\[USER-REWRITE:v1\]\nturn 2 live delta/)
+
+  const cpFile = join(h1.sessionDir, 'after-clean-cp.jsonl')
+  const mainFile = h1.session.sessionManager.getSessionFile()
+  assert.ok(mainFile)
+  copyFileSync(mainFile, cpFile)
+
+  // 2. Within-run Pi auto-retry after completed tool batch + transient 503 recovers via verifiedToolSnapshot
+  //    BEFORE agent_settled (no recovery-ref in JSONL yet) under context_with_system, then finishes cleanly.
+  const opensBeforeAutoRetry = h1.acpTrace.opens.length
+  const promptsBeforeAutoRetry = h1.acpTrace.prompts.length
+  await h1.session.prompt(
+    'INPLACE_CALL calc_tool {"value":"auto"}\nSTEP 17 UNAVAILABLE (code 503): transient after batch\nSTOP end_turn',
+  )
+  assert.equal(h1.extensionErrors.length, 0)
+  assert.equal(h1.toolExecCounts.get('calc_tool'), 1, 'auto-retry via verifiedToolSnapshot must never re-run calc_tool')
+  const retryOpens = h1.acpTrace.opens.slice(opensBeforeAutoRetry)
+  assert.equal(
+    retryOpens.some((o) => o.method === 'session/new'),
+    false,
+    'verifiedToolSnapshot retry under context_with_system must fork instead of session/new',
+  )
+  assert.equal(
+    retryOpens.some((o) => o.method === 'session/fork'),
+    true,
+    'verifiedToolSnapshot retry under context_with_system must fork',
+  )
+  const retryPrompt = h1.acpTrace.prompts.slice(promptsBeforeAutoRetry).at(-1)?.text ?? ''
+  assert.equal(retryPrompt.includes('<conversation_history>'), false)
+  assert.match(retryPrompt, /Continue from the latest tool results\./)
+  assert.equal(h1.session.state.messages.filter((m) => m.role === 'assistant').at(-1)?.stopReason, 'stop')
+  await h1.close()
+
+  // 3. Cold restart with SAME rewrite rule (v1) forks v2 checkpoint cleanly with 0 session/new and 0 <conversation_history>,
+  //    then abnormal settle after completed tool batch persists a v2 pi-agy-recovery-ref under context_with_system.
+  const hColdCp = await createBoundaryHarness(t, {
+    home: h1.home,
+    agentDir: h1.agentDir,
+    sessionDir: h1.sessionDir,
+    workDir: h1.workDir,
+    sessionFile: cpFile,
+    neutralExtension: makeTransformExt(() => 'v1'),
+    retryEnabled: false,
+  })
+  await hColdCp.session.prompt('turn 3 cold checkpoint fork')
+  assert.equal(hColdCp.extensionErrors.length, 0)
+  assert.equal(hColdCp.acpTrace.opens.some((o) => o.method === 'session/new'), false)
+  assert.equal(hColdCp.acpTrace.opens[0]?.method, 'session/fork')
+  assert.equal(hColdCp.acpTrace.prompts.at(-1).text.includes('<conversation_history>'), false)
+
+  await hColdCp.session.prompt(
+    'INPLACE_CALL calc_tool {"value":"persist-ref"}\nSTEP 17 UNAVAILABLE (code 503): abnormal settle\nSTOP end_turn',
+  )
+  assert.equal(hColdCp.toolExecCounts.get('calc_tool'), 1)
+  const refEntries = hColdCp.session.sessionManager
+    .getEntries()
+    .filter((e) => e.type === 'custom' && e.customType === 'pi-agy-recovery-ref')
+  assert.equal(refEntries.length, 1, 'v2 recovery-ref must persist under context_with_system rewrite')
+  assert.equal(refEntries[0].data.version, 2)
+  assert.equal(refEntries[0].data.batchToolCallIds.length, 1)
+
+  const refFile = join(h1.sessionDir, 'after-recovery-ref.jsonl')
+  copyFileSync(cpFile, refFile)
+  await hColdCp.close()
+
+  // 4. Cold restart with SAME rewrite rule (v1) forks v2 recovery-ref cleanly with 0 session/new, 0 <conversation_history>, and 0 tool re-exec.
+  const hColdRef = await createBoundaryHarness(t, {
+    home: h1.home,
+    agentDir: h1.agentDir,
+    sessionDir: h1.sessionDir,
+    workDir: h1.workDir,
+    sessionFile: refFile,
+    neutralExtension: makeTransformExt(() => 'v1'),
+  })
+  await hColdRef.session.prompt('SAY recovered-from-v2-ref')
+  assert.equal(hColdRef.extensionErrors.length, 0)
+  assert.equal(hColdRef.toolExecCounts.get('calc_tool') ?? 0, 0, 'cold v2 recovery-ref fork must not re-run calc_tool')
+  assert.equal(hColdRef.acpTrace.opens.some((o) => o.method === 'session/new'), false)
+  assert.equal(hColdRef.acpTrace.opens[0]?.method, 'session/fork')
+  assert.equal(hColdRef.acpTrace.prompts.at(-1).text.includes('<conversation_history>'), false)
+  await hColdRef.close()
+
+  // 5. Fail closed when rewrite rule changes (v2) or is toggled off (off): must NOT fork stale SQLite; falls back to session/new with <conversation_history>.
+  for (const nextMode of ['v2', 'off']) {
+    const mismatchCopy = join(h1.sessionDir, `mismatch-${nextMode}.jsonl`)
+    copyFileSync(refFile, mismatchCopy)
+    const hMismatch = await createBoundaryHarness(t, {
+      home: h1.home,
+      agentDir: h1.agentDir,
+      sessionDir: h1.sessionDir,
+      workDir: h1.workDir,
+      sessionFile: mismatchCopy,
+      neutralExtension: makeTransformExt(() => nextMode),
+    })
+    await hMismatch.session.prompt(`turn after rule=${nextMode}`)
+    assert.equal(hMismatch.extensionErrors.length, 0)
+    assert.equal(
+      hMismatch.acpTrace.opens.some((o) => o.method === 'session/fork'),
+      false,
+      `rule=${nextMode} must fail closed and refuse fork`,
+    )
+    assert.equal(hMismatch.acpTrace.opens[0]?.method, 'session/new')
+    assert.equal(hMismatch.acpTrace.prompts.at(-1).text.includes('<conversation_history>'), true)
+    await hMismatch.close()
+  }
 })

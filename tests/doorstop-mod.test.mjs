@@ -572,7 +572,8 @@ test('bridgeSystemPrompt and MCP descriptors neutralize Pi wording and gate <con
   ])
     .map((b) => (b.type === 'text' ? b.text : ''))
     .join('')
-  assert.ok(transcript.includes('name="read_file"'))
+  assert.ok(transcript.includes('[Prior action #1: called read_file with no arguments]'))
+  assert.ok(!transcript.includes('<tool_call'))
   assert.ok(!transcript.includes('mcp_host_'))
 
   const meta = structuredToolMeta({

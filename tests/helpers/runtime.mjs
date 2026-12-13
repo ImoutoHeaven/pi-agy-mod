@@ -3,11 +3,6 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DEFAULT_CONFIG } from '../../src/config.ts'
-import {
-  computeBranchPayloadDigest,
-  messagePrefixKey,
-  prefixContentKey,
-} from '../../src/history.ts'
 import { AntigravityRuntime } from '../../src/runtime.ts'
 import { addCleanup, makeTempDir } from './temp.mjs'
 
@@ -107,70 +102,25 @@ export function readJsonlLog(logFile) {
     .map((l) => JSON.parse(l))
 }
 
-export function syncProjectedStrictKeys(runtime, sessionId, messages, candidates) {
-  const existing = runtime.branchStates.get(sessionId)
-  const provider = 'antigravity-acp'
-  runtime.syncBranchState(sessionId, {
-    sessionId,
-    leafId: existing?.leafId ?? null,
-    branchEntryIds: existing?.branchEntryIds ?? [],
-    ...(existing?.compactionId !== undefined ? { compactionId: existing.compactionId } : {}),
-    committedToolCallIds: existing?.committedToolCallIds ?? new Set(),
-    completedToolCallIds: existing?.completedToolCallIds ?? new Set(),
-    pendingToolCallIds: existing?.pendingToolCallIds ?? new Set(),
-    projectedToolCallIds: existing?.projectedToolCallIds ?? new Set(),
-    projectedToolResultIds: existing?.projectedToolResultIds ?? new Set(),
-    projectedStrictKeys: messages.map((m) => prefixContentKey(m, provider, 'strict')),
-    candidates: candidates ?? existing?.candidates ?? [],
-  })
-}
-
-export function stageAnchoredCheckpoint(runtime, sessionId, cp, committedMessages) {
-  runtime.stageCheckpoint(sessionId, cp)
-  if (committedMessages !== undefined) {
-    syncProjectedStrictKeys(runtime, sessionId, committedMessages)
-  }
-}
-
 export function captureAnchoredCheckpoint(
   runtime,
   sessionId,
-  prefixMessages,
   anchorId,
   anchorMsg,
   opts = {},
 ) {
-  const provider = 'antigravity-acp'
-  const confirmedOwn = new Set()
-  const prefixIds = prefixMessages.map((m, i) => {
-    const isOwn =
-      m.role === 'assistant' &&
-      m.source?.kind === 'model' &&
-      m.source?.provider === provider
-    if (isOwn) confirmedOwn.add(i)
-    return messagePrefixKey(m, i, provider, isOwn)
-  })
-  const branchPayloadDigest = computeBranchPayloadDigest(
-    prefixMessages,
-    anchorMsg,
-    provider,
-    confirmedOwn,
-  )
+  const answerText = anchorMsg.content
+    .filter((b) => b.type === 'text')
+    .map((b) => b.text)
+    .join('')
   const cp = runtime.captureCheckpoint(sessionId, {
     anchorEntryId: anchorId,
     leafId: opts.leafId ?? anchorId,
-    prefixIds,
-    branchPayloadDigest,
-    isCleanAssistant: true,
-    anchorText: anchorMsg.content
-      .filter((b) => b.type === 'text')
-      .map((b) => b.text)
-      .join('')
-      .trim(),
-    anchorHasImage: anchorMsg.content.some((b) => b.type === 'image'),
+    answerText,
+    answerHasImage: anchorMsg.content.some((b) => b.type === 'image'),
   })
-  if (cp !== undefined && runtime.branchStates.has(sessionId)) {
-    syncProjectedStrictKeys(runtime, sessionId, [...prefixMessages, anchorMsg])
+  if (cp !== undefined && opts.confirm !== false) {
+    runtime.confirmCheckpointPublished(sessionId, cp)
   }
   return cp
 }

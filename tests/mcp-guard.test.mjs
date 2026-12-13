@@ -1025,5 +1025,7 @@ test('a persistent toolUse observer can capture the preceding tool group before 
   assert.deepEqual(executed.map(({ params }) => params.value), ['one', 'two'])
   assert.equal(refs.length, 2)
   assert.equal(refs[0], undefined)
-  assert.equal(refs[1]?.coveredCount, 3, 'first user, tool call and result are recoverable at the second finish')
+  assert.equal(refs[1]?.version, 2)
+  assert.equal(refs[1]?.wirePrefixKeys.length, 3, 'first user, tool call and result are recoverable at the second finish')
+  assert.equal(refs[1]?.batchToolCallIds.length, 1)
 })

@@ -376,8 +376,9 @@ test('two completed tools then 17+error abnormal settle issues idempotent pi-agy
   assert.equal(toolResults.length, 2)
   assert.equal(ref.piSessionId, sm1.getSessionId())
   assert.equal(ref.anchorEntryId, toolResults[1].id)
-  assert.equal(ref.coveredCount, 4, '[u1, a1(2 calls), tr_a, tr_b]')
-  assert.equal(ref.knownIds.length, 4)
+  assert.equal(ref.version, 2)
+  assert.equal(ref.wirePrefixKeys.length, 4, '[u1, a1(2 calls), tr_a, tr_b]')
+  assert.equal(ref.batchToolCallIds.length, 2)
   assert.equal(ref.compactionId, undefined)
   assert.ok(ref.lastStepIdx >= 0)
 
@@ -516,12 +517,7 @@ test('changed paths, compaction, prefix edit, cross-session fork, onPayload muta
     },
     {
       systemHash: validRef.systemHash,
-      checkpointKnownIds: validRef.knownIds,
-      requireAdjacentAssistant: false,
-      projectionDigest: validRef.projectionDigest,
-      anchorEntryId: validRef.anchorEntryId,
-      toolsDigest: validRef.toolsDigest,
-      knownTools: validRef.knownTools,
+      wirePrefixKeys: validRef.wirePrefixKeys,
       checkpointHasHistory: validRef.hasHistory,
     },
   )
@@ -529,7 +525,7 @@ test('changed paths, compaction, prefix edit, cross-session fork, onPayload muta
   assert.equal(emptyTailMatch, undefined)
 
   // Match against exact projected covered messages yields RETRY_TOOL_CONTINUATION_PROMPT,
-  // while an onPayload edit to either user text or assistant text/thinking is strictly rejected.
+  // while an onPayload edit to either user text or assistant visible text is rejected.
   const projectedMsgs = splitSystem({
     model: 'gemini-4-argon',
     tools: [],
@@ -543,12 +539,7 @@ test('changed paths, compaction, prefix edit, cross-session fork, onPayload muta
   }).messages.slice(0, 3)
   const refCandidate = {
     systemHash: validRef.systemHash,
-    checkpointKnownIds: validRef.knownIds,
-    requireAdjacentAssistant: false,
-    projectionDigest: validRef.projectionDigest,
-    anchorEntryId: validRef.anchorEntryId,
-    toolsDigest: validRef.toolsDigest,
-    knownTools: validRef.knownTools,
+    wirePrefixKeys: validRef.wirePrefixKeys,
     checkpointHasHistory: validRef.hasHistory,
   }
   const exactToolMatch = matchPrefixAndProjectTail(
@@ -597,6 +588,8 @@ test('changed paths, compaction, prefix edit, cross-session fork, onPayload muta
   assert.equal(parseSessionRecoveryRef({ ...baseData, pendingAnswer: { text: 'x', provider: PROVIDER } }), undefined)
   assert.equal(parseSessionRecoveryRef({ ...baseData, effort: 'bogus' }), undefined)
   assert.equal(parseSessionRecoveryRef({ ...baseData, coveredCount: 99 }), undefined)
+  assert.equal(parseSessionRecoveryRef({ ...baseData, wirePrefixKeys: ['only-one'] }), undefined)
+  assert.equal(parseSessionRecoveryRef({ ...baseData, batchToolCallIds: [] }), undefined)
 
   const cloneFile = (tag) => {
     const copyPath = join(h.sessionDir, `copy-${tag}.jsonl`)
@@ -873,7 +866,7 @@ test('sequential batches promote prior proven batch across worker death, advance
   const parsedSeqRef = parseSessionRecoveryRef(refsSeq[0].data)
   assert.ok(parsedSeqRef)
   assert.equal(parsedSeqRef.anchorEntryId, trSeq[0].id)
-  assert.equal(parsedSeqRef.coveredCount, 3)
+  assert.equal(parsedSeqRef.wirePrefixKeys.length, 3)
 
   const sidSeq = hSeqDeath.acpTrace.opens[0].sessionId
   assert.equal(
@@ -934,7 +927,7 @@ test('sequential batches promote prior proven batch across worker death, advance
   const parsedAdvRef = parseSessionRecoveryRef(refsAdv[0].data)
   assert.ok(parsedAdvRef)
   assert.equal(parsedAdvRef.anchorEntryId, trAdv[1].id)
-  assert.equal(parsedAdvRef.coveredCount, 5)
+  assert.equal(parsedAdvRef.wirePrefixKeys.length, 5)
   const sidAdv = hSeqAdv.acpTrace.opens[0].sessionId
   const advFile = smAdv.getSessionFile()
   assert.ok(advFile)
@@ -992,18 +985,23 @@ test('sequential batches promote prior proven batch across worker death, advance
   const parsedGapMid = parseSessionRecoveryRef(refsGapMid[0].data)
   assert.ok(parsedGapMid)
   assert.equal(parsedGapMid.anchorEntryId, trGapMid[0].id)
-  assert.equal(parsedGapMid.coveredCount, 3)
+  assert.equal(parsedGapMid.wirePrefixKeys.length, 3)
 
-  // Shared readonly prefixIds across all toolAnchors avoids O(N^2) slices per anchor.
+  // Tool anchors are ordered newest-first by branch position with exact batchToolCallIds.
   const gapMidInsp = inspectCommittedBranch(smGapMid, PROVIDER)
   assert.equal(gapMidInsp.toolAnchors.length, 3)
-  assert.equal(gapMidInsp.toolAnchors[0].prefixIds, gapMidInsp.toolAnchors[1].prefixIds)
-  assert.equal(gapMidInsp.toolAnchors[1].prefixIds, gapMidInsp.toolAnchors[2].prefixIds)
   assert.deepEqual(
-    gapMidInsp.toolAnchors.map((a) => a.coveredCount),
-    [7, 5, 3],
+    gapMidInsp.toolAnchors.map((a) => a.anchorEntryId),
+    [trGapMid[2].id, trGapMid[1].id, trGapMid[0].id],
   )
-  assert.equal(gapMidInsp.toolAnchors[2].prefixIds.length, 8)
+  assert.deepEqual(
+    gapMidInsp.toolAnchors.map((a) => a.batchToolCallIds),
+    [
+      [trGapMid[2].message.toolCallId],
+      [trGapMid[1].message.toolCallId],
+      [trGapMid[0].message.toolCallId],
+    ],
+  )
 
   // 4. Guard no persistence after leading gap: batch 1 unproven (missing 132 DONE), batch 2 proven -> zero refs written.
   const hGapLead = await createRecoveryHarness(t, {
@@ -1139,29 +1137,31 @@ test('captureRecoveryRef skips larger invalid, unverified v1, externally claimed
   const baseValidRef = rt.captureRecoveryRef(piSid3, insp3)
   assert.ok(baseValidRef)
 
-  // 1. Larger old-v1 checkpoint missing trajectoryDigest/knownTools/projectionDigest must be skipped.
-  const largerOldV1 = {
-    version: 1,
+  // 1. Larger checkpoint with tampered trajectoryDigest must be skipped.
+  const largerInvalidDigest = {
+    version: 2,
     acpSessionId: baseValidRef.acpSessionId,
     lastStepIdx: baseValidRef.lastStepIdx,
     lastGenMetaIdx: baseValidRef.lastGenMetaIdx,
     lastExecMetaIdx: baseValidRef.lastExecMetaIdx,
+    anchorEntryId: baseValidRef.anchorEntryId,
     systemHash: baseValidRef.systemHash,
-    knownIds: [...baseValidRef.knownIds, 'extra-msg'],
-    issuedIds: [],
+    wirePrefixKeys: [...baseValidRef.wirePrefixKeys, 'own:extra-msg'],
+    toolsDigest: baseValidRef.toolsDigest,
+    knownTools: baseValidRef.knownTools,
+    trajectoryDigest: 'v4:0000000000000000000000000000000000000000000000000000000000000000',
     hasHistory: baseValidRef.hasHistory,
   }
   assert.ok(
-    rt.captureRecoveryRef(piSid3, { ...insp3, candidates: [largerOldV1] }),
-    'larger unverified v1 candidate must not suppress captureRecoveryRef',
+    rt.captureRecoveryRef(piSid3, { ...insp3, candidates: [largerInvalidDigest] }),
+    'larger candidate with mismatched trajectoryDigest must not suppress captureRecoveryRef',
   )
 
   // 2. Larger candidate with lastStepIdx === -1 must be skipped.
   const negStepCand = {
     ...baseValidRef,
     lastStepIdx: -1,
-    coveredCount: baseValidRef.coveredCount + 2,
-    knownIds: [...baseValidRef.knownIds, 'a', 'b'],
+    wirePrefixKeys: [...baseValidRef.wirePrefixKeys, 'msg:a', 'msg:b'],
   }
   assert.ok(
     rt.captureRecoveryRef(piSid3, { ...insp3, recoveryRefs: [negStepCand] }),
@@ -1209,14 +1209,48 @@ test('captureRecoveryRef skips larger invalid, unverified v1, externally claimed
   const largerClaimed = {
     ...baseValidRef,
     acpSessionId: otherClaimedSid,
-    coveredCount: baseValidRef.coveredCount + 1,
-    knownIds: [...baseValidRef.knownIds, 'extra'],
+    wirePrefixKeys: [...baseValidRef.wirePrefixKeys, 'msg:extra'],
   }
   assert.ok(
     rt.captureRecoveryRef(piSid3, { ...insp3, recoveryRefs: [largerClaimed] }),
     'externally claimed candidate must not suppress captureRecoveryRef',
   )
   rmSync(otherLiveMarker, { force: true })
+
+  // 4b. Usable checkpoint with higher coverage and same systemHash but divergent wirePrefixKeys
+  //     (e.g. under a message-condensing context_with_system transform) must NOT suppress captureRecoveryRef,
+  //     while a matching-prefix higher-coverage usable checkpoint does suppress it.
+  const largerDivergentPrefix = {
+    version: 2,
+    acpSessionId: baseValidRef.acpSessionId,
+    lastStepIdx: baseValidRef.lastStepIdx,
+    lastGenMetaIdx: baseValidRef.lastGenMetaIdx,
+    lastExecMetaIdx: baseValidRef.lastExecMetaIdx,
+    anchorEntryId: baseValidRef.anchorEntryId,
+    systemHash: baseValidRef.systemHash,
+    wirePrefixKeys: [
+      'user:divergent-prefix-key',
+      ...baseValidRef.wirePrefixKeys.slice(1),
+      'own:extra-msg',
+    ],
+    toolsDigest: baseValidRef.toolsDigest,
+    knownTools: baseValidRef.knownTools,
+    trajectoryDigest: baseValidRef.trajectoryDigest,
+    hasHistory: baseValidRef.hasHistory,
+  }
+  assert.ok(
+    rt.captureRecoveryRef(piSid3, { ...insp3, candidates: [largerDivergentPrefix] }),
+    'higher-coverage checkpoint with divergent wirePrefixKeys must not suppress captureRecoveryRef',
+  )
+  const largerMatchingPrefix = {
+    ...largerDivergentPrefix,
+    wirePrefixKeys: [...baseValidRef.wirePrefixKeys, 'own:extra-msg'],
+  }
+  assert.equal(
+    rt.captureRecoveryRef(piSid3, { ...insp3, candidates: [largerMatchingPrefix] }),
+    undefined,
+    'higher-coverage usable checkpoint sharing wirePrefixKeys prefix must suppress captureRecoveryRef',
+  )
 
   // 5. Equivalent usable persisted ref suppresses duplicate capture.
   assert.equal(
@@ -1411,7 +1445,7 @@ test('strict verified_tool_snapshot rejects reasoning/branch edits and supersede
     true,
   )
 
-  // Non-aborted mutated reasoning (onPayload) with matching committed branchState must reject verified_tool_snapshot fork!
+  // Non-aborted mutated visible assistant text with matching committed branchState must reject verified_tool_snapshot fork!
   const rt1Mut = createRt()
   const sm1Mut = SessionManager.create(h.workDir, h.sessionDir)
   const { piSid: piSid1Mut, project: project1Mut } = await runToolBatchAndCancel(
@@ -1431,7 +1465,7 @@ test('strict verified_tool_snapshot rejects reasoning/branch edits and supersede
   mutMsgs[1] = {
     ...mutMsgs[1],
     content: [
-      { type: 'reasoning', text: 'mutated-on-payload-reasoning' },
+      { type: 'text', text: 'mutated-on-payload-visible-text' },
       ...mutMsgs[1].content.filter((b) => b.type !== 'reasoning'),
     ],
   }
@@ -1447,18 +1481,14 @@ test('strict verified_tool_snapshot rejects reasoning/branch edits and supersede
   assert.equal(
     h.acpTrace.opens.some((o) => o.method === 'session/fork'),
     false,
-    'mutated assistant reasoning must reject verified_tool_snapshot fork',
+    'mutated assistant visible text must reject verified_tool_snapshot fork',
   )
   assert.equal(h.acpTrace.opens[0]?.method, 'session/new')
 
-  // 1b. Committed branch mismatch (`projectedStrictKeys` edited) must reject verified_tool_snapshot even if onPayload sends original messages.
+  // 1b. Committed branch topology mismatch (batch tool result missing from projection) must reject verified_tool_snapshot even if outbound messages match.
   rt1.syncBranchState(piSid1, {
     ...insp1.state,
-    projectedStrictKeys: [
-      ...insp1.state.projectedStrictKeys.slice(0, 1),
-      'msg:edited-assistant-on-branch',
-      ...insp1.state.projectedStrictKeys.slice(2),
-    ],
+    projectedToolResultIds: new Set(),
   })
   h.acpTrace.opens.length = 0
   for await (const _ch of rt1.stream({
@@ -1523,13 +1553,14 @@ test('strict verified_tool_snapshot rejects reasoning/branch edits and supersede
   })
   assert.ok(uCleanId)
   h.acpTrace.opens.length = 0
-  for await (const _ch of rt2.stream({
+  let cleanAnswerText = ''
+  for await (const ch of rt2.stream({
     model: 'gemini-4-argon',
     sessionId: piSid2,
     tools: acpTools,
     messages: project2(),
   })) {
-    // drain completed outcome
+    if (ch.type === 'text-delta') cleanAnswerText += ch.text
   }
   assert.equal(h.acpTrace.opens[0]?.method, 'session/fork')
   assert.equal(
@@ -1542,9 +1573,21 @@ test('strict verified_tool_snapshot rejects reasoning/branch edits and supersede
     true,
   )
 
+  sm2.appendMessage({
+    role: 'assistant',
+    provider: PROVIDER,
+    model: 'gemini-4-argon',
+    stopReason: 'stop',
+    content: [{ type: 'text', text: cleanAnswerText }],
+    timestamp: Date.now(),
+  })
+  const cleanInsp2 = inspectCommittedBranch(sm2, PROVIDER)
+  rt2.syncBranchState(piSid2, cleanInsp2.state)
+  assert.ok(cleanInsp2.anchorEvidence)
+
   // Capture alone does not drop verifiedToolSnapshot before actual append confirmation;
   // confirmCheckpointPublished (post-append commit) clears it and removes uncheckpointed unpubToolSid DB.
-  const captured = rt2.captureCheckpoint(piSid2)
+  const captured = rt2.captureCheckpoint(piSid2, cleanInsp2.anchorEvidence)
   assert.ok(captured)
   assert.equal(
     rt2.conversations.get(piSid2)?.verifiedToolSnapshot?.acpSessionId,
@@ -1653,7 +1696,7 @@ test('CP4 #335.2: non-clean completed parked delivery (MAXTOK zero continuations
     assert.equal(refEntries.length, 1, `${variant.name}: must persist pi-agy-recovery-ref`)
     const ref = parseSessionRecoveryRef(refEntries[0].data)
     assert.ok(ref)
-    assert.equal(ref.coveredCount, 3, `${variant.name}: [u1, a1, tr1]`)
+    assert.equal(ref.wirePrefixKeys.length, 3, `${variant.name}: [u1, a1, tr1]`)
     const acpSid1 = h1.acpTrace.opens[0].sessionId
     assert.equal(ref.acpSessionId, acpSid1)
 
@@ -1833,7 +1876,7 @@ test('revalidates nonempty base boundary/digest under exclusive ownership after 
   const parsedValid = parseSessionRecoveryRef(refsValid[0].data)
   assert.ok(parsedValid)
   assert.equal(parsedValid.anchorEntryId, trValid[1].id)
-  assert.equal(parsedValid.coveredCount, 5)
+  assert.equal(parsedValid.wirePrefixKeys.length, 5)
   const validSid = hValid.acpTrace.opens[0].sessionId
   const validFile = smValid.getSessionFile()
   assert.ok(validFile)
@@ -1890,7 +1933,7 @@ test('dynamic call_tool wire proof preserves outer call_tool in SQLite 15/132 wh
   assert.equal(refs1.length, 1, 'dynamic call_tool batch must prove SQLite wire and emit recovery-ref')
   const parsedRef = parseSessionRecoveryRef(refs1[0].data)
   assert.ok(parsedRef)
-  assert.equal(parsedRef.coveredCount, 3)
+  assert.equal(parsedRef.wirePrefixKeys.length, 3)
 
   const sid1 = h1.acpTrace.opens[0].sessionId
   const sessionFile = sm1.getSessionFile()
@@ -2167,7 +2210,7 @@ test('#367.8: clean publication rejects truncated DB or replaced valid sidecar b
     const toolSid = runtime.conversations.get(piSid)?.verifiedToolSnapshot?.acpSessionId
     assert.ok(toolSid)
 
-    // Turn 2: fork toolSid into cleanSid and complete cleanly -> binds lastCleanCheckpoint(cleanSid)
+    // Turn 2: fork toolSid into cleanSid and complete cleanly -> binds lastCleanSnapshot(cleanSid)
     // while keeping verifiedToolSnapshot(toolSid) until clean publication succeeds.
     sm.appendMessage({
       role: 'user',
@@ -2185,7 +2228,7 @@ test('#367.8: clean publication rejects truncated DB or replaced valid sidecar b
     assert.equal(r2.stopReason, 'stop')
     sm.appendMessage(r2)
 
-    const cleanSid = runtime.conversations.get(piSid)?.lastCleanCheckpoint?.acpSessionId
+    const cleanSid = runtime.conversations.get(piSid)?.lastCleanSnapshot?.acpSessionId
     assert.ok(cleanSid)
     assert.notEqual(cleanSid, toolSid)
 
@@ -2307,7 +2350,7 @@ test('#418.2: editing only failed tail before agent_settled preserves unaffected
   const parsedRef = parseSessionRecoveryRef(refs1[0].data)
   assert.ok(parsedRef)
   assert.equal(parsedRef.anchorEntryId, tr1.id)
-  assert.equal(parsedRef.coveredCount, 3)
+  assert.equal(parsedRef.wirePrefixKeys.length, 3)
   const acpSid1 = h1.acpTrace.opens[0].sessionId
   assert.equal(parsedRef.acpSessionId, acpSid1)
 
@@ -2468,6 +2511,6 @@ test('#418.2: editing only failed tail before agent_settled preserves unaffected
   assert.equal(inspOldEdit.toolAnchors[0].anchorEntryId, trB2.id)
   assert.equal(inspOldEdit.recoveryRefs.length, 1)
   assert.equal(inspOldEdit.recoveryRefs[0].anchorEntryId, trB2.id)
-  assert.equal(inspOldEdit.recoveryRefs[0].coveredCount, 5)
+  assert.equal(inspOldEdit.recoveryRefs[0].wirePrefixKeys.length, 5)
   await hOldEdit.agentRuntime.dispose()
 })
