@@ -1,9 +1,20 @@
 {
   "name": "no-step-truncation",
   "enabled": true,
-  "symbol": "google3/third_party/jetski/cortex/chatconverters/chatconverters.(*TrajectoryChatConverter).getMaxTokensForStep",
-  "match_mode": "offset",
-  "offset": 0,
-  "expected": "49 3b 66 10 76 ?? 55 48 89 e5",
-  "patch": "31 c0 c3"
+  "patches": [
+    {
+      "symbol": "google3/third_party/jetski/cortex/chatconverters/chatconverters.(*TrajectoryChatConverter).getMaxTokensForStep",
+      "match_mode": "offset",
+      "offset": 0,
+      "expected": "49 3b 66 10 76 ?? 55 48 89 e5",
+      "patch": "31 c0 c3"
+    },
+    {
+      "symbol": "google3/third_party/oneharness/internal/core/serializers/serializers.DefaultSerializer.stepToMessage",
+      "match_mode": "pattern",
+      "pattern": "48 85 ff 0f 8e ?? ?? 00 00 48 89 9c 24 ?? ?? 00 00",
+      "patch_offset": 3,
+      "patch": "90 e9"
+    }
+  ]
 }

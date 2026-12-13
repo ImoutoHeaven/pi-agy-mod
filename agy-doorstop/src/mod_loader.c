@@ -306,6 +306,8 @@ static bool skip_value(JsonParser *jp, int depth) {
 
 typedef struct {
     bool has_symbol;
+    bool has_offset;
+    bool has_patch_offset;
     bool has_pattern;
     bool has_expected;
     bool has_patch;
@@ -335,8 +337,15 @@ static bool parse_patch_field(
         }
         return true;
     }
-    if (strcmp(key, "offset") == 0 || strcmp(key, "patch_offset") == 0) {
-        return parse_int64(jp, &p->offset);
+    if (strcmp(key, "offset") == 0) {
+        if (!parse_int64(jp, &p->offset)) return false;
+        seen->has_offset = true;
+        return true;
+    }
+    if (strcmp(key, "patch_offset") == 0) {
+        if (!parse_int64(jp, &p->offset)) return false;
+        seen->has_patch_offset = true;
+        return true;
     }
     if (strcmp(key, "pattern") == 0) {
         if (!parse_string(jp, tmp, sizeof(tmp))) return false;
@@ -377,12 +386,24 @@ static bool validate_patch(const ModPatchSpec *p, const PatchSeen *seen, JsonPar
         set_err(jp, "missing required field: patch");
         return false;
     }
+    if (seen->has_offset && seen->has_patch_offset) {
+        set_err(jp, "cannot specify both offset and patch_offset");
+        return false;
+    }
     if (p->match_mode == MATCH_MODE_OFFSET) {
+        if (seen->has_patch_offset || seen->has_pattern) {
+            set_err(jp, "offset mode cannot specify pattern or patch_offset");
+            return false;
+        }
         if (!seen->has_expected) {
             set_err(jp, "offset mode requires expected bytes");
             return false;
         }
     } else if (p->match_mode == MATCH_MODE_PATTERN) {
+        if (seen->has_offset) {
+            set_err(jp, "pattern mode cannot specify offset");
+            return false;
+        }
         if (!seen->has_pattern) {
             set_err(jp, "pattern mode requires pattern bytes");
             return false;

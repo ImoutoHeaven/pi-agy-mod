@@ -12,7 +12,6 @@ import {
   accessSync,
   closeSync,
   constants as fsConstants,
-  existsSync,
   fstatSync,
   lstatSync,
   openSync,
@@ -577,6 +576,7 @@ export const REQUIRED_DOORSTOP_MODS = [
   'no-step-truncation.json',
   'no-tool-output-truncation.json',
   'no-tool-summary.json',
+  'no-tool-timestamp.json',
 ] as const
 
 const DEFAULT_HOME_PID_OWNER = Symbol('defaultHomePidOwner')
@@ -668,29 +668,26 @@ function hasOtherLiveHomePids(pidsDir: string): boolean {
   return false
 }
 
-function isModEnabled(dir: string, modFilename: string): boolean {
-  const modPath = join(dir, 'agy-mods', modFilename)
-  if (!existsSync(modPath)) return false
+function isRegularFile(path: string): boolean {
   try {
-    const parsed: unknown = JSON.parse(readFileSync(modPath, 'utf8'))
-    return isRecord(parsed) && parsed.enabled !== false
+    return statSync(path).isFile()
   } catch {
     return false
   }
 }
 
-/**
- * Check whether `dbghelp.dll` and an enabled declarative mod JSON file exist
- * alongside `binaryPath`.
- */
-export function detectDoorstopMod(
-  binaryPath: string,
-  modFilename: string,
-): boolean {
-  if (!binaryPath) return false
-  const dir = dirname(binaryPath)
-  if (!existsSync(join(dir, 'dbghelp.dll'))) return false
-  return isModEnabled(dir, modFilename)
+function isModEnabled(dir: string, modFilename: string): boolean {
+  const modPath = join(dir, 'agy-mods', modFilename)
+  if (!isRegularFile(modPath)) return false
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(modPath, 'utf8'))
+    return (
+      isRecord(parsed) &&
+      (parsed.enabled === undefined || parsed.enabled === true)
+    )
+  } catch {
+    return false
+  }
 }
 
 /**
@@ -707,14 +704,17 @@ export function assertDoorstopAligned(
       ? getEnvCaseInsensitive(env, 'AGY_DOORSTOP_DISABLE')
       : env.AGY_DOORSTOP_DISABLE
   if (disabled === '1') {
-    throw new LlmError(
+    throw configError(
       'antigravity-acp: AGY_DOORSTOP_DISABLE=1 disables required doorstop patches; unset AGY_DOORSTOP_DISABLE or set requireDoorstop to false',
-      'PROVIDER_ERROR',
-      { kind: 'config_error', disposition: 'permanent' },
+    )
+  }
+  if (!binaryPath) {
+    throw configError(
+      'antigravity-acp: binary path is required to verify doorstop alignment',
     )
   }
   const dir = dirname(binaryPath)
-  if (!existsSync(join(dir, 'dbghelp.dll'))) {
+  if (!isRegularFile(join(dir, 'dbghelp.dll'))) {
     throw configError(
       `antigravity-acp: missing dbghelp.dll alongside ${binaryPath}; run \`npm run pin-agy\` to deploy doorstop and mods`,
     )

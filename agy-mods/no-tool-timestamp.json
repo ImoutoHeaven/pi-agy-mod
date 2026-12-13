@@ -1,0 +1,9 @@
+{
+  "name": "no-tool-timestamp",
+  "enabled": true,
+  "symbol": "google3/third_party/jetski/cortex/core/tooldecorators/tooldecorators.newToolTimestampDecorator",
+  "match_mode": "pattern",
+  "pattern": "48 85 d2 74 ?? 48 8b 52 ?? 48 85 d2 74 ?? 80 3a 00",
+  "patch_offset": 3,
+  "patch": "eb"
+}

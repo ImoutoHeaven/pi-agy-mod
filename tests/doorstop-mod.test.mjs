@@ -6,6 +6,8 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
+  readFileSync,
   rmSync,
   writeFileSync,
 } from 'node:fs'
@@ -27,7 +29,6 @@ import {
   assertDoorstopAligned,
   BRIDGE_AGENT,
   defaultHome,
-  detectDoorstopMod,
   REQUIRED_DOORSTOP_MODS,
   resolveAgyBinary,
   vendoredAgyBinary,
@@ -76,7 +77,18 @@ function fakeHost(home, overrides = {}) {
   }
 }
 
-test('assertDoorstopAligned enforces dbghelp.dll and all 21 required native mods', () => {
+function isValidHexBytes(value, allowWildcards) {
+  if (typeof value !== 'string' || Buffer.byteLength(value, 'utf8') >= 1024) {
+    return false
+  }
+  const tokens = value.split(/[ \t\r\n]+/).filter(Boolean)
+  if (tokens.length === 0 || tokens.length > 256) return false
+  return tokens.every(
+    (tok) => /^[0-9a-fA-F]{2}$/.test(tok) || (allowWildcards && tok === '??'),
+  )
+}
+
+test(`assertDoorstopAligned enforces dbghelp.dll and all ${REQUIRED_DOORSTOP_MODS.length} required native mods`, () => {
   const dir = makeTempDir('pi-agy-align-')
   try {
     const bin = join(dir, 'agy.exe')
@@ -85,10 +97,24 @@ test('assertDoorstopAligned enforces dbghelp.dll and all 21 required native mods
     writeFileSync(bin, '')
     chmodSync(bin, 0o755)
 
+    // Empty binary path fails closed instead of probing cwd
+    assert.throws(
+      () => assertDoorstopAligned(''),
+      (err) =>
+        err instanceof LlmError &&
+        err.kind === 'config_error' &&
+        /binary path/.test(err.message),
+    )
+
     // Missing dbghelp.dll
     assert.throws(() => assertDoorstopAligned(bin), /missing dbghelp\.dll/)
 
-    // Add dbghelp.dll, still missing all required mods
+    // Directory named dbghelp.dll fails closed (must be a regular file)
+    mkdirSync(join(dir, 'dbghelp.dll'))
+    assert.throws(() => assertDoorstopAligned(bin), /missing dbghelp\.dll/)
+    rmSync(join(dir, 'dbghelp.dll'), { recursive: true, force: true })
+
+    // Add regular dbghelp.dll, still missing all required mods
     writeFileSync(join(dir, 'dbghelp.dll'), '')
     assert.throws(
       () => assertDoorstopAligned(bin),
@@ -101,18 +127,144 @@ test('assertDoorstopAligned enforces dbghelp.dll and all 21 required native mods
         join(modsDir, mod),
         JSON.stringify({ name: mod.replace('.json', ''), enabled: true }),
       )
-      assert.equal(detectDoorstopMod(bin, mod), true)
     }
     assert.doesNotThrow(() => assertDoorstopAligned(bin))
 
-    // Disabling any one mod -> fails fast
-    writeFileSync(
-      join(modsDir, 'no-mcp-timeout.json'),
-      JSON.stringify({ name: 'no-mcp-timeout', enabled: false }),
-    )
-    assert.throws(() => assertDoorstopAligned(bin), /no-mcp-timeout\.json/)
+    // Disabling or using non-boolean enabled on any mod -> fails fast
+    for (const enabled of [false, 'false', 0, null]) {
+      writeFileSync(
+        join(modsDir, 'no-mcp-timeout.json'),
+        JSON.stringify({ name: 'no-mcp-timeout', enabled }),
+      )
+      assert.throws(() => assertDoorstopAligned(bin), /no-mcp-timeout\.json/)
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('shipped agy-mods/*.json matches REQUIRED_DOORSTOP_MODS and mod_loader.c schema', () => {
+  const modsDir = join(here, '..', 'agy-mods')
+  const files = readdirSync(modsDir)
+    .filter((entry) => entry.endsWith('.json'))
+    .sort()
+  assert.deepEqual(files, [...REQUIRED_DOORSTOP_MODS])
+
+  const inlinePatchKeys = [
+    'symbol',
+    'match_mode',
+    'offset',
+    'patch_offset',
+    'pattern',
+    'expected',
+    'patch',
+  ]
+  for (const file of files) {
+    const buf = readFileSync(join(modsDir, file))
+    assert.ok(
+      buf.length > 0 && buf.length <= 65536,
+      `${file}: size outside 1..MOD_MAX_FILE_BYTES`,
+    )
+    const raw = buf.toString('utf8')
+    assert.ok(
+      !/\\u[0-9a-fA-F]{4}/.test(raw),
+      `${file}: unsupported \\uXXXX escape for mod_loader.c`,
+    )
+    const spec = JSON.parse(raw)
+    assert.ok(
+      spec && typeof spec === 'object' && !Array.isArray(spec),
+      `${file}: top-level must be JSON object`,
+    )
+    for (const key of Object.keys(spec)) {
+      assert.ok(
+        Buffer.byteLength(key, 'utf8') < 64,
+        `${file}: key ${key} exceeds key buffer`,
+      )
+    }
+    assert.equal(spec.name, file.replace(/\.json$/, ''), `${file}: name mismatch`)
+    assert.ok(
+      Buffer.byteLength(spec.name, 'utf8') < 128,
+      `${file}: name exceeds MOD_MAX_NAME_LEN`,
+    )
+    assert.equal(spec.enabled, true, `${file}: must be enabled`)
+
+    const hasPatchesArray = Object.hasOwn(spec, 'patches')
+    const hasInlinePatch = inlinePatchKeys.some((key) => Object.hasOwn(spec, key))
+    assert.notEqual(
+      hasPatchesArray,
+      hasInlinePatch,
+      `${file}: must use either patches[] or inline patch fields`,
+    )
+
+    const patches = hasPatchesArray ? spec.patches : [spec]
+    assert.ok(
+      Array.isArray(patches) && patches.length >= 1 && patches.length <= 8,
+      `${file}: patch count must be 1..8`,
+    )
+    for (const [idx, p] of patches.entries()) {
+      const ctx = `${file}[${idx}]`
+      assert.ok(
+        p && typeof p === 'object' && !Array.isArray(p),
+        `${ctx}: patch must be object`,
+      )
+      for (const key of Object.keys(p)) {
+        assert.ok(
+          Buffer.byteLength(key, 'utf8') < 64,
+          `${ctx}: key ${key} exceeds key buffer`,
+        )
+      }
+      assert.equal(typeof p.symbol, 'string', `${ctx}: symbol must be string`)
+      assert.ok(
+        p.symbol.length > 0 && Buffer.byteLength(p.symbol, 'utf8') < 512,
+        `${ctx}: symbol length out of bounds`,
+      )
+      assert.ok(isValidHexBytes(p.patch, false), `${ctx}: invalid patch hex`)
+      const mode = p.match_mode === undefined ? 'offset' : p.match_mode
+      if (mode === 'offset') {
+        assert.equal(
+          p.patch_offset,
+          undefined,
+          `${ctx}: offset mode cannot specify patch_offset`,
+        )
+        assert.equal(
+          p.pattern,
+          undefined,
+          `${ctx}: offset mode cannot specify pattern`,
+        )
+        const offset = p.offset === undefined ? 0 : p.offset
+        assert.ok(
+          Number.isSafeInteger(offset) && offset >= 0,
+          `${ctx}: offset mode requires non-negative integer offset`,
+        )
+        assert.ok(
+          isValidHexBytes(p.expected, true),
+          `${ctx}: offset mode requires valid expected hex`,
+        )
+      } else if (mode === 'pattern') {
+        assert.equal(
+          p.offset,
+          undefined,
+          `${ctx}: pattern mode cannot specify offset`,
+        )
+        assert.ok(
+          isValidHexBytes(p.pattern, true),
+          `${ctx}: pattern mode requires valid pattern hex`,
+        )
+        const patchOffset = p.patch_offset === undefined ? 0 : p.patch_offset
+        assert.ok(
+          Number.isSafeInteger(patchOffset),
+          `${ctx}: pattern mode requires integer patch_offset`,
+        )
+        if (p.expected !== undefined) {
+          assert.ok(
+            isValidHexBytes(p.expected, true),
+            `${ctx}: invalid optional expected hex`,
+          )
+        }
+      } else {
+        assert.fail(`${ctx}: invalid match_mode ${String(p.match_mode)}`)
+      }
+    }
   }
 })
 
@@ -167,9 +319,6 @@ test('AGY_DOORSTOP_DISABLE=1 fails required doorstop preflight with permanent co
           /AGY_DOORSTOP_DISABLE=1/.test(err.message),
       )
     }
-
-    // Standalone detectDoorstopMod remains unaffected.
-    assert.equal(detectDoorstopMod(bin, REQUIRED_DOORSTOP_MODS[0]), true)
 
     // Runtime with inherited process.env.AGY_DOORSTOP_DISABLE=1:
     const prev = process.env.AGY_DOORSTOP_DISABLE

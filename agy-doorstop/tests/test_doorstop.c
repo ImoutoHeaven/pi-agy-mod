@@ -238,6 +238,31 @@ static void test_json_and_apply(void) {
     assert(log.err_count == 1);
     assert(fake_text[0] == 0xAA && fake_text[0x40] == 0xBB);
 
+    /* 9. Cross-mode offset/patch_offset/pattern conflicts rejected */
+    const char *j_both_offsets =
+        "{\"name\":\"bad1\",\"symbol\":\"pkg/mod.Alpha\",\"match_mode\":\"offset\","
+        "\"offset\":0,\"patch_offset\":0,\"expected\":\"aa\",\"patch\":\"11\"}";
+    assert(!mod_parse_json(j_both_offsets, strlen(j_both_offsets), &spec, err, sizeof(err)));
+    assert(strcmp(err, "cannot specify both offset and patch_offset") == 0);
+
+    const char *j_off_with_pat =
+        "{\"name\":\"bad2\",\"symbol\":\"pkg/mod.Alpha\",\"match_mode\":\"offset\","
+        "\"offset\":0,\"pattern\":\"aa\",\"expected\":\"aa\",\"patch\":\"11\"}";
+    assert(!mod_parse_json(j_off_with_pat, strlen(j_off_with_pat), &spec, err, sizeof(err)));
+    assert(strcmp(err, "offset mode cannot specify pattern or patch_offset") == 0);
+
+    const char *j_off_with_poff =
+        "{\"name\":\"bad3\",\"symbol\":\"pkg/mod.Alpha\","
+        "\"patch_offset\":0,\"expected\":\"aa\",\"patch\":\"11\"}";
+    assert(!mod_parse_json(j_off_with_poff, strlen(j_off_with_poff), &spec, err, sizeof(err)));
+    assert(strcmp(err, "offset mode cannot specify pattern or patch_offset") == 0);
+
+    const char *j_pat_with_off =
+        "{\"name\":\"bad4\",\"symbol\":\"pkg/mod.Alpha\",\"match_mode\":\"pattern\","
+        "\"pattern\":\"aa\",\"offset\":0,\"patch\":\"11\"}";
+    assert(!mod_parse_json(j_pat_with_off, strlen(j_pat_with_off), &spec, err, sizeof(err)));
+    assert(strcmp(err, "pattern mode cannot specify offset") == 0);
+
     printf("[PASS] test_json_and_apply\n");
 }
 
