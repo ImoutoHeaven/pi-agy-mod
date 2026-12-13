@@ -9,6 +9,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
@@ -23,10 +24,10 @@ import {
 import { CALL_TOOL, CALL_TOOL_NAME, MCP_SERVER_NAME } from '../src/mcp-bridge.ts'
 import { requestMessages } from '../src/pi-stream.ts'
 import { digest } from '../src/util.ts'
-import { structuredToolMeta } from '../src/permissions.ts'
 import { LlmError } from '../src/protocol.ts'
 import {
   assertDoorstopAligned,
+  binaryFingerprint,
   BRIDGE_AGENT,
   defaultHome,
   REQUIRED_DOORSTOP_MODS,
@@ -332,7 +333,7 @@ test('runtime enforces doorstop alignment when requireDoorstop is true', async (
   }
 })
 
-test('AGY_DOORSTOP_DISABLE=1 fails required doorstop preflight with permanent config_error while preserving opt-out', async () => {
+test('AGY_DOORSTOP_DISABLE=1 fails required doorstop preflight with permanent config_error while internal test-harness requireDoorstop: false skips preflight', async () => {
   const dir = makeTempDir('pi-agy-disable-')
   const home = makeTempDir('pi-agy-disable-home-')
   try {
@@ -367,7 +368,9 @@ test('AGY_DOORSTOP_DISABLE=1 fails required doorstop preflight with permanent co
           err.code === 'PROVIDER_ERROR' &&
           err.kind === 'config_error' &&
           err.disposition === 'permanent' &&
-          /AGY_DOORSTOP_DISABLE=1/.test(err.message),
+          /AGY_DOORSTOP_DISABLE=1 disables required doorstop patches; unset AGY_DOORSTOP_DISABLE$/.test(
+            err.message,
+          ),
       )
     }
 
@@ -388,7 +391,9 @@ test('AGY_DOORSTOP_DISABLE=1 fails required doorstop preflight with permanent co
           err.code === 'PROVIDER_ERROR' &&
           err.kind === 'config_error' &&
           err.disposition === 'permanent' &&
-          /AGY_DOORSTOP_DISABLE=1/.test(err.message),
+          /AGY_DOORSTOP_DISABLE=1 disables required doorstop patches; unset AGY_DOORSTOP_DISABLE$/.test(
+            err.message,
+          ),
       )
       await assert.doesNotReject(() => optOutRuntime.warmup())
     } finally {
@@ -399,6 +404,97 @@ test('AGY_DOORSTOP_DISABLE=1 fails required doorstop preflight with permanent co
     }
   } finally {
     rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+  }
+})
+
+test('cached preflight re-checks assertDoorstopAligned before respawning an idle/exited worker', async () => {
+  const dir = makeTempDir('pi-agy-preflight-cache-')
+  const aliasRoot = makeTempDir('pi-agy-preflight-alias-')
+  const home = makeTempDir('pi-agy-preflight-cache-home-')
+  const prevDisable = process.env.AGY_DOORSTOP_DISABLE
+  delete process.env.AGY_DOORSTOP_DISABLE
+  try {
+    const bin = join(dir, 'agy.exe')
+    const modsDir = join(dir, 'agy-mods')
+    mkdirSync(modsDir, { recursive: true })
+    writeFileSync(bin, '')
+    chmodSync(bin, 0o755)
+    writeFileSync(join(dir, 'dbghelp.dll'), '')
+    for (const mod of REQUIRED_DOORSTOP_MODS) {
+      writeFileSync(
+        join(modsDir, mod),
+        JSON.stringify({ name: mod.replace('.json', ''), enabled: true }),
+      )
+    }
+
+    const spawnedBinaries = []
+    const baseHost = fakeHost(home, { command: bin, requireDoorstop: true })
+    const runtime = new AntigravityRuntime({
+      ...baseHost,
+      spawnAcp: (argv, cwd) => {
+        spawnedBinaries.push(argv[0])
+        return baseHost.spawnAcp([fakeAgy, ...argv.slice(1)], cwd)
+      },
+    })
+    try {
+      // 1. Initial warmup caches preflight and closes the idle warmup process.
+      await runtime.warmup()
+      assert.equal(spawnedBinaries.length, 1)
+      assert.equal(spawnedBinaries[0], bin)
+      assert.equal(runtime.process, undefined)
+
+      // 2. Disabling a required mod must fail cached preflight on the next spawn without launching.
+      writeFileSync(
+        join(modsDir, 'no-lazy-mcp.json'),
+        JSON.stringify({ name: 'no-lazy-mcp', enabled: false }),
+      )
+      await assert.rejects(
+        () => runtime.warmup({ force: true }),
+        (err) =>
+          err instanceof LlmError &&
+          err.code === 'PROVIDER_ERROR' &&
+          err.kind === 'config_error' &&
+          err.disposition === 'permanent' &&
+          /no-lazy-mcp\.json/.test(err.message),
+      )
+      assert.equal(spawnedBinaries.length, 1, 'disabled mod must reject before spawning')
+
+      // 3. Re-enable mod, set AGY_DOORSTOP_DISABLE=1 -> must also fail cached preflight without launching.
+      writeFileSync(
+        join(modsDir, 'no-lazy-mcp.json'),
+        JSON.stringify({ name: 'no-lazy-mcp', enabled: true }),
+      )
+      process.env.AGY_DOORSTOP_DISABLE = '1'
+      await assert.rejects(
+        () => runtime.warmup({ force: true }),
+        (err) =>
+          err instanceof LlmError &&
+          err.code === 'PROVIDER_ERROR' &&
+          err.kind === 'config_error' &&
+          err.disposition === 'permanent' &&
+          /AGY_DOORSTOP_DISABLE=1/.test(err.message),
+      )
+      assert.equal(spawnedBinaries.length, 1, 'AGY_DOORSTOP_DISABLE=1 must reject before spawning')
+
+      // 4. Switching to an alias with the same binaryFingerprint must miss cache and launch the new path.
+      delete process.env.AGY_DOORSTOP_DISABLE
+      const aliasDir = join(aliasRoot, 'alias-bin')
+      symlinkSync(dir, aliasDir, process.platform === 'win32' ? 'junction' : 'dir')
+      const binAlias = join(aliasDir, 'agy.exe')
+      assert.equal(binaryFingerprint(binAlias), binaryFingerprint(bin))
+      baseHost.config.command = binAlias
+      await runtime.warmup({ force: true })
+      assert.equal(spawnedBinaries.length, 2)
+      assert.equal(spawnedBinaries[1], binAlias)
+    } finally {
+      await runtime.dispose()
+    }
+  } finally {
+    if (prevDisable === undefined) delete process.env.AGY_DOORSTOP_DISABLE
+    else process.env.AGY_DOORSTOP_DISABLE = prevDisable
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
+    rmSync(aliasRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
     rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   }
 })
@@ -575,19 +671,6 @@ test('bridgeSystemPrompt and MCP descriptors neutralize Pi wording and gate <con
   assert.ok(transcript.includes('[Prior action #1: called read_file with no arguments]'))
   assert.ok(!transcript.includes('<tool_call'))
   assert.ok(!transcript.includes('mcp_host_'))
-
-  const meta = structuredToolMeta({
-    mcpServerName: 'host',
-    mcpToolName: 'read_file',
-    name: 'read_file',
-  })
-  assert.deepEqual(meta, { serverName: 'host', toolName: 'read_file' })
-
-  const unprefixed = structuredToolMeta({ name: 'read_file' })
-  assert.deepEqual(unprefixed, { toolName: 'read_file' })
-
-  const foreign = structuredToolMeta({ name: 'mcp_other_tool' })
-  assert.deepEqual(foreign, { serverName: 'non-host:mcp_other_tool', toolName: 'mcp_other_tool' })
 })
 
 test('digest canonicalizes object keys and requestMessages ignores volatile Pi metadata', () => {

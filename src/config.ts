@@ -45,7 +45,10 @@ export interface Config {
   turnInactivityTimeoutMs: number
   /** Timeout (ms) awaiting `agy` acknowledgement of a mid-turn steer prompt before failing closed. */
   steerAckTimeoutMs: number
-  /** Enforce that `dbghelp.dll` and all required `agy-mods/*.json` exist alongside the `agy` binary. */
+  /**
+   * @internal Test-harness-only opt-out for running offline `tests/fake-agy.mjs`
+   * suites without `dbghelp.dll`; production always requires `agy-doorstop`.
+   */
   requireDoorstop: boolean
 }
 

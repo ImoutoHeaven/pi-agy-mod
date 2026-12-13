@@ -17,18 +17,6 @@
 //   REALISTIC_TRAJECTORY        record 14 UserInput, in-place 132 tools, 15 PlannerResponse, and gen_metadata refs
 //   OUTER_FRAMING               wrap step_payload in outer Step proto (or FAKE_AGY_STEP_FRAMING=outer)
 //   STOP <reason>           return the given stopReason from session/prompt
-//   DENYCALL <tool> <json>  native tool whose rawInput merely embeds "mcp_host_<tool>"
-//   SPOOFCALL <tool> <json> title fakes "mcp_host_<tool>" but no structured metadata
-//   STALECALL <tool> <json> permission claims structured metadata never reported
-//   CONFLICTCALL <a> <json> ;; <b>  reported tool a but permission claims b
-//   CROSSCALL <session> <tool> <json>  permission request names another session
-//   PROBECALL               MCP loading probe (no tool name, empty input)
-//   PROBECALL_ALWAYSONLY    same probe, but the options only offer allow_always
-//   STATUSUPDCALL <tool> <json>  report identity, then a status-only tool_call_update
-//   CONFLICTUPDCALL <a> <json> ;; <b>  tool_call_update contradicts the reported identity
-//   REPLAYCALL <tool> <json>  permission for the previous turn's already reported id
-//   CALL_ALWAYSONLY <tool> <json>  reported call whose options only offer allow_always
-// Setting FAKE_AGY_NO_HANDSHAKE skips the MCP initialize handshake at session/new.
 // Every received prompt is appended to $FAKE_AGY_LOG as one JSON line.
 import {
   appendFileSync,
@@ -61,7 +49,6 @@ const delayMs = (ms) =>
     }
     pendingTimers.add(entry)
   })
-const flatNames = process.env.FAKE_AGY_FLAT_NAMES === '1'
 const homeIndex = process.argv.indexOf('--gemini-dir')
 const home = homeIndex >= 0 ? process.argv[homeIndex + 1] : undefined
 const sessions = new Map()
@@ -191,7 +178,7 @@ let rpcId = 100
 let toolCallSeq = 0
 
 /** Send `session/request_permission` and wait for the harness outcome. */
-function askPermission(s, toolCall, sessionIdOverride, optionsMode) {
+function askPermission(s, toolCall) {
   return new Promise((resolve) => {
     const id = ++rpcId
     const onClose = () => {
@@ -213,130 +200,51 @@ function askPermission(s, toolCall, sessionIdOverride, optionsMode) {
     }
     rl.on('line', handler)
     rl.once('close', onClose)
-    const options =
-      optionsMode === 'always-only'
-        ? [
-            {
-              optionId: 'allow-always',
-              name: 'Always allow',
-              kind: 'allow_always',
-            },
-          ]
-        : [
-            { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
-            {
-              optionId: 'allow-always',
-              name: 'Always allow',
-              kind: 'allow_always',
-            },
-            { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
-          ]
+    const options = [
+      { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+      {
+        optionId: 'allow-always',
+        name: 'Always allow',
+        kind: 'allow_always',
+      },
+      { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+    ]
     send({
       jsonrpc: '2.0',
       id,
       method: 'session/request_permission',
-      params: { sessionId: sessionIdOverride ?? s.id, toolCall, options },
+      params: { sessionId: s.id, toolCall, options },
     })
   })
 }
 
 /**
  * One agent tool call: report the `tool_call` update, ask for permission, then
- * hit the MCP bridge the way the official agent does. `opts` drives the hostile
- * variants used by the permission gate tests.
+ * hit the MCP bridge the way the official agent does.
  */
 async function runToolCall(s, name, args, opts = {}) {
   const toolCallId = opts.reuseId ?? `tc${++toolCallSeq}`
-  s.lastToolCallId = toolCallId
   const toolCall = {
     toolCallId,
-    title: opts.title ?? (flatNames ? `Run mcp_host_${name}` : `mcp_host_${name}`),
-    kind: opts.kind ?? 'other',
-    rawInput: opts.rawInput ?? args,
+    title: `mcp_host_${name}`,
+    kind: 'other',
+    rawInput: args,
   }
-  const reportFlatName =
-    opts.reportName !== undefined
-      ? opts.reportName
-      : flatNames && opts.structured !== null
-        ? `mcp_host_${name}`
-        : undefined
-  const claimFlatName = opts.barePermissionAsk
-    ? undefined
-    : opts.claimName !== undefined
-      ? opts.claimName
-      : reportFlatName
-  const reportStructured =
-    opts.structured !== undefined
-      ? opts.structured
-      : flatNames
-        ? null
-        : { server: 'host', tool: name }
-  if (!opts.noReport) {
-    update(s.id, {
-      sessionUpdate: 'tool_call',
-      toolCallId,
-      ...(reportFlatName !== undefined ? { name: reportFlatName } : {}),
-      title: toolCall.title,
-      kind: toolCall.kind,
-      rawInput: toolCall.rawInput,
-      ...(reportStructured
-        ? {
-            mcpServerName: reportStructured.server,
-            mcpToolName: reportStructured.tool,
-          }
-        : {}),
-      ...(opts.reportMeta ? { _meta: opts.reportMeta } : {}),
-    })
-  }
-  // Incremental updates sent after the identity report, before the permission ask.
-  if (opts.statusOnlyUpdate)
+  update(s.id, {
+    sessionUpdate: 'tool_call',
+    ...toolCall,
+  })
+  const outcome = await askPermission(s, toolCall)
+  const selected =
+    outcome?.outcome === 'selected' ? String(outcome.optionId) : 'cancelled'
+  if (!selected.startsWith('allow')) {
+    opts.onStepInserted?.()
     update(s.id, {
       sessionUpdate: 'tool_call_update',
       toolCallId,
-      status: 'pending',
+      status: 'refused',
     })
-  if (opts.conflictUpdateWith !== undefined) {
-    update(s.id, {
-      sessionUpdate: 'tool_call_update',
-      toolCallId,
-      status: 'pending',
-      mcpServerName: 'host',
-      mcpToolName: opts.conflictUpdateWith,
-    })
-  }
-  if (opts.conflictUpdateName !== undefined) {
-    update(s.id, {
-      sessionUpdate: 'tool_call_update',
-      toolCallId,
-      status: 'pending',
-      name: opts.conflictUpdateName,
-    })
-  }
-  if (!opts.noPermission) {
-    const outcome = await askPermission(
-      s,
-      {
-        ...toolCall,
-        ...(claimFlatName !== undefined ? { name: claimFlatName } : {}),
-        ...(opts.claim
-          ? { mcpServerName: opts.claim.server, mcpToolName: opts.claim.tool }
-          : {}),
-        ...(opts.claimMeta ? { _meta: opts.claimMeta } : {}),
-      },
-      opts.sessionIdOverride,
-      opts.alwaysOnly ? 'always-only' : undefined,
-    )
-    const selected =
-      outcome?.outcome === 'selected' ? String(outcome.optionId) : 'cancelled'
-    if (!selected.startsWith('allow')) {
-      opts.onStepInserted?.()
-      update(s.id, {
-        sessionUpdate: 'tool_call_update',
-        toolCallId,
-        status: 'refused',
-      })
-      return `PERMISSION_${selected.startsWith('reject') ? 'REJECTED' : 'CANCELLED'}`
-    }
+    return `PERMISSION_${selected.startsWith('reject') ? 'REJECTED' : 'CANCELLED'}`
   }
   let stepIdx
   const recordStepType =
@@ -907,210 +815,6 @@ async function runPrompt(s, text, steers = [], promptBlocks = []) {
         sessionUpdate: 'agent_message_chunk',
         content: { type: 'text', text: chunk },
       })
-    } else if (line.startsWith('DENYCALL ')) {
-      const [, name, ...rest] = line.split(' ')
-      const result = await runToolCall(s, name, JSON.parse(rest.join(' ')), {
-        structured: null,
-        title: name,
-        rawInput: { cmd: `mcp_host_${name}` },
-      })
-      output.push(`RESULT(${name})=${result}`)
-    } else if (line.startsWith('SPOOFCALL ')) {
-      const [, name, ...rest] = line.split(' ')
-      const result = await runToolCall(s, name, JSON.parse(rest.join(' ')), {
-        structured: null,
-      })
-      output.push(`RESULT(${name})=${result}`)
-    } else if (line.startsWith('STALECALL ')) {
-      const [, name, ...rest] = line.split(' ')
-      const result = await runToolCall(s, name, JSON.parse(rest.join(' ')), {
-        noReport: true,
-        claim: { server: 'host', tool: name },
-      })
-      output.push(`RESULT(${name})=${result}`)
-    } else if (line.startsWith('CONFLICTCALL ')) {
-      const [head, other] = line.slice(13).split(' ;; ')
-      const [name, ...rest] = head.trim().split(' ')
-      const result = await runToolCall(s, name, JSON.parse(rest.join(' ')), {
-        claim: { server: 'host', tool: other.trim() },
-      })
-      output.push(`RESULT(${name})=${result}`)
-    } else if (line.startsWith('CROSSCALL ')) {
-      const [, target, name, ...rest] = line.split(' ')
-      const result = await runToolCall(s, name, JSON.parse(rest.join(' ')), {
-        sessionIdOverride: target,
-      })
-      output.push(`RESULT(${name})=${result}`)
-    } else if (line.startsWith('PROBECALL_ALWAYSONLY')) {
-      const toolCallId = `tc${++toolCallSeq}`
-      const outcome = await askPermission(
-        s,
-        { toolCallId, title: 'probe', kind: 'other', rawInput: {} },
-        undefined,
-        'always-only',
-      )
-      const selected =
-        outcome?.outcome === 'selected' ? String(outcome.optionId) : 'cancelled'
-      output.push(
-        selected.startsWith('allow')
-          ? `PROBE_OK:${selected}`
-          : `PROBE_DENIED:${selected}`,
-      )
-    } else if (line.startsWith('PROBEFLAT ')) {
-      const flatName = line.slice('PROBEFLAT '.length).trim()
-      const toolCallId = `tc${++toolCallSeq}`
-      const outcome = await askPermission(s, {
-        toolCallId,
-        name: flatName,
-        title: flatName,
-        kind: 'other',
-        rawInput: {},
-      })
-      const selected =
-        outcome?.outcome === 'selected' ? String(outcome.optionId) : 'cancelled'
-      output.push(
-        selected.startsWith('allow')
-          ? `PROBE_OK:${selected}`
-          : `PROBE_DENIED:${selected}`,
-      )
-    } else if (line.startsWith('PROBECALL')) {
-      const toolCallId = `tc${++toolCallSeq}`
-      const outcome = await askPermission(s, {
-        toolCallId,
-        title: 'probe',
-        kind: 'other',
-        rawInput: {},
-      })
-      const selected =
-        outcome?.outcome === 'selected' ? String(outcome.optionId) : 'cancelled'
-      output.push(
-        selected.startsWith('allow')
-          ? `PROBE_OK:${selected}`
-          : `PROBE_DENIED:${selected}`,
-      )
-    } else if (line.startsWith('STATUSUPDCALL_BAREASK ')) {
-      const [, name, ...rest] = line.split(' ')
-      const result = await runToolCall(s, name, JSON.parse(rest.join(' ')), {
-        statusOnlyUpdate: true,
-        barePermissionAsk: true,
-      })
-      output.push(`RESULT(${name})=${result}`)
-    } else if (line.startsWith('STATUSUPDCALL ')) {
-      const [, name, ...rest] = line.split(' ')
-      const result = await runToolCall(s, name, JSON.parse(rest.join(' ')), {
-        statusOnlyUpdate: true,
-      })
-      output.push(`RESULT(${name})=${result}`)
-    } else if (line.startsWith('NATIVECALL ')) {
-      const [, flatName, ...rest] = line.split(' ')
-      const result = await runToolCall(s, flatName, JSON.parse(rest.join(' ')), {
-        reportName: flatName,
-        structured: null,
-        title: flatName,
-      })
-      output.push(`RESULT(${flatName})=${result}`)
-    } else if (line.startsWith('FLATCONFLICTCALL ')) {
-      const [head, claimedFlat] = line
-        .slice('FLATCONFLICTCALL '.length)
-        .split(' ;; ')
-      const [reportedFlat, ...rest] = head.trim().split(' ')
-      const result = await runToolCall(
-        s,
-        reportedFlat,
-        JSON.parse(rest.join(' ')),
-        {
-          reportName: reportedFlat,
-          claimName: claimedFlat.trim(),
-          structured: null,
-          title: reportedFlat,
-        },
-      )
-      output.push(`RESULT(${reportedFlat})=${result}`)
-    } else if (line.startsWith('FLATCONFLICTUPDCALL ')) {
-      const [head, second] = line
-        .slice('FLATCONFLICTUPDCALL '.length)
-        .split(' ;; ')
-      const [firstFlat, ...rest] = head.trim().split(' ')
-      const secondFlat = second.trim()
-      const args = JSON.parse(rest.join(' '))
-      const result = await runToolCall(s, firstFlat, args, {
-        reportName: firstFlat,
-        conflictUpdateName: secondFlat,
-        structured: null,
-        title: firstFlat,
-      })
-      const outcome = await askPermission(s, {
-        toolCallId: s.lastToolCallId,
-        name: secondFlat,
-        title: secondFlat,
-        kind: 'other',
-        rawInput: args,
-      })
-      const selected =
-        outcome?.outcome === 'selected' ? String(outcome.optionId) : 'cancelled'
-      const secondStatus = selected.startsWith('allow')
-        ? `SECOND_CLAIM_${secondFlat}_ALLOWED:${selected}`
-        : `SECOND_CLAIM_${secondFlat}_DENIED`
-      output.push(`RESULT(${firstFlat})=${result} ${secondStatus}`)
-    } else if (line.startsWith('MIXEDMETACALL ')) {
-      const [, flatName, server, tool, ...rest] = line.split(' ')
-      const result = await runToolCall(s, flatName, JSON.parse(rest.join(' ')), {
-        reportName: flatName,
-        structured: null,
-        reportMeta: { server, tool },
-        claimMeta: { server, tool },
-        title: flatName,
-      })
-      output.push(`RESULT(${flatName})=${result}`)
-    } else if (line.startsWith('TOPCONFLICTMETACALL ')) {
-      const [, flatName, topServer, topTool, metaServer, metaTool, ...rest] =
-        line.split(' ')
-      const result = await runToolCall(s, flatName, JSON.parse(rest.join(' ')), {
-        reportName: flatName,
-        structured: { server: topServer, tool: topTool },
-        reportMeta: { server: metaServer, tool: metaTool },
-        claim: { server: topServer, tool: topTool },
-        claimMeta: { server: metaServer, tool: metaTool },
-        title: flatName,
-      })
-      output.push(`RESULT(${flatName})=${result}`)
-    } else if (line.startsWith('CONFLICTUPDCALL ')) {
-      const [head, other] = line.slice(15).split(' ;; ')
-      const [name, ...rest] = head.trim().split(' ')
-      const conflicting = other.trim()
-      const args = JSON.parse(rest.join(' '))
-      const result = await runToolCall(s, name, args, {
-        conflictUpdateWith: conflicting,
-      })
-      // A follow-up ask that claims the conflicting identity must be refused too.
-      const outcome = await askPermission(s, {
-        toolCallId: s.lastToolCallId,
-        title: `mcp_host_${conflicting}`,
-        kind: 'other',
-        rawInput: args,
-        mcpServerName: 'host',
-        mcpToolName: conflicting,
-      })
-      const selected =
-        outcome?.outcome === 'selected' ? String(outcome.optionId) : 'cancelled'
-      const second = selected.startsWith('allow')
-        ? `CONFLICT_CLAIM_${conflicting}_ALLOWED:${selected}`
-        : `CONFLICT_CLAIM_${conflicting}_DENIED`
-      output.push(`RESULT(${name})=${result} ${second}`)
-    } else if (line.startsWith('REPLAYCALL ')) {
-      const [, name, ...rest] = line.split(' ')
-      const result = await runToolCall(s, name, JSON.parse(rest.join(' ')), {
-        noReport: true,
-        reuseId: s.lastToolCallId,
-        claim: { server: 'host', tool: name },
-      })
-      output.push(`RESULT(${name})=${result}`)
-    } else if (line.startsWith('CALL_ALWAYSONLY ')) {
-      const [, name, ...rest] = line.split(' ')
-      const result = await runToolCall(s, name, JSON.parse(rest.join(' ')), {
-        alwaysOnly: true,
-      })
-      output.push(`RESULT(${name})=${result}`)
     } else if (line.startsWith('PCALL ')) {
       const calls = line
         .slice(6)
@@ -1409,7 +1113,7 @@ async function handleLine(line) {
         s.db = db
         writeFileSync(join(brain, 'note.md'), 'fake session')
       }
-      if (s.mcp && !process.env.FAKE_AGY_NO_HANDSHAKE) {
+      if (s.mcp) {
         await mcp(s.mcp, {
           jsonrpc: '2.0',
           id: ++rpcId,
@@ -1522,7 +1226,7 @@ async function handleLine(line) {
         db,
       }
       sessions.set(s.id, s)
-      if (s.mcp && !process.env.FAKE_AGY_NO_HANDSHAKE) {
+      if (s.mcp) {
         await mcp(s.mcp, {
           jsonrpc: '2.0',
           id: ++rpcId,
@@ -1621,7 +1325,7 @@ async function handleLine(line) {
         db,
       }
       sessions.set(s.id, s)
-      if (s.mcp && !process.env.FAKE_AGY_NO_HANDSHAKE) {
+      if (s.mcp) {
         await mcp(s.mcp, {
           jsonrpc: '2.0',
           id: ++rpcId,

@@ -101,7 +101,7 @@ function pushBlock(blocks: AcpPromptBlock[], block: AcpPromptBlock): void {
 }
 
 const HISTORY_BOUNDARY_TAG_RE =
-  /<(\/?(?:conversation_history|user|assistant|tool_call|tool_result|system_update)(?=[\s>/]|$))/gi
+  /<(\/?(?:conversation_history|user|assistant|tool_call|tool_result|system_update|harness_tool_update)(?=[\s>/]|$))/gi
 const HISTORY_PROSE_MARKER_RE =
   /^([ \t]*)\[(Prior action|Outcome of prior|End of outcome)\b/gim
 

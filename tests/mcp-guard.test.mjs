@@ -362,7 +362,7 @@ async function runPiLoop({ runtime, sessionId, userText, executed, priorMessages
   return { events, newMessages, allMessages: [...priorMessages, ...newMessages] }
 }
 
-test('MCP ingress binds before readBody across no-turn, mid-body disconnect, and same-SID reuse while handshake stays tenant-only', { timeout: 10_000 }, async (t) => {
+test('MCP ingress binds before readBody across no-turn, mid-body disconnect, and same-SID reuse while initialize/tools/list stay tenant-only', { timeout: 10_000 }, async (t) => {
   let promptNum = 0
   const turn1Entered = deferred()
   const allowTurn1End = deferred()

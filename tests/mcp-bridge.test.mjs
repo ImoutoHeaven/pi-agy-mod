@@ -302,10 +302,10 @@ test('SSE disconnect aborts callTool signal even while call is pending', { timeo
   assert.equal(signal.aborted, true)
 })
 
-test('delayed initialize body after tenant revocation returns 401 without recording handshake', { timeout: 5_000 }, async (t) => {
+test('delayed initialize body after tenant revocation returns 401', { timeout: 5_000 }, async (t) => {
   let active = true
   const reqEntered = deferred()
-  const { b, port } = await bridge(t, {
+  const { port } = await bridge(t, {
     authorize: (tenant, token) => active && tenant === 'tenant' && token === 'secret',
     bindCall: (tenant) => {
       reqEntered.resolve(tenant)
@@ -339,17 +339,15 @@ test('delayed initialize body after tenant revocation returns 401 without record
   req.write(body.slice(0, 15))
   await reqEntered.promise
   active = false
-  b.forgetTenant('tenant')
   req.end(body.slice(15))
   assert.equal(await statusPromise, 401)
-  assert.equal(b.hasHandshake('tenant'), false)
 })
 
 test('delayed tools/call body after tenant revocation returns 401 without executing callTool', { timeout: 5_000 }, async (t) => {
   let active = true
   let callCount = 0
   const reqEntered = deferred()
-  const { b, port } = await bridge(t, {
+  const { port } = await bridge(t, {
     authorize: (tenant, token) => active && tenant === 'tenant' && token === 'secret',
     callTool: async () => {
       callCount++
@@ -390,7 +388,6 @@ test('delayed tools/call body after tenant revocation returns 401 without execut
   req.write(body.slice(0, 15))
   await reqEntered.promise
   active = false
-  b.forgetTenant('tenant')
   req.end(body.slice(15))
   assert.equal(await statusPromise, 401)
   assert.equal(callCount, 0)

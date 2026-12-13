@@ -149,8 +149,6 @@ export class McpBridge {
   private port = 0
   private readonly openResponses = new Set<ServerResponse>()
   private readonly pendingCloses = new Set<Promise<void>>()
-  /** Tenant keys whose agent completed the MCP `initialize` handshake. */
-  private readonly handshakes = new Set<string>()
   private readonly router: BridgeRouter
   private readonly options: McpBridgeOptions
 
@@ -242,7 +240,6 @@ export class McpBridge {
     this.port = 0
     for (const res of this.openResponses) res.destroy()
     this.openResponses.clear()
-    this.handshakes.clear()
     if (server !== undefined) {
       const closing = new Promise<void>((resolve) => {
         server.close(() => resolve())
@@ -260,20 +257,6 @@ export class McpBridge {
     if (this.pendingCloses.size > 0) {
       await Promise.all([...this.pendingCloses])
     }
-  }
-
-  /**
-   * Whether the agent of one tenant completed the MCP `initialize` handshake,
-   * proving it holds this session's bearer credential. This is the explicit
-   * evidence a tool-less MCP loading probe must be bound to.
-   */
-  hasHandshake(tenantKey: string | undefined): boolean {
-    return tenantKey !== undefined && this.handshakes.has(tenantKey)
-  }
-
-  /** Forget the handshake evidence of one tenant (tenant keys are per session open). */
-  forgetTenant(tenantKey: string | undefined): void {
-    if (tenantKey !== undefined) this.handshakes.delete(tenantKey)
   }
 
   private log(message: string): void {
@@ -382,8 +365,6 @@ export class McpBridge {
           typeof params.protocolVersion === 'string'
             ? params.protocolVersion
             : MCP_PROTOCOL_VERSION
-        // The authorized handshake is the only accepted loading-probe evidence.
-        if (tenantKey !== undefined) this.handshakes.add(tenantKey)
         return reply({
           protocolVersion: version,
           capabilities: { tools: { listChanged: false } },

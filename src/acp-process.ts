@@ -43,23 +43,9 @@ export interface AcpSessionUpdate {
   title?: string
   status?: string
   kind?: string
-  mcpServerName?: string
-  mcpToolName?: string
-  _meta?: AcpToolCallMeta
   configOptions?: AcpConfigOption[]
   used?: number
   size?: number
-  [key: string]: unknown
-}
-
-/** Structured MCP metadata the agent reports for one tool call. */
-export interface AcpToolCallMeta {
-  mcpServerName?: string
-  serverName?: string
-  server?: string
-  mcpToolName?: string
-  toolName?: string
-  tool?: string
   [key: string]: unknown
 }
 
@@ -116,9 +102,6 @@ export interface AcpPermissionRequest {
     title?: string
     kind?: string
     rawInput?: unknown
-    mcpServerName?: string
-    mcpToolName?: string
-    _meta?: AcpToolCallMeta
   }
   options: { optionId: string; name?: string; kind: string }[]
 }

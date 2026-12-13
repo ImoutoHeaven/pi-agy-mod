@@ -41,6 +41,10 @@ export default function (
   pi: ExtensionAPI,
   host: Partial<Pick<RuntimeHost, 'runCommand' | 'spawnAcp' | 'quotaNow'>> & {
     createRuntime?: (runtimeHost: RuntimeHost) => AntigravityRuntime
+    /**
+     * @internal Test-harness-only opt-out for offline `tests/fake-agy.mjs`
+     * suites without `dbghelp.dll`; never exposed via env vars.
+     */
     requireDoorstop?: boolean
   } = {},
 ) {

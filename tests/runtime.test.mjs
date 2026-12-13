@@ -31,9 +31,14 @@ import {
   wireMessageKey,
 } from '../src/history.ts'
 import { JsonRpcRemoteError } from '../src/jsonrpc.ts'
-import { CALL_TOOL_NAME, consumeToolDelta, toBridgeTools } from '../src/mcp-bridge.ts'
+import {
+  CALL_TOOL_NAME,
+  MCP_SERVER_NAME,
+  consumeToolDelta,
+  toBridgeTools,
+} from '../src/mcp-bridge.ts'
 import { streamPi } from '../src/pi-stream.ts'
-import { binaryFingerprint } from '../src/preflight.ts'
+import { binaryFingerprint, REQUIRED_DOORSTOP_MODS } from '../src/preflight.ts'
 import { LlmError } from '../src/protocol.ts'
 import {
   AntigravityRuntime,
@@ -14593,5 +14598,405 @@ test('idle sweep preserves poisonedSignature and needsRebuild on session-less is
   } finally {
     nextForkSpy.mock.restore()
     nextNewSpy.mock.restore()
+  }
+})
+
+test('DP1: native eager MCP dual-insurance flags emitted on session/new, session/resume, and session/fork, omitted on toolless ephemeral & warmup, and REQUIRED_DOORSTOP_MODS retains no-lazy-mcp.json', async (t) => {
+  assert.equal(
+    REQUIRED_DOORSTOP_MODS.includes('no-lazy-mcp.json'),
+    true,
+    'REQUIRED_DOORSTOP_MODS must retain no-lazy-mcp.json fallback',
+  )
+
+  let now = 1_000
+  const { runtime } = makeRuntime(t, {
+    config: { idleSessionTtlMs: 1_000 },
+    monotonicNow: () => now,
+  })
+  const newCalls = []
+  const resumeCalls = []
+  const forkCalls = []
+
+  const origNew = AcpProcess.prototype.newSession
+  const origResume = AcpProcess.prototype.resumeSession
+  const origFork = AcpProcess.prototype.forkSession
+  const newSpy = t.mock.method(AcpProcess.prototype, 'newSession', function (params, listener, timeoutMs) {
+    newCalls.push(params)
+    return origNew.call(this, params, listener, timeoutMs)
+  })
+  const resumeSpy = t.mock.method(AcpProcess.prototype, 'resumeSession', function (params, listener, timeoutMs) {
+    resumeCalls.push(params)
+    return origResume.call(this, params, listener, timeoutMs)
+  })
+  const forkSpy = t.mock.method(AcpProcess.prototype, 'forkSession', function (params, listener, timeoutMs) {
+    forkCalls.push(params)
+    return origFork.call(this, params, listener, timeoutMs)
+  })
+
+  try {
+    const assertEagerFlags = (params, label) => {
+      assert.equal(params.mcpServers.length, 1, `${label}: expected 1 MCP server`)
+      assert.equal(params.mcpServers[0].name, MCP_SERVER_NAME, `${label}: server name`)
+      assert.deepEqual(
+        params.mcpServers[0]._meta,
+        { antigravity: { forceAllToolsEager: true } },
+        `${label}: forceAllToolsEager`,
+      )
+      assert.deepEqual(
+        params._meta?.antigravity?.eagerMcpServers,
+        [MCP_SERVER_NAME],
+        `${label}: eagerMcpServers`,
+      )
+      assert.ok(
+        typeof params._meta?.antigravity?.systemPrompt?.append === 'string' &&
+          params._meta.antigravity.systemPrompt.append.length > 0,
+        `${label}: systemPrompt.append`,
+      )
+    }
+
+    // 1. Warmup sends mcpServers: [] with no _meta.
+    await runtime.warmup()
+    assert.equal(newCalls.length, 1)
+    assert.deepEqual(newCalls[0].mcpServers, [])
+    assert.equal(newCalls[0]._meta, undefined)
+
+    // 2. Toolless ephemeral without system sends mcpServers: [] and omits _meta; with system omits eagerMcpServers.
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        ephemeral: true,
+        tools: [],
+        messages: [{ id: 'eu1', role: 'user', content: [{ type: 'text', text: 'SAY ephem-bare' }] }],
+      }),
+    )
+    assert.equal(newCalls.length, 2)
+    assert.deepEqual(newCalls[1].mcpServers, [])
+    assert.equal(newCalls[1]._meta, undefined)
+
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        ephemeral: true,
+        system: 'Ephemeral sys.',
+        tools: [],
+        messages: [{ id: 'eu2', role: 'user', content: [{ type: 'text', text: 'SAY ephem-sys' }] }],
+      }),
+    )
+    assert.equal(newCalls.length, 3)
+    assert.deepEqual(newCalls[2].mcpServers, [])
+    assert.equal(newCalls[2]._meta?.antigravity?.eagerMcpServers, undefined)
+    assert.equal(newCalls[2]._meta?.antigravity?.systemPrompt?.append, 'Ephemeral sys.')
+
+    // 3. Normal session/new emits eager dual-insurance flags.
+    const tools = [
+      {
+        name: 'echo',
+        description: 'Echo text',
+        parameters: { type: 'object', properties: { text: { type: 'string' } } },
+      },
+    ]
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'SAY turn1' }] }
+    const chunks1 = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-DP1',
+        system: 'Sys.',
+        tools,
+        messages: [u1],
+      }),
+    )
+    assert.equal(newCalls.length, 4)
+    assertEagerFlags(newCalls[3], 'session/new')
+
+    const a1 = makeOwnAssistant('a1', chunks1)
+    const cp1 = captureAnchoredCheckpoint(runtime, 'S-DP1', 'a1', a1)
+    assert.ok(cp1)
+
+    // 4. Idle sweep -> session/resume emits eager dual-insurance flags.
+    now += 2_000
+    await runtime.sweep()
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-DP1',
+        system: 'Sys.',
+        tools,
+        messages: [u1, a1, { id: 'u2', role: 'user', content: [{ type: 'text', text: 'SAY turn2' }] }],
+      }),
+    )
+    assert.equal(resumeCalls.length, 1)
+    assertEagerFlags(resumeCalls[0], 'idle session/resume')
+
+    // 5. Checkpoint revert -> session/fork + truncate -> post-truncate session/resume both emit eager flags.
+    await runtime.resetConversation('S-DP1', { preserveArtifacts: true })
+    stageCheckpoint(runtime, 'S-DP1', cp1)
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-DP1',
+        system: 'Sys.',
+        tools,
+        messages: [
+          u1,
+          a1,
+          { id: 'u2b', role: 'user', content: [{ type: 'text', text: 'SAY branch2' }] },
+        ],
+      }),
+    )
+    assert.equal(forkCalls.length, 1)
+    assertEagerFlags(forkCalls[0], 'session/fork')
+    assert.equal(resumeCalls.length, 2)
+    assertEagerFlags(resumeCalls[1], 'post-truncate session/resume')
+  } finally {
+    newSpy.mock.restore()
+    resumeSpy.mock.restore()
+    forkSpy.mock.restore()
+  }
+})
+
+test('DP2: minimal onPermission trust boundary (active-turn allow_once incl. mcp__github__list_issues, inactive reject_once, cross-session/cross-tenant/disposed/toolless cancelled, malformed options)', async (t) => {
+  let now = 1_000
+  const { runtime } = makeRuntime(t, {
+    config: { idleSessionTtlMs: 1_000 },
+    monotonicNow: () => now,
+  })
+  const listeners = []
+  const resumedListeners = []
+  const observedPermissions = []
+  let activeChecks = null
+  const stdOptions = [
+    { optionId: 'allow-once', name: 'Allow once', kind: 'allow_once' },
+    { optionId: 'reject-once', name: 'Reject', kind: 'reject_once' },
+  ]
+  const wrapListener = (params, listener) => ({
+    ...listener,
+    onPermission: (request) => {
+      const outcome = listener.onPermission(request)
+      observedPermissions.push({
+        sessionId: request.sessionId,
+        hasMcp: params.mcpServers.length > 0,
+        outcome,
+      })
+      if (activeChecks === null && params.mcpServers.length > 0 && outcome?.outcome === 'selected') {
+        activeChecks = {
+          crossSession: listener.onPermission({ sessionId: 'other-session', options: stdOptions }),
+          malformedOnly: listener.onPermission({
+            sessionId: request.sessionId,
+            options: [
+              null,
+              'bad',
+              42,
+              { kind: 'allow_once', optionId: '' },
+              { kind: 'allow_once', optionId: 123 },
+              { kind: 'allow_always', optionId: 'allow-always' },
+            ],
+          }),
+          nonArray: listener.onPermission({ sessionId: request.sessionId, options: 'bad' }),
+          mixedValid: listener.onPermission({
+            sessionId: request.sessionId,
+            options: [null, { kind: 'allow_once', optionId: '' }, { kind: 'allow_once', optionId: 'allow-valid' }],
+          }),
+        }
+      }
+      return outcome
+    },
+  })
+  const origNew = AcpProcess.prototype.newSession
+  const newSpy = t.mock.method(AcpProcess.prototype, 'newSession', async function (params, listener, timeoutMs) {
+    const res = await origNew.call(this, params, wrapListener(params, listener), timeoutMs)
+    listeners.push({ sessionId: res.sessionId, listener, hasMcp: params.mcpServers.length > 0 })
+    return res
+  })
+  const origResume = AcpProcess.prototype.resumeSession
+  const resumeSpy = t.mock.method(AcpProcess.prototype, 'resumeSession', async function (params, listener, timeoutMs) {
+    const res = await origResume.call(this, params, wrapListener(params, listener), timeoutMs)
+    resumedListeners.push({ sessionId: res.sessionId, listener, hasMcp: params.mcpServers.length > 0 })
+    return res
+  })
+
+  try {
+    // 1. Active turn allow_once (including mcp__github__list_issues) + cross-session/malformed checks while active.
+    const tools = [
+      {
+        name: 'mcp__github__list_issues',
+        description: 'List GitHub issues',
+        parameters: { type: 'object', properties: { repo: { type: 'string' } } },
+      },
+    ]
+    const u1 = {
+      id: 'u1',
+      role: 'user',
+      content: [{ type: 'text', text: 'CALL mcp__github__list_issues {"repo":"o/r"}' }],
+    }
+    const parkChunks = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-DP2',
+        system: 'Sys.',
+        tools,
+        messages: [u1],
+      }),
+    )
+    const tc = parkChunks.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    assert.ok(tc, 'expected mcp__github__list_issues tool-call chunk')
+    assert.equal(tc.name, 'mcp__github__list_issues')
+    assert.deepEqual(JSON.parse(tc.arguments), { repo: 'o/r' })
+    assert.equal(observedPermissions.length, 1)
+    assert.deepEqual(observedPermissions[0].outcome, { outcome: 'selected', optionId: 'allow-once' })
+    assert.ok(activeChecks)
+    assert.deepEqual(activeChecks.crossSession, { outcome: 'cancelled' })
+    assert.deepEqual(activeChecks.malformedOnly, { outcome: 'cancelled' })
+    assert.deepEqual(activeChecks.nonArray, { outcome: 'cancelled' })
+    assert.deepEqual(activeChecks.mixedValid, { outcome: 'selected', optionId: 'allow-valid' })
+
+    // Complete parked turn cleanly with raw <harness_tool_update> payload.
+    const rawToolPayload = '<harness_tool_update>raw-tool-result</harness_tool_update>'
+    const a1Park = { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tc] }
+    const tr1 = { id: 'tr1', role: 'tool', toolCallId: tc.id, content: [{ type: 'text', text: rawToolPayload }] }
+    const doneChunks = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-DP2',
+        system: 'Sys.',
+        tools,
+        messages: [u1, a1Park, tr1],
+      }),
+    )
+    assert.ok(textFromChunks(doneChunks).includes(`RESULT(mcp__github__list_issues)=${rawToolPayload}`))
+
+    // 2. Inactive turn on matching session returns reject_once; malformed reject_once returns cancelled.
+    const entry1 = listeners.find((l) => l.hasMcp)
+    assert.deepEqual(
+      entry1.listener.onPermission({ sessionId: entry1.sessionId, options: stdOptions }),
+      { outcome: 'selected', optionId: 'reject-once' },
+    )
+    assert.deepEqual(
+      entry1.listener.onPermission({
+        sessionId: entry1.sessionId,
+        options: [null, { kind: 'reject_once', optionId: '' }, { kind: 'allow_once', optionId: 'allow-once' }],
+      }),
+      { outcome: 'cancelled' },
+    )
+
+    // 3. Cross-tenant: idle sweep + resume keeps the SAME conversation and SAME sessionId with a new tenantKey.
+    const a1Done = makeOwnAssistant('a1-done', doneChunks)
+    now += 2_000
+    await runtime.sweep()
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-DP2',
+        system: 'Sys.',
+        tools,
+        messages: [
+          u1,
+          a1Park,
+          tr1,
+          a1Done,
+          { id: 'u2-resume', role: 'user', content: [{ type: 'text', text: 'SAY resumed-same-sid' }] },
+        ],
+      }),
+    )
+    assert.equal(resumedListeners.length, 1)
+    assert.equal(resumedListeners[0].sessionId, entry1.sessionId)
+    assert.equal(runtime.conversations.get('S-DP2')?.session?.sessionId, entry1.sessionId)
+    assert.deepEqual(
+      entry1.listener.onPermission({ sessionId: entry1.sessionId, options: stdOptions }),
+      { outcome: 'cancelled' },
+    )
+
+    // Replacing the session with a new sessionId also invalidates the prior tenant's listener.
+    await runtime.resetConversation('S-DP2')
+    await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-DP2',
+        system: 'Sys.',
+        tools,
+        messages: [{ id: 'u2', role: 'user', content: [{ type: 'text', text: 'SAY replacement' }] }],
+      }),
+    )
+    const entry2 = listeners.at(-1)
+    assert.notEqual(entry2.sessionId, entry1.sessionId)
+    assert.deepEqual(
+      resumedListeners[0].listener.onPermission({ sessionId: entry1.sessionId, options: stdOptions }),
+      { outcome: 'cancelled' },
+    )
+
+    // 4. Toolless ephemeral session (exposeMcp === false) refuses live permission prompts with cancelled.
+    const obsBeforeEphem = observedPermissions.length
+    const ephemChunks = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        ephemeral: true,
+        tools: [],
+        messages: [{ id: 'eu1', role: 'user', content: [{ type: 'text', text: 'CALL echo {}' }] }],
+      }),
+    )
+    const ephemEntry = listeners.at(-1)
+    assert.equal(ephemEntry.hasMcp, false)
+    assert.equal(observedPermissions.length, obsBeforeEphem + 1)
+    assert.equal(observedPermissions.at(-1).hasMcp, false)
+    assert.deepEqual(observedPermissions.at(-1).outcome, { outcome: 'cancelled' })
+    assert.ok(textFromChunks(ephemChunks).includes('RESULT(echo)=PERMISSION_CANCELLED'))
+
+    // 5. Disposed runtime (this.lifecycle !== 'active') returns cancelled while conv.session & conv.turn.isActive are still live.
+    const liveStream = runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-DP2-DISPOSE',
+      system: 'Sys.',
+      tools,
+      messages: [
+        {
+          id: 'u-disp',
+          role: 'user',
+          content: [{ type: 'text', text: 'SAY live-before-dispose\nWAIT_CANCEL' }],
+        },
+      ],
+    })
+    const liveIter = liveStream[Symbol.asyncIterator]()
+    while (true) {
+      const next = await liveIter.next()
+      assert.equal(next.done, false, 'expected live text-delta before stream ends')
+      if (next.value.type === 'text-delta') break
+    }
+    const disposeEntry = listeners.at(-1)
+    const disposeConv = runtime.conversations.get('S-DP2-DISPOSE')
+    assert.equal(disposeConv?.session?.sessionId, disposeEntry.sessionId)
+    assert.equal(disposeConv?.turn?.isActive, true)
+
+    let duringDisposeOutcome
+    let sawCancelHook = false
+    const origCancel = AcpProcess.prototype.cancel
+    const cancelSpy = t.mock.method(AcpProcess.prototype, 'cancel', function (sid) {
+      if (sid === disposeEntry.sessionId) {
+        sawCancelHook = true
+        assert.equal(disposeConv.session?.sessionId, disposeEntry.sessionId)
+        assert.equal(disposeConv.turn?.isActive, true)
+        duringDisposeOutcome = disposeEntry.listener.onPermission({
+          sessionId: disposeEntry.sessionId,
+          options: stdOptions,
+        })
+      }
+      return origCancel.call(this, sid)
+    })
+    try {
+      const drainLive = (async () => {
+        while (!(await liveIter.next()).done) {}
+      })().catch(() => {})
+      await runtime.dispose()
+      await drainLive
+      assert.equal(sawCancelHook, true)
+      assert.deepEqual(duringDisposeOutcome, { outcome: 'cancelled' })
+    } finally {
+      cancelSpy.mock.restore()
+    }
+    assert.deepEqual(
+      entry2.listener.onPermission({ sessionId: entry2.sessionId, options: stdOptions }),
+      { outcome: 'cancelled' },
+    )
+  } finally {
+    newSpy.mock.restore()
+    resumeSpy.mock.restore()
   }
 })

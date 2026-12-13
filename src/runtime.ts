@@ -72,12 +72,6 @@ import {
   type BridgeToolResult,
 } from './mcp-bridge.ts'
 import {
-  isEmptyInput,
-  recordReportedToolCall,
-  structuredToolMeta,
-  type ReportedToolCall,
-} from './permissions.ts'
-import {
   assertDoorstopAligned,
   assertSupportedAgyVersion,
   binaryFingerprint,
@@ -260,6 +254,25 @@ export interface RuntimeStatus {
   }
 }
 
+interface AcpHttpMcpServerSpec {
+  readonly type: 'http'
+  readonly name: string
+  readonly url: string
+  readonly headers: readonly { readonly name: string; readonly value: string }[]
+  readonly _meta: {
+    readonly antigravity: {
+      readonly forceAllToolsEager: true
+    }
+  }
+}
+
+interface AcpSessionOpenMeta {
+  readonly antigravity: {
+    readonly systemPrompt?: { readonly append: string }
+    readonly eagerMcpServers?: readonly string[]
+  }
+}
+
 interface LiveSession {
   readonly sessionId: string
   readonly process: AcpProcess
@@ -268,7 +281,6 @@ interface LiveSession {
   readonly advertisedTools: readonly BridgeTool[]
   readonly advertisedToolDigests: ReadonlyMap<string, string>
   readonly knownTools: Map<string, string>
-  readonly reportedToolCalls: Map<string, ReportedToolCall>
   model: string | undefined
   effort: Effort | undefined
   metaFloorIdx: number | null
@@ -280,7 +292,6 @@ interface TenantBinding {
   readonly conv: Conversation
   readonly secret: string
   readonly advertisedTools: readonly BridgeTool[]
-  mcpSeen: boolean
 }
 
 interface UncommittedToolSegment extends ToolProofSegment {
@@ -5842,17 +5853,8 @@ export class AntigravityRuntime {
     expectedTrajectoryDigest: string | undefined,
     ctx: {
       cwd: string
-      mcpServers: {
-        type: 'http'
-        name: string
-        url: string
-        headers: { name: string; value: string }[]
-      }[]
-      _meta?: {
-        antigravity: {
-          systemPrompt: { append: string }
-        }
-      }
+      mcpServers: readonly AcpHttpMcpServerSpec[]
+      _meta?: AcpSessionOpenMeta
       listener: AcpSessionListener
       resetPendingConfig?: () => void
     },
@@ -6045,17 +6047,8 @@ export class AntigravityRuntime {
       assertValid?: () => void
       open: (ctx: {
         cwd: string
-        mcpServers: {
-          type: 'http'
-          name: string
-          url: string
-          headers: { name: string; value: string }[]
-        }[]
-        _meta?: {
-          antigravity: {
-            systemPrompt: { append: string }
-          }
-        }
+        mcpServers: readonly AcpHttpMcpServerSpec[]
+        _meta?: AcpSessionOpenMeta
         listener: AcpSessionListener
         resetPendingConfig: () => void
       }) => Promise<AcpSessionResult>
@@ -6125,19 +6118,13 @@ export class AntigravityRuntime {
       }
 
       const tenantKey = randomBytes(16).toString('hex')
-      let mcpServers: {
-        type: 'http'
-        name: string
-        url: string
-        headers: { name: string; value: string }[]
-      }[] = []
+      let mcpServers: AcpHttpMcpServerSpec[] = []
       if (exposeMcp) {
         const tenantSecret = randomBytes(24).toString('hex')
         this.tenants.set(tenantKey, {
           conv,
           secret: tenantSecret,
           advertisedTools: options.advertisedTools,
-          mcpSeen: false,
         })
         mcpServers = [
           {
@@ -6147,6 +6134,7 @@ export class AntigravityRuntime {
             headers: [
               { name: 'Authorization', value: `Bearer ${tenantSecret}` },
             ],
+            _meta: { antigravity: { forceAllToolsEager: true } },
           },
         ]
       }
@@ -6155,13 +6143,13 @@ export class AntigravityRuntime {
         hasHistory: options.hasHistory,
         hasTools: exposeMcp,
       })
-      const _meta =
-        append.length > 0
-          ? {
-              antigravity: {
-                systemPrompt: { append },
-              },
-            }
+      const antigravityMeta: AcpSessionOpenMeta['antigravity'] = {
+        ...(append.length > 0 ? { systemPrompt: { append } } : {}),
+        ...(exposeMcp ? { eagerMcpServers: [MCP_SERVER_NAME] } : {}),
+      }
+      const _meta: AcpSessionOpenMeta | undefined =
+        append.length > 0 || exposeMcp
+          ? { antigravity: antigravityMeta }
           : undefined
       let pendingConfigOptions: AcpConfigOption[] | undefined
       let openingClosed = false
@@ -6209,14 +6197,23 @@ export class AntigravityRuntime {
             }
             return
           }
-          recordReportedToolCall(session, update)
           conv.turn.onUpdate(update)
         },
         onPermission: exposeMcp
-          ? (request: AcpPermissionRequest) =>
-              conv.session?.tenantKey === tenantKey
-                ? this.answerPermission(conv, request)
-                : ({ outcome: 'cancelled' } as const)
+          ? (request: AcpPermissionRequest) => {
+              if (this.lifecycle !== 'active') return { outcome: 'cancelled' } as const
+              const session = conv.session
+              if (
+                !session ||
+                session.tenantKey !== tenantKey ||
+                request.sessionId !== session.sessionId
+              ) {
+                return { outcome: 'cancelled' } as const
+              }
+              return conv.turn?.isActive
+                ? pickPermission(request.options, 'allow_once')
+                : pickPermission(request.options, 'reject_once')
+            }
           : () => ({ outcome: 'cancelled' } as const),
       }
 
@@ -6237,7 +6234,6 @@ export class AntigravityRuntime {
         pendingConfigOptions = undefined
         if (exposeMcp) {
           this.tenants.delete(tenantKey)
-          this.bridge.forgetTenant(tenantKey)
         }
         throw error
       }
@@ -6273,7 +6269,6 @@ export class AntigravityRuntime {
         pendingConfigOptions = undefined
         if (exposeMcp) {
           this.tenants.delete(tenantKey)
-          this.bridge.forgetTenant(tenantKey)
         }
         proc.detachListener(active.sessionId)
         this.closingSessionSlots.set(conv.key, active.sessionId)
@@ -6333,7 +6328,6 @@ export class AntigravityRuntime {
         advertisedTools: options.advertisedTools,
         advertisedToolDigests: options.advertisedToolDigests,
         knownTools: options.knownTools,
-        reportedToolCalls: new Map(),
         model: undefined,
         effort: undefined,
         metaFloorIdx: options.metaFloorIdx,
@@ -6402,69 +6396,6 @@ export class AntigravityRuntime {
     this.resetConversationTracking(conv)
   }
 
-  private answerPermission(
-    conv: Conversation,
-    request: AcpPermissionRequest,
-  ): AcpPermissionOutcome {
-    const session = conv.session
-    if (!session || !conv.turn || !conv.turn.isActive) {
-      return pickPermission(request.options, 'reject_once')
-    }
-    const tenant = this.tenants.get(session.tenantKey)
-    const callId = request.toolCall?.toolCallId
-    const reported = callId ? session.reportedToolCalls.get(callId) : undefined
-    const reqMeta = structuredToolMeta(request.toolCall)
-    const serverName = reported?.serverName ?? reqMeta.serverName
-    const toolName = reported?.toolName ?? reqMeta.toolName
-    const conflict =
-      reported?.conflict === true ||
-      reqMeta.conflict === true ||
-      (reported?.serverName !== undefined &&
-        reqMeta.serverName !== undefined &&
-        reported.serverName !== reqMeta.serverName) ||
-      (reported?.toolName !== undefined &&
-        reqMeta.toolName !== undefined &&
-        reported.toolName !== reqMeta.toolName) ||
-      (reported?.kind !== undefined &&
-        request.toolCall?.kind !== undefined &&
-        reported.kind !== request.toolCall.kind)
-
-    if (conflict) return pickPermission(request.options, 'reject_once')
-
-    const effectiveKind = reported?.kind ?? request.toolCall?.kind
-    const mcpVerified =
-      tenant?.mcpSeen === true || this.bridge.hasHandshake(session.tenantKey)
-    const isUnprefixedMcp =
-      serverName === undefined &&
-      mcpVerified &&
-      (effectiveKind === undefined || effectiveKind === 'other')
-    if (
-      (serverName === MCP_SERVER_NAME || isUnprefixedMcp) &&
-      toolName !== undefined
-    ) {
-      const allowed =
-        toolName === CALL_TOOL_NAME ||
-        session.advertisedToolDigests.has(toolName)
-      return pickPermission(
-        request.options,
-        allowed ? 'allow_once' : 'reject_once',
-      )
-    }
-
-    // Narrow probe allowance: identity-less `kind === 'other'` with empty input after MCP handshake.
-    if (
-      serverName === undefined &&
-      toolName === undefined &&
-      effectiveKind === 'other' &&
-      isEmptyInput(request.toolCall?.rawInput) &&
-      mcpVerified
-    ) {
-      return pickPermission(request.options, 'allow_once')
-    }
-
-    return pickPermission(request.options, 'reject_once')
-  }
-
   private authorizeTenant(
     tenantKey: string | undefined,
     bearerToken: string | undefined,
@@ -6500,7 +6431,6 @@ export class AntigravityRuntime {
     if (!tenantKey) return []
     const tenant = this.tenants.get(tenantKey)
     if (!tenant) return []
-    tenant.mcpSeen = true
     return [
       ...tenant.advertisedTools.filter((t) => t.name !== CALL_TOOL_NAME),
       CALL_TOOL,
@@ -6559,7 +6489,6 @@ export class AntigravityRuntime {
     if (request.signal.aborted) {
       return toolError('The agent cancelled this tool call.')
     }
-    tenant.mcpSeen = true
     let name = request.name
     let args = request.arguments
     let wireName: string | undefined
@@ -6592,12 +6521,22 @@ export class AntigravityRuntime {
   private async runPreflight(): Promise<PreflightResult> {
     this.shutdown.signal.throwIfAborted()
     if (this.preflight !== undefined && this.preflightFingerprint === undefined) {
+      if (this.host.config.requireDoorstop) {
+        assertDoorstopAligned(this.preflight.binary)
+      }
       return this.preflight
     }
     const binary = resolveAgyBinary(this.host.config.command)
     const fp = binaryFingerprint(binary)
     this.catalog.syncBinaryFingerprint(fp)
-    if (this.preflight !== undefined && this.preflightFingerprint === fp) {
+    if (
+      this.preflight !== undefined &&
+      this.preflight.binary === binary &&
+      this.preflightFingerprint === fp
+    ) {
+      if (this.host.config.requireDoorstop) {
+        assertDoorstopAligned(binary)
+      }
       return this.preflight
     }
     if (this.preflightPromise !== undefined) return this.preflightPromise
@@ -7012,7 +6951,6 @@ export class AntigravityRuntime {
   private clearSession(conv: Conversation): void {
     if (conv.session !== undefined) {
       this.tenants.delete(conv.session.tenantKey)
-      this.bridge.forgetTenant(conv.session.tenantKey)
       conv.session = undefined
     }
   }
@@ -7436,7 +7374,13 @@ function pickPermission(
   kind: 'allow_once' | 'reject_once',
 ): AcpPermissionOutcome {
   const match = Array.isArray(options)
-    ? options.find((o) => o.kind === kind)
+    ? options.find(
+        (o) =>
+          isRecord(o) &&
+          o.kind === kind &&
+          typeof o.optionId === 'string' &&
+          o.optionId.length > 0,
+      )
     : undefined
   return match
     ? { outcome: 'selected', optionId: match.optionId }

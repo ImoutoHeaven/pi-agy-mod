@@ -785,7 +785,7 @@ test('safe-point model and effort switch updates ACP configOptions, and mid-batc
   assert.ok(dbSteps.some((r) => r.step_type === 15 && r.status === 3))
 })
 
-test('tool preview cancel (ACP refusal to stop and Pi terminate) yields zero Pi executions and cleanly settles next turn', async (t) => {
+test('tool preview cancel (Pi terminate) yields zero Pi executions and cleanly settles next turn', async (t) => {
   let blockTools = false
   const h = await createBoundaryHarness(t, {
     neutralExtension: (pi) => {
@@ -800,25 +800,8 @@ test('tool preview cancel (ACP refusal to stop and Pi terminate) yields zero Pi 
     },
   })
 
-  // 1. ACP tool preview rejected before toolUse -> stop with 0 Pi tool executions.
-  await h.session.prompt('SPOOFCALL calc_tool {"value":"spoof"}')
-  assert.equal(h.extensionErrors.length, 0)
-  assert.equal(
-    h.toolExecCounts.get('calc_tool') ?? 0,
-    0,
-    'refused ACP tool preview must yield stop with zero Pi tool executions',
-  )
-  const spoofAssistant = h.session.state.messages
-    .filter((m) => m.role === 'assistant')
-    .at(-1)
-  assert.equal(spoofAssistant?.stopReason, 'stop')
-  assert.equal(
-    spoofAssistant.content.some((b) => b.type === 'toolCall'),
-    false,
-  )
-
-  // 2. Pi tool_call preview cancel with terminate: true stops Turn 2 with 0 executions,
-  // and Turn 3 delivers the cancelled result and new user prompt cleanly.
+  // Pi tool_call preview cancel with terminate: true stops Turn 1 with 0 executions,
+  // and Turn 2 delivers the cancelled result and new user prompt cleanly.
   blockTools = true
   const promptsBeforeBlocked = h.acpTrace.prompts.length
   await h.session.prompt('INPLACE_CALL calc_tool {"value":"never-run"}')

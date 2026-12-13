@@ -705,7 +705,7 @@ export function assertDoorstopAligned(
       : env.AGY_DOORSTOP_DISABLE
   if (disabled === '1') {
     throw configError(
-      'antigravity-acp: AGY_DOORSTOP_DISABLE=1 disables required doorstop patches; unset AGY_DOORSTOP_DISABLE or set requireDoorstop to false',
+      'antigravity-acp: AGY_DOORSTOP_DISABLE=1 disables required doorstop patches; unset AGY_DOORSTOP_DISABLE',
     )
   }
   if (!binaryPath) {
