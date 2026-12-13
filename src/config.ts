@@ -1,6 +1,6 @@
-import { mkdirSync, readFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { atomicWriteFile, isRecord } from './util.ts'
+import { atomicWriteFile, ensureRealDirectory, isRecord } from './util.ts'
 
 /** Unified 1M context window enforced natively by `agy-mods/context-1m.json`. */
 export const CONTEXT_WINDOW_1M = 1_000_000
@@ -108,7 +108,7 @@ export function writeQuotaDisplayPreference(
 ): void {
   const path = join(home, SETTINGS_FILE)
   try {
-    mkdirSync(home, { recursive: true })
+    ensureRealDirectory(home, [])
     const existing = readJson(path)
     const content = `${JSON.stringify({ ...existing, quotaDisplay }, null, 2)}\n`
     atomicWriteFile(path, content)

@@ -795,6 +795,19 @@ export function readSessionTurnData(
                 continue
               }
             }
+            const prevError =
+              lastSignificant?.kind === 'error' ? lastSignificant : undefined
+            const preservedExecValid =
+              prevError !== undefined
+                ? !sawInputSinceError &&
+                  prevError.executionIdValid &&
+                  execRes.ok &&
+                  prevError.executionId === execRes.executionId
+                : execRes.ok
+            const preservedExecId =
+              preservedExecValid && execRes.ok
+                ? execRes.executionId
+                : undefined
             lastSignificant = {
               kind: 'error',
               idx,
@@ -802,13 +815,14 @@ export function readSessionTurnData(
               status,
               ...(errInfo.hasMalformedEcho ? { hasMalformedEcho: true } : {}),
               errorText: errInfo.text,
-              ...(execRes.ok && execRes.executionId !== undefined
-                ? { executionId: execRes.executionId }
+              ...(preservedExecId !== undefined
+                ? { executionId: preservedExecId }
                 : {}),
-              executionIdValid: execRes.ok,
+              executionIdValid: preservedExecValid,
               reachedModelAtStep: seenModel,
             }
-            sawInputSinceError = false
+            sawInputSinceError =
+              prevError !== undefined ? sawInputSinceError : false
             latestPlannerTruncatedOrUndecodable = false
             continue
           }
@@ -891,22 +905,23 @@ export function readSessionTurnData(
 
             if (hasNonBenignError || hasStructuredMalformed) {
               const errorText = errParts.join(' | ')
+              const prevError =
+                lastSignificant?.kind === 'error' ? lastSignificant : undefined
+              const preservedExecValid =
+                prevError !== undefined
+                  ? !sawInputSinceError &&
+                    prevError.executionIdValid &&
+                    plannerExecIdValid &&
+                    plannerExecId === prevError.executionId
+                  : plannerExecIdValid
+              const preservedExecId = preservedExecValid
+                ? plannerExecId
+                : undefined
               if (
                 errorText.length > 0 ||
-                lastSignificant?.kind !== 'error' ||
-                lastSignificant.errorText.length === 0
+                prevError === undefined ||
+                prevError.errorText.length === 0
               ) {
-                const preservedExecValid =
-                  lastSignificant?.kind === 'error' &&
-                  errorText.length === 0 &&
-                  (!lastSignificant.executionIdValid ||
-                    !plannerExecIdValid ||
-                    plannerExecId !== lastSignificant.executionId)
-                    ? false
-                    : plannerExecIdValid
-                const preservedExecId = preservedExecValid
-                  ? plannerExecId
-                  : undefined
                 lastSignificant = {
                   kind: 'error',
                   idx,
@@ -929,25 +944,23 @@ export function readSessionTurnData(
                   reachedModelAtStep: seenModel,
                 }
               } else {
-                if (
-                  !plannerExecIdValid ||
-                  plannerExecId !== lastSignificant.executionId
-                ) {
-                  lastSignificant.executionIdValid = false
-                  lastSignificant.executionId = undefined
+                if (!preservedExecValid) {
+                  prevError.executionIdValid = false
+                  prevError.executionId = undefined
                 }
                 if (hasStructuredMalformed) {
-                  lastSignificant.structuredMalformedToolCall = true
+                  prevError.structuredMalformedToolCall = true
                 }
                 if (plannerHasMalformedEcho) {
-                  lastSignificant.hasMalformedEcho = true
+                  prevError.hasMalformedEcho = true
                 }
                 if (decodedOk && stopReason !== undefined) {
-                  lastSignificant.stopReason = stopReason
+                  prevError.stopReason = stopReason
                 }
-                lastSignificant.reachedModelAtStep = seenModel
+                prevError.reachedModelAtStep = seenModel
               }
-              sawInputSinceError = false
+              sawInputSinceError =
+                prevError !== undefined ? sawInputSinceError : false
               lastIncompletePlanner = undefined
               latestPlannerTruncatedOrUndecodable = false
               continue

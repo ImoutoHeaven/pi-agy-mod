@@ -351,7 +351,6 @@ export class StreamTextFilter {
   private emittedAny = false
   private stripAllNewlines = false
   private stripMaxNewlines = 0
-  private pendingCr = false
 
   /** Feed one incoming text delta and return the sanitized text ready to emit. */
   push(delta: string): string {
@@ -365,7 +364,6 @@ export class StreamTextFilter {
   flush(): string {
     this.stripAllNewlines = false
     this.stripMaxNewlines = 0
-    this.pendingCr = false
     if (this.suppressing) {
       const unclosed = this.suppressedAcc + this.buffer
       this.buffer = ''
@@ -390,7 +388,6 @@ export class StreamTextFilter {
     this.emittedAny = false
     this.stripAllNewlines = false
     this.stripMaxNewlines = 0
-    this.pendingCr = false
   }
 
   private dedupeDelta(delta: string): string {
@@ -434,12 +431,9 @@ export class StreamTextFilter {
         if (i > 0) this.buffer = this.buffer.slice(i)
         if (this.buffer.length === 0) break
         this.stripAllNewlines = false
-      } else if (this.stripMaxNewlines > 0 || this.pendingCr) {
+      } else if (this.stripMaxNewlines > 0) {
         let i = 0
-        if (this.pendingCr) {
-          this.pendingCr = false
-          if (this.buffer[0] === '\n') i++
-        }
+        let waitForLf = false
         while (i < this.buffer.length && this.stripMaxNewlines > 0) {
           if (this.buffer[i] === '\n') {
             i++
@@ -454,9 +448,7 @@ export class StreamTextFilter {
                 break
               }
             } else {
-              i++
-              this.stripMaxNewlines--
-              this.pendingCr = true
+              waitForLf = true
               break
             }
           } else {
@@ -465,7 +457,7 @@ export class StreamTextFilter {
           }
         }
         if (i > 0) this.buffer = this.buffer.slice(i)
-        if (this.buffer.length === 0) break
+        if (waitForLf || this.buffer.length === 0) break
       }
 
       if (!this.suppressing) {

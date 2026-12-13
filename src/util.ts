@@ -293,7 +293,13 @@ export function ensureRealDirectory(
 /** Whether `target` is strictly contained inside `root`. */
 export function isPathContained(root: string, target: string): boolean {
   const rel = relative(root, target)
-  return rel.length > 0 && !rel.startsWith('..') && !isAbsolute(rel)
+  return (
+    rel.length > 0 &&
+    rel !== '..' &&
+    !rel.startsWith('../') &&
+    !rel.startsWith('..\\') &&
+    !isAbsolute(rel)
+  )
 }
 
 /** `lstatSync` returning `undefined` for `ENOENT` and rethrowing other errors. */

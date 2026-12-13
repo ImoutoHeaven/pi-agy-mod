@@ -570,6 +570,7 @@ export class AntigravityRuntime {
     if (options.signal?.aborted) {
       return abortable(Promise.resolve(), options.signal)
     }
+    this.catalog.syncBinaryFingerprint(this.currentBinaryFingerprint())
     if (!options.force && this.catalog.isCurrent()) return
     if (this.warmupPromise !== undefined) {
       await abortable(this.warmupPromise, options.signal)
@@ -6899,6 +6900,7 @@ export class AntigravityRuntime {
     }
     const binary = resolveAgyBinary(this.host.config.command)
     const fp = binaryFingerprint(binary)
+    this.catalog.syncBinaryFingerprint(fp)
     if (this.preflight !== undefined && this.preflightFingerprint === fp) {
       return this.preflight
     }

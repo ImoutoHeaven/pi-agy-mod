@@ -611,7 +611,8 @@ export function matchPrefixOnly(
         prefix,
         anchor,
         provider,
-        candidate.confirmedOwnIndices,
+        effectiveConfirmedOwn,
+        false,
       )
       const expectedProj = computeCheckpointProjectionDigest({
         systemHash: candidate.systemHash,

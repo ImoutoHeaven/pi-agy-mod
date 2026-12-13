@@ -1175,7 +1175,6 @@ test('/agy-acp status scopes context window summary to active antigravity-acp mo
     JSON.stringify({
       tier: { name: 'Google AI Pro' },
       binaryFingerprint: binaryFingerprint(process.execPath),
-      contextWindows: { 'gemini-4-argon': 512_000 },
     }),
   )
   const h = mountExtension(t, {
@@ -1198,7 +1197,7 @@ test('/agy-acp status scopes context window summary to active antigravity-acp mo
   assert.match(h.notices.at(-1).text, /Context:\s+977K tokens/)
 })
 
-test('extension thinkingLevelMap exposes xhigh and max only when offered and invalidates stale binaryFingerprint contextWindows', async (t) => {
+test('extension thinkingLevelMap exposes xhigh and max only when offered and refreshes stale binaryFingerprint catalog', async (t) => {
   const home = isolateHome(t)
   writeFileSync(
     join(home, 'catalog.json'),
@@ -1206,7 +1205,6 @@ test('extension thinkingLevelMap exposes xhigh and max only when offered and inv
       tier: { name: 'Google AI Pro' },
       models: [{ id: 'gemini-4-argon', name: 'Gemini 4 Argon' }],
       binaryFingerprint: 'stale-binary-fingerprint',
-      contextWindows: { 'gemini-4-argon': 512_000 },
     }),
   )
   const spawnAcp = () => {

@@ -525,6 +525,133 @@ test('onPayload preserves routing metadata, inherits omitted tools, keeps empty 
   const badMessages = await result(runtime, ctx, { onPayload: () => ({ model: 'm', messages: 'nope' }) })
   assert.equal(badMessages.message.stopReason, 'error')
   assert.match(badMessages.message.errorMessage, /messages array/)
+
+  const beforeInvalidCount = seen.length
+  const circularParams = {}
+  circularParams.self = circularParams
+  const invalidCases = [
+    {
+      name: 'null message entry',
+      payload: { model: 'm', messages: [null] },
+      pattern: /messages entries must be objects/,
+    },
+    {
+      name: 'null content block',
+      payload: { model: 'm', messages: [{ role: 'user', content: [null] }] },
+      pattern: /valid content blocks/,
+    },
+    {
+      name: 'non-string text block',
+      payload: {
+        model: 'm',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 123 }] }],
+      },
+      pattern: /valid content blocks/,
+    },
+    {
+      name: 'tool-call block missing arguments',
+      payload: {
+        model: 'm',
+        messages: [
+          {
+            role: 'assistant',
+            source: { kind: 'model', provider: 'antigravity-acp' },
+            content: [{ type: 'tool-call', id: 'c1', name: 't' }],
+          },
+        ],
+      },
+      pattern: /valid content blocks/,
+    },
+    {
+      name: 'image block missing mimeType',
+      payload: {
+        model: 'm',
+        messages: [{ role: 'user', content: [{ type: 'image', data: 'AA==' }] }],
+      },
+      pattern: /valid content blocks/,
+    },
+    {
+      name: 'unknown content block type',
+      payload: {
+        model: 'm',
+        messages: [{ role: 'user', content: [{ type: 'unknown', text: 'x' }] }],
+      },
+      pattern: /valid content blocks/,
+    },
+    {
+      name: 'assistant message missing source',
+      payload: { model: 'm', messages: [{ role: 'assistant', content: [] }] },
+      pattern: /assistant message must include a source object/,
+    },
+    {
+      name: 'assistant message non-string source.kind',
+      payload: {
+        model: 'm',
+        messages: [
+          { role: 'assistant', source: { kind: 1, provider: 'antigravity-acp' }, content: [] },
+        ],
+      },
+      pattern: /assistant message must include a source object/,
+    },
+    {
+      name: 'assistant message non-string source.provider',
+      payload: {
+        model: 'm',
+        messages: [
+          { role: 'assistant', source: { kind: 'model', provider: null }, content: [] },
+        ],
+      },
+      pattern: /assistant message must include a source object/,
+    },
+    {
+      name: 'invalid message role',
+      payload: { model: 'm', messages: [{ role: 'bogus', content: [] }] },
+      pattern: /message role/,
+    },
+    {
+      name: 'missing toolCallId on tool message',
+      payload: { model: 'm', messages: [{ role: 'tool', content: [] }] },
+      pattern: /toolCallId/,
+    },
+    {
+      name: 'null tool entry',
+      payload: { model: 'm', messages: [], tools: [null] },
+      pattern: /tools entries must be objects/,
+    },
+    {
+      name: 'undefined tool parameters',
+      payload: {
+        model: 'm',
+        messages: [],
+        tools: [{ name: 't', description: '', parameters: undefined }],
+      },
+      pattern: /object parameters/,
+    },
+    {
+      name: 'circular tool parameters',
+      payload: {
+        model: 'm',
+        messages: [],
+        tools: [{ name: 't', description: '', parameters: circularParams }],
+      },
+      pattern: /JSON-serializable/,
+    },
+    {
+      name: 'BigInt tool parameters',
+      payload: {
+        model: 'm',
+        messages: [],
+        tools: [{ name: 't', description: '', parameters: { n: 1n } }],
+      },
+      pattern: /JSON-serializable/,
+    },
+  ]
+  for (const c of invalidCases) {
+    const r = await result(runtime, ctx, { onPayload: () => c.payload })
+    assert.equal(r.message.stopReason, 'error', c.name)
+    assert.match(r.message.errorMessage, c.pattern, c.name)
+  }
+  assert.equal(seen.length, beforeInvalidCount)
 })
 
 test('streamPi aligns prompt usage with live context occupancy, prevents false overflow, and preserves genuine overflow and raw lastTurn accounting', async () => {

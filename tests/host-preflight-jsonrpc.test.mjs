@@ -118,7 +118,11 @@ test('atomicWriteFile writes atomically and rejects symlink and directory target
 
 test('isPathContained enforces strict containment inside root', () => {
   assert.equal(isPathContained('/tmp/root', '/tmp/root/a/b'), true)
+  assert.equal(isPathContained('/tmp/root', '/tmp/root/..foo'), true)
+  assert.equal(isPathContained('/tmp/root', '/tmp/root/..dir/a.jsonl'), true)
   assert.equal(isPathContained('/tmp/root', '/tmp/root'), false)
+  assert.equal(isPathContained('/tmp/root', '/tmp/root/..'), false)
+  assert.equal(isPathContained('/tmp/root', '/tmp/root/../escape'), false)
   assert.equal(isPathContained('/tmp/root', '/tmp/root-other/a'), false)
   assert.equal(isPathContained('/tmp/root', '/tmp/outside'), false)
 })

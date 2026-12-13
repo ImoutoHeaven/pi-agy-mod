@@ -3,6 +3,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   readdirSync,
@@ -15,7 +16,7 @@ import {
 } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { PassThrough } from 'node:stream'
+import { PassThrough, Writable } from 'node:stream'
 import {
   isContextOverflow,
   isRetryableAssistantError,
@@ -36,6 +37,7 @@ import {
 import { JsonRpcRemoteError } from '../src/jsonrpc.ts'
 import { CALL_TOOL_NAME, consumeToolDelta, toBridgeTools } from '../src/mcp-bridge.ts'
 import { streamPi } from '../src/pi-stream.ts'
+import { binaryFingerprint } from '../src/preflight.ts'
 import { LlmError } from '../src/protocol.ts'
 import {
   AntigravityRuntime,
@@ -14495,4 +14497,137 @@ test('DP3 E2E: mutated tool result in SQLite emits host.log.warn with mismatch r
     warnLogs.some((m) => m.includes('completed_stream: path=live_dirty') && m.includes('reason=missing_or_mismatched_tool_step')),
     `expected live_dirty mismatch warn log, got: ${JSON.stringify(warnLogs)}`,
   )
+})
+
+test('delayed binary install persists binaryFingerprint and in-place upgrade invalidates observed catalog on non-forced warmup', async (t) => {
+  const root = makeTempDir(t, 'pi-agy-fp-sync-')
+  const makeMockSpawn = (getModels, onSpawn) => () => {
+    onSpawn()
+    const stdout = new PassThrough()
+    const exited = Promise.withResolvers()
+    const replies = {
+      initialize: {
+        protocolVersion: 1,
+        agentInfo: { name: 'Antigravity ACP Server', version: '1.5.29' },
+        agentCapabilities: { promptCapabilities: { image: true, audio: false } },
+      },
+      'session/new': {
+        sessionId: `s-fp-${Math.random().toString(16).slice(2, 8)}`,
+        configOptions: [
+          { id: 'model', options: getModels() },
+          { id: 'thought_level', options: [{ value: 'high' }] },
+        ],
+      },
+      'session/set_config_option': {},
+      'session/close': {},
+    }
+    return {
+      stdout,
+      exited: exited.promise,
+      stderrTail: () => '',
+      terminate: () => exited.resolve({ code: 0, signal: null }),
+      stdin: new Writable({
+        write(data, _encoding, done) {
+          const req = JSON.parse(data)
+          if (req.method === 'session/prompt') {
+            stdout.write(
+              `${JSON.stringify({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: req.params.sessionId,
+                  update: {
+                    sessionUpdate: 'agent_message_chunk',
+                    content: { type: 'text', text: 'ok' },
+                  },
+                },
+              })}\n`,
+            )
+            stdout.write(
+              `${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } })}\n`,
+            )
+          } else {
+            stdout.write(
+              `${JSON.stringify({ jsonrpc: '2.0', id: req.id, result: replies[req.method] ?? {} })}\n`,
+            )
+          }
+          done()
+        },
+      }),
+    }
+  }
+
+  // 1. Delayed install + direct stream() (without warmup) syncs fp in runPreflight() and persists binaryFingerprint.
+  const bin1 = join(root, 'delayed-stream-bin')
+  const home1 = join(root, 'home-stream')
+  const rtStream = new AntigravityRuntime({
+    config: { ...DEFAULT_CONFIG, command: bin1, home: home1, requireDoorstop: false },
+    spawnAcp: makeMockSpawn(
+      () => [{ value: 'gemini-4-argon', name: 'Gemini 4 Argon' }],
+      () => {},
+    ),
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+    log: { info() {}, warn() {} },
+    onModelsChanged() {},
+  })
+  addCleanup(t, () => rtStream.dispose())
+  writeFileSync(bin1, 'v1')
+  chmodSync(bin1, 0o755)
+  const fpStream = binaryFingerprint(bin1)
+  assert.ok(fpStream)
+  const chunks = await collect(
+    rtStream.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-DELAYED-FP',
+      messages: [{ id: 'u1', role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+    }),
+  )
+  assert.equal(chunks.at(-1)?.reason.kind, 'stop')
+  assert.equal(JSON.parse(readFileSync(join(home1, 'catalog.json'), 'utf8')).binaryFingerprint, fpStream)
+
+  // 2. Delayed install + warmup(), then in-place binary upgrade -> non-forced warmup() invalidates observed and re-probes.
+  const bin2 = join(root, 'upgraded-warmup-bin')
+  const home2 = join(root, 'home-warmup')
+  let advertised = [{ value: 'gemini-4-argon', name: 'Gemini 4 Argon' }]
+  let spawnCount = 0
+  const rtWarm = new AntigravityRuntime({
+    config: { ...DEFAULT_CONFIG, command: bin2, home: home2, requireDoorstop: false },
+    spawnAcp: makeMockSpawn(
+      () => advertised,
+      () => {
+        spawnCount++
+      },
+    ),
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+    log: { info() {}, warn() {} },
+    onModelsChanged() {},
+  })
+  addCleanup(t, () => rtWarm.dispose())
+
+  writeFileSync(bin2, 'v1')
+  chmodSync(bin2, 0o755)
+  const fp1 = binaryFingerprint(bin2)
+  assert.ok(fp1)
+  await rtWarm.warmup()
+  assert.equal(spawnCount, 1)
+  assert.equal(JSON.parse(readFileSync(join(home2, 'catalog.json'), 'utf8')).binaryFingerprint, fp1)
+
+  // Upgrade binary in-place (size change guarantees distinct fingerprint).
+  writeFileSync(bin2, 'v2-upgraded-binary')
+  chmodSync(bin2, 0o755)
+  const fp2 = binaryFingerprint(bin2)
+  assert.ok(fp2 && fp2 !== fp1)
+  advertised = [{ value: 'gemini-5-neon', name: 'Gemini 5 Neon' }]
+
+  await rtWarm.warmup()
+  assert.equal(spawnCount, 2, 'non-forced warmup must re-probe after in-place binary upgrade')
+  assert.deepEqual(
+    rtWarm.catalog.list().map((m) => m.id),
+    ['gemini-5-neon'],
+  )
+  assert.equal(JSON.parse(readFileSync(join(home2, 'catalog.json'), 'utf8')).binaryFingerprint, fp2)
+
+  // Subsequent non-forced warmup with unchanged binary skips spawning.
+  await rtWarm.warmup()
+  assert.equal(spawnCount, 2)
 })

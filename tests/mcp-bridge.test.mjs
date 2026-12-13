@@ -344,3 +344,54 @@ test('delayed initialize body after tenant revocation returns 401 without record
   assert.equal(await statusPromise, 401)
   assert.equal(b.hasHandshake('tenant'), false)
 })
+
+test('delayed tools/call body after tenant revocation returns 401 without executing callTool', { timeout: 5_000 }, async (t) => {
+  let active = true
+  let callCount = 0
+  const reqEntered = deferred()
+  const { b, port } = await bridge(t, {
+    authorize: (tenant, token) => active && tenant === 'tenant' && token === 'secret',
+    callTool: async () => {
+      callCount++
+      return { content: [{ type: 'text', text: 'unexpected' }] }
+    },
+    bindCall: (tenant) => {
+      reqEntered.resolve(tenant)
+      return async () => {
+        callCount++
+        return { content: [{ type: 'text', text: 'unexpected' }] }
+      }
+    },
+  })
+  const body = '{"id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}}'
+  const req = request({
+    hostname: '127.0.0.1',
+    port,
+    path: '/mcp/tenant',
+    method: 'POST',
+    headers: {
+      authorization: 'Bearer secret',
+      'content-type': 'application/json',
+      'content-length': Buffer.byteLength(body),
+    },
+    agent: false,
+  })
+  t.after(() => req.destroy())
+  const statusPromise = new Promise((resolve, reject) => {
+    req.on('response', (res) => {
+      res.resume()
+      res.on('end', () => {
+        req.destroy()
+        resolve(res.statusCode)
+      })
+    })
+    req.on('error', reject)
+  })
+  req.write(body.slice(0, 15))
+  await reqEntered.promise
+  active = false
+  b.forgetTenant('tenant')
+  req.end(body.slice(15))
+  assert.equal(await statusPromise, 401)
+  assert.equal(callCount, 0)
+})

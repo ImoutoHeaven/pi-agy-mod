@@ -137,6 +137,13 @@ static void test_pattern_matcher(void) {
     size_t tlen = 0;
     assert(!mod_parse_hex("31 ?? c3", false, tmp, NULL, &tlen));
 
+    /* Pattern length exceeding MOD_MAX_BYTES rejected even when buf_len is larger */
+    uint8_t large_buf[MOD_MAX_BYTES + 16];
+    memset(large_buf, 0, sizeof(large_buf));
+    memset(&pat, 0, sizeof(pat));
+    pat.len = MOD_MAX_BYTES + 1;
+    assert(mod_find_pattern(large_buf, sizeof(large_buf), &pat, &off) == 0);
+
     printf("[PASS] test_pattern_matcher\n");
 }
 
@@ -262,6 +269,74 @@ static void test_json_and_apply(void) {
         "\"pattern\":\"aa\",\"offset\":0,\"patch\":\"11\"}";
     assert(!mod_parse_json(j_pat_with_off, strlen(j_pat_with_off), &spec, err, sizeof(err)));
     assert(strcmp(err, "pattern mode cannot specify offset") == 0);
+
+    /* 10. Direct ModSpec bounds checks reject invalid patch_count and patch_len */
+    uint8_t saved_text[sizeof(fake_text)];
+    memcpy(saved_text, fake_text, sizeof(fake_text));
+
+    ModSpec bad_spec;
+    memset(&bad_spec, 0, sizeof(bad_spec));
+    snprintf(bad_spec.name, sizeof(bad_spec.name), "bounds");
+    bad_spec.enabled = true;
+    snprintf(bad_spec.patches[0].symbol, sizeof(bad_spec.patches[0].symbol), "pkg/mod.Alpha");
+    bad_spec.patches[0].match_mode = MATCH_MODE_OFFSET;
+    bad_spec.patches[0].offset = 0;
+    bad_spec.patches[0].patch[0] = 0x55;
+    bad_spec.patches[0].patch_len = 1;
+
+    bad_spec.patch_count = 0;
+    memset(&log, 0, sizeof(log));
+    assert(!mod_apply(&ctx, &bad_spec, test_write_mem, test_log_fn, &log));
+    assert(log.err_count == 1 && strstr(log.last_msg, "invalid patch count") != NULL);
+    assert(memcmp(fake_text, saved_text, sizeof(fake_text)) == 0);
+
+    bad_spec.patch_count = MOD_MAX_PATCHES + 1;
+    memset(&log, 0, sizeof(log));
+    assert(!mod_apply(&ctx, &bad_spec, test_write_mem, test_log_fn, &log));
+    assert(log.err_count == 1 && strstr(log.last_msg, "invalid patch count") != NULL);
+    assert(memcmp(fake_text, saved_text, sizeof(fake_text)) == 0);
+
+    bad_spec.patch_count = 1;
+    bad_spec.patches[0].patch_len = 0;
+    memset(&log, 0, sizeof(log));
+    assert(!mod_apply(&ctx, &bad_spec, test_write_mem, test_log_fn, &log));
+    assert(log.err_count == 1 && strstr(log.last_msg, "invalid patch length") != NULL);
+    assert(memcmp(fake_text, saved_text, sizeof(fake_text)) == 0);
+
+    bad_spec.patch_count = 1;
+    bad_spec.patches[0].patch_len = MOD_MAX_BYTES + 1;
+    memset(&log, 0, sizeof(log));
+    assert(!mod_apply(&ctx, &bad_spec, test_write_mem, test_log_fn, &log));
+    assert(log.err_count == 1 && strstr(log.last_msg, "invalid patch length") != NULL);
+    assert(memcmp(fake_text, saved_text, sizeof(fake_text)) == 0);
+
+    bad_spec.patches[0].patch_len = 1;
+    bad_spec.patches[0].expected.len = MOD_MAX_BYTES + 1;
+    memset(&log, 0, sizeof(log));
+    assert(!mod_apply(&ctx, &bad_spec, test_write_mem, test_log_fn, &log));
+    assert(log.err_count == 1 && strstr(log.last_msg, "invalid expected length") != NULL);
+    assert(memcmp(fake_text, saved_text, sizeof(fake_text)) == 0);
+
+    bad_spec.patches[0].expected.len = 0;
+    bad_spec.patches[0].match_mode = MATCH_MODE_PATTERN;
+    bad_spec.patches[0].pattern.len = 0;
+    memset(&log, 0, sizeof(log));
+    assert(!mod_apply(&ctx, &bad_spec, test_write_mem, test_log_fn, &log));
+    assert(log.err_count == 1 && strstr(log.last_msg, "invalid pattern length") != NULL);
+    assert(memcmp(fake_text, saved_text, sizeof(fake_text)) == 0);
+
+    bad_spec.patches[0].pattern.len = MOD_MAX_BYTES + 1;
+    memset(&log, 0, sizeof(log));
+    assert(!mod_apply(&ctx, &bad_spec, test_write_mem, test_log_fn, &log));
+    assert(log.err_count == 1 && strstr(log.last_msg, "invalid pattern length") != NULL);
+    assert(memcmp(fake_text, saved_text, sizeof(fake_text)) == 0);
+
+    bad_spec.patches[0].pattern.len = 1;
+    bad_spec.patches[0].match_mode = (ModMatchMode)99;
+    memset(&log, 0, sizeof(log));
+    assert(!mod_apply(&ctx, &bad_spec, test_write_mem, test_log_fn, &log));
+    assert(log.err_count == 1 && strstr(log.last_msg, "invalid match_mode") != NULL);
+    assert(memcmp(fake_text, saved_text, sizeof(fake_text)) == 0);
 
     printf("[PASS] test_json_and_apply\n");
 }

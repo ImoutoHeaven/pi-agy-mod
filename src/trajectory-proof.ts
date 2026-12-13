@@ -458,7 +458,7 @@ export function decodeUserInput(
 
 function decodeGenaiStruct(bytes: Uint8Array, depth: number): Record<string, unknown> | null {
   if (depth > MAX_PROTO_DEPTH) return null
-  const out: Record<string, unknown> = {}
+  const out: Record<string, unknown> = Object.create(null)
   const ok = walkProto(bytes, (field, wt, _v, b) => {
     if (field !== 1 || wt !== 2 || !b) return
     let key: string | undefined

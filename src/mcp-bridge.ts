@@ -350,13 +350,13 @@ export class McpBridge {
       res.writeHead(202).end()
       return
     }
+    if (!this.router.authorize(tenantKey, bearerToken)) {
+      res.writeHead(401).end()
+      return
+    }
     const call = requests.find((r) => r.method === 'tools/call')
     if (call !== undefined && requests.length === 1) {
       await this.handleCall(res, call, tenantKey, boundCall)
-      return
-    }
-    if (!this.router.authorize(tenantKey, bearerToken)) {
-      res.writeHead(401).end()
       return
     }
     const replies = await Promise.all(

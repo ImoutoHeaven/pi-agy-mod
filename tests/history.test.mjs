@@ -3,9 +3,14 @@ import { test } from 'node:test'
 import {
   EMPTY_INPUT_CONTINUATION,
   bridgeSystemPrompt,
+  computeBranchPayloadDigest,
+  computeCheckpointProjectionDigest,
   endsWithCompleteToolGroup,
   inputPrompt,
   matchParkedToolDelivery,
+  matchPrefixOnly,
+  messagePrefixKey,
+  prefixContentKey,
   renderTranscript,
   replayPrompt,
   splitSystem,
@@ -517,4 +522,66 @@ test('bridgeSystemPrompt marks history as completed records without teaching inv
   assert.equal(prompt.includes('<tool_call'), false)
   assert.equal(prompt.includes('<tool_result'), false)
   assert.doesNotMatch(prompt, /\b(?:pi|agy)\b/i)
+})
+
+test('matchPrefixOnly with requireAdjacentAssistant=false rejects edited assistant failing committedStrictKeys', () => {
+  const provider = 'antigravity-acp'
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'go' }] }
+  const toolCall = { type: 'tool-call', id: 'c1', name: 'read', arguments: '{}' }
+  const a1 = {
+    id: 'a1',
+    role: 'assistant',
+    source: { kind: 'model', provider },
+    content: [{ type: 'text', text: 'original' }, toolCall],
+  }
+  const a1Edited = {
+    ...a1,
+    content: [{ type: 'text', text: 'tampered' }, toolCall],
+  }
+  const t1 = {
+    id: 't1',
+    role: 'tool',
+    toolCallId: 'c1',
+    content: [{ type: 'text', text: 'ok' }],
+  }
+  const confirmedOwnIndices = new Set([1])
+  const baseCandidate = {
+    systemHash: 'sys-1',
+    requireAdjacentAssistant: false,
+    confirmedOwnIndices,
+    committedStrictKeys: [u1, a1, t1].map((m) => prefixContentKey(m, provider, 'strict')),
+    anchorEntryId: 't1',
+    toolsDigest: 'tools-1',
+    knownTools: { read: 'd1' },
+    projectionDigest: computeCheckpointProjectionDigest({
+      systemHash: 'sys-1',
+      branchPayloadDigest: computeBranchPayloadDigest([u1, a1], t1, provider, confirmedOwnIndices, false),
+      toolsDigest: 'tools-1',
+      knownTools: { read: 'd1' },
+      anchorEntryId: 't1',
+    }),
+  }
+
+  // Positive control: unmodified confirmed-own assistant matches.
+  const ok = matchPrefixOnly(
+    { systemHash: 'sys-1', messages: [u1, a1, t1], provider },
+    {
+      ...baseCandidate,
+      checkpointKnownIds: ['u1', messagePrefixKey(a1, 1, provider, true), 't1'],
+    },
+  )
+  assert.equal(ok?.coveredCount, 3)
+  assert.equal(ok?.tailKind, 'empty_tool_continuation')
+
+  // Edited assistant fails committedStrictKeys and must not be normalized away via raw confirmedOwnIndices.
+  assert.equal(
+    matchPrefixOnly(
+      { systemHash: 'sys-1', messages: [u1, a1Edited, t1], provider },
+      {
+        ...baseCandidate,
+        checkpointKnownIds: ['u1', 'a1', 't1'],
+      },
+    ),
+    undefined,
+  )
 })

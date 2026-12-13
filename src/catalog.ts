@@ -7,7 +7,7 @@
  * @module pi-agy-acp/catalog
  */
 
-import { existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import type {
   AcpConfigOption,
@@ -15,7 +15,7 @@ import type {
   AcpTierInfo,
 } from './acp-process.ts'
 import { asEffort, EFFORTS, type Effort } from './config.ts'
-import { atomicWriteFile, isRecord } from './util.ts'
+import { atomicWriteFile, ensureRealDirectory, isRecord } from './util.ts'
 
 /** One advertised model family. */
 export interface CatalogModel {
@@ -207,12 +207,11 @@ export class ModelCatalog {
   /**
    * Reconcile cached state against the current `agy` binary fingerprint.
    */
-  syncBinaryFingerprint(fingerprint: string | undefined): boolean {
-    if (!fingerprint || this.currentFingerprint === fingerprint) return false
+  syncBinaryFingerprint(fingerprint: string | undefined): void {
+    if (!fingerprint || this.currentFingerprint === fingerprint) return
     this.currentFingerprint = fingerprint
-    if (this.observedFingerprint === fingerprint) return false
+    if (this.observedFingerprint === fingerprint) return
     this.observed = false
-    return false
   }
 
   /** Current families. */
@@ -375,7 +374,7 @@ export class ModelCatalog {
 
   private save(): void {
     try {
-      mkdirSync(dirname(this.cachePath), { recursive: true })
+      ensureRealDirectory(dirname(this.cachePath), [])
       atomicWriteFile(
         this.cachePath,
         `${JSON.stringify(

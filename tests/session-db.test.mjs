@@ -55,6 +55,7 @@ import {
 import { makeTempDir } from './helpers/temp.mjs'
 import {
   CREATE_STEPS_1529,
+  encodeGenaiStruct,
   makeErrorDetailsPayload,
   makeErrorMessagePayload,
   makeExecutorMetadata,
@@ -5390,5 +5391,166 @@ test('unrecoveredError overwrite fence: preserves sawInputAfter and cross-execut
     }),
     { ok: false, reason: 'unrecovered_step_error' },
   )
+  db.close()
+})
+
+test('readSessionTurnData preserves post-input and cross-execution error fences across chained errors', (t) => {
+  const home = makeTempHome(t)
+  const sid = 'turn-data-error-fence'
+  const { db } = openSessionDb(home, sid, { t })
+  const { mkMeta, mk14, mk15, resetSteps } = makeToolWindowFixture(db)
+  const err503 = makeErrorDetailsPayload({ fullError: 'UNAVAILABLE (code 503): down' })
+  const mk17 = (execId, details = err503) =>
+    Buffer.concat([
+      pbVarintField(1, 17),
+      pbVarintField(4, 7),
+      pbBytesField(5, mkMeta(execId)),
+      pbBytesField(24, makeErrorMessagePayload(details)),
+    ])
+  const mk15Err = (execId, { stopReason = 2, details } = {}) =>
+    Buffer.concat([
+      pbVarintField(1, 15),
+      pbVarintField(4, 7),
+      pbBytesField(5, mkMeta(execId)),
+      pbBytesField(20, makePlannerPayload('', stopReason)),
+      ...(details ? [pbBytesField(31, details)] : []),
+    ])
+  const read = () =>
+    readSessionTurnData(home, sid, {
+      metaFloorIdx: null,
+      lastStepIdx: -1,
+      checkStepsError: true,
+    })
+
+  // (a) 17(e1) -> 14(input) -> 17(e1) -> 15(DONE, e1) stays error.
+  resetSteps([
+    { idx: 0, stepType: 17, status: 7, metadata: mkMeta('e1'), errorDetails: err503, payload: mk17('e1') },
+    { idx: 1, stepType: 14, status: 3, metadata: mkMeta('e1'), payload: mk14('e1', 'follow up') },
+    { idx: 2, stepType: 17, status: 7, metadata: mkMeta('e1'), errorDetails: err503, payload: mk17('e1') },
+    { idx: 3, stepType: 15, status: 3, metadata: mkMeta('e1'), payload: mk15('e1', { response: 'cannot clear' }) },
+  ])
+  assert.equal(read()?.segmentState, 'error')
+
+  // (b) 17(e1) -> 14(input) -> 15(error_details="503", e1) -> 15(DONE, e1) stays error.
+  resetSteps([
+    { idx: 0, stepType: 17, status: 7, metadata: mkMeta('e1'), errorDetails: err503, payload: mk17('e1') },
+    { idx: 1, stepType: 14, status: 3, metadata: mkMeta('e1'), payload: mk14('e1', 'follow up') },
+    { idx: 2, stepType: 15, status: 7, metadata: mkMeta('e1'), errorDetails: err503, payload: mk15Err('e1', { details: err503 }) },
+    { idx: 3, stepType: 15, status: 3, metadata: mkMeta('e1'), payload: mk15('e1', { response: 'cannot clear' }) },
+  ])
+  assert.equal(read()?.segmentState, 'error')
+
+  // (b2) In-place update branch: 17(e1) -> 14(input) -> 15(ERROR, MALFORMED_FUNCTION_CALL, empty error_details, e1) -> 15(DONE, e1) stays error.
+  resetSteps([
+    { idx: 0, stepType: 17, status: 7, metadata: mkMeta('e1'), errorDetails: err503, payload: mk17('e1') },
+    { idx: 1, stepType: 14, status: 3, metadata: mkMeta('e1'), payload: mk14('e1', 'follow up') },
+    { idx: 2, stepType: 15, status: 7, metadata: mkMeta('e1'), payload: mk15Err('e1', { stopReason: 14 }) },
+    { idx: 3, stepType: 15, status: 3, metadata: mkMeta('e1'), payload: mk15('e1', { response: 'cannot clear' }) },
+  ])
+  assert.equal(read()?.segmentState, 'error')
+
+  // (c) 17(e0) -> 17(e1) -> 15(DONE, e1) stays error.
+  resetSteps([
+    { idx: 0, stepType: 17, status: 7, metadata: mkMeta('e0'), errorDetails: err503, payload: mk17('e0') },
+    { idx: 1, stepType: 17, status: 7, metadata: mkMeta('e1'), errorDetails: err503, payload: mk17('e1') },
+    { idx: 2, stepType: 15, status: 3, metadata: mkMeta('e1'), payload: mk15('e1', { response: 'cannot launder e0' }) },
+  ])
+  assert.equal(read()?.segmentState, 'error')
+
+  // (d) 17(e0) -> 15(error_details="503", e1) -> 15(DONE, e1) stays error.
+  resetSteps([
+    { idx: 0, stepType: 17, status: 7, metadata: mkMeta('e0'), errorDetails: err503, payload: mk17('e0') },
+    { idx: 1, stepType: 15, status: 7, metadata: mkMeta('e1'), errorDetails: err503, payload: mk15Err('e1', { details: err503 }) },
+    { idx: 2, stepType: 15, status: 3, metadata: mkMeta('e1'), payload: mk15('e1', { response: 'cannot launder e0' }) },
+  ])
+  assert.equal(read()?.segmentState, 'error')
+
+  // (e) Positive control: 17(e1) -> 17(e1) -> 15(DONE, e1) without intervening input still recovers cleanly.
+  resetSteps([
+    { idx: 0, stepType: 17, status: 7, metadata: mkMeta('e1'), errorDetails: err503, payload: mk17('e1') },
+    { idx: 1, stepType: 17, status: 7, metadata: mkMeta('e1'), errorDetails: err503, payload: mk17('e1') },
+    { idx: 2, stepType: 15, status: 3, metadata: mkMeta('e1'), payload: mk15('e1', { response: 'recovered' }) },
+  ])
+  const recovered = read()
+  assert.equal(recovered?.segmentState, 'complete')
+  assert.equal(recovered?.hiddenError, undefined)
+  db.close()
+})
+
+test('decodeGenaiStruct preserves __proto__ tool argument keys without matching empty {}', (t) => {
+  const home = makeTempHome(t)
+  const sid = 'genai-proto-key'
+  const { db } = openSessionDb(home, sid, { t })
+  const protoStruct = pbBytesField(
+    1,
+    Buffer.concat([
+      pbStringField(1, '__proto__'),
+      pbBytesField(2, pbBytesField(5, encodeGenaiStruct({ a: 1 }))),
+    ]),
+  )
+  const callBuf = pbBytesField(
+    3,
+    Buffer.concat([
+      pbStringField(1, 'proto-c1'),
+      pbBytesField(
+        6,
+        Buffer.concat([
+          pbStringField(1, 'read'),
+          pbStringField(2, 'host'),
+          pbBytesField(3, protoStruct),
+        ]),
+      ),
+    ]),
+  )
+  const resultBuf = pbBytesField(
+    2,
+    pbBytesField(
+      9,
+      Buffer.concat([
+        pbStringField(1, 'proto-c1'),
+        pbBytesField(
+          7,
+          Buffer.concat([
+            pbStringField(1, 'read'),
+            pbStringField(2, 'host'),
+            pbBytesField(7, pbStringField(3, 'ok')),
+          ]),
+        ),
+      ]),
+    ),
+  )
+  db.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 132, 3, ?)').run(
+    Buffer.concat([resultBuf, callBuf]),
+  )
+
+  assert.equal(
+    verifyToolBatchWindow(home, sid, {
+      fromStepIdx: 0,
+      toStepIdx: 0,
+      segments: [
+        {
+          sentBlocks: [],
+          expectedCalls: [
+            { name: 'read', argumentsJson: '{"__proto__":{"a":1}}', expectedResultText: 'ok' },
+          ],
+        },
+      ],
+    }).status,
+    'proven',
+  )
+  assert.deepEqual(
+    verifyToolBatchWindow(home, sid, {
+      fromStepIdx: 0,
+      toStepIdx: 0,
+      segments: [
+        {
+          sentBlocks: [],
+          expectedCalls: [{ name: 'read', argumentsJson: '{}', expectedResultText: 'ok' }],
+        },
+      ],
+    }),
+    { status: 'mismatch', reason: 'missing_or_mismatched_tool_step' },
+  )
+  assert.equal(({}).a, undefined)
   db.close()
 })

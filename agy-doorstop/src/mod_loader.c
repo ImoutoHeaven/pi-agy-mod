@@ -77,7 +77,7 @@ size_t mod_find_pattern(
     const BytePattern *pat,
     size_t *out_offset
 ) {
-    if (!buf || !pat || pat->len == 0 || pat->len > buf_len) {
+    if (!buf || !pat || pat->len == 0 || pat->len > MOD_MAX_BYTES || pat->len > buf_len) {
         return 0;
     }
     size_t matches = 0;
@@ -570,10 +570,45 @@ bool mod_apply(
         }
         return true;
     }
+    if (spec->patch_count == 0 || spec->patch_count > MOD_MAX_PATCHES) {
+        if (log_fn) {
+            snprintf(msg, sizeof(msg), "[ERROR] %s: invalid patch count: %zu", spec->name, spec->patch_count);
+            log_fn(log_user, true, msg);
+        }
+        return false;
+    }
 
     ResolvedPatch resolved[MOD_MAX_PATCHES];
     for (size_t i = 0; i < spec->patch_count; ++i) {
         const ModPatchSpec *p = &spec->patches[i];
+        if (p->patch_len == 0 || p->patch_len > MOD_MAX_BYTES) {
+            if (log_fn) {
+                snprintf(msg, sizeof(msg), "[ERROR] %s: invalid patch length: %zu", spec->name, p->patch_len);
+                log_fn(log_user, true, msg);
+            }
+            return false;
+        }
+        if (p->match_mode != MATCH_MODE_OFFSET && p->match_mode != MATCH_MODE_PATTERN) {
+            if (log_fn) {
+                snprintf(msg, sizeof(msg), "[ERROR] %s: invalid match_mode", spec->name);
+                log_fn(log_user, true, msg);
+            }
+            return false;
+        }
+        if (p->expected.len > MOD_MAX_BYTES) {
+            if (log_fn) {
+                snprintf(msg, sizeof(msg), "[ERROR] %s: invalid expected length: %zu", spec->name, p->expected.len);
+                log_fn(log_user, true, msg);
+            }
+            return false;
+        }
+        if (p->match_mode == MATCH_MODE_PATTERN && (p->pattern.len == 0 || p->pattern.len > MOD_MAX_BYTES)) {
+            if (log_fn) {
+                snprintf(msg, sizeof(msg), "[ERROR] %s: invalid pattern length: %zu", spec->name, p->pattern.len);
+                log_fn(log_user, true, msg);
+            }
+            return false;
+        }
         uint64_t func_va = 0;
         size_t func_size = 0;
         if (!pclntab_find(pclntab, p->symbol, &func_va, &func_size)) {

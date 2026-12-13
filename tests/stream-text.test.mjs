@@ -117,6 +117,46 @@ test('StreamTextFilter handles cross-chunk trailing newlines, exact-length resen
   assert.equal(runFilterSplit(maxClosed, 1024), 'Done.')
 })
 
+test('StreamTextFilter preserves bare CR and consumes CRLF identically across chunk boundaries after </SYSTEM_MESSAGE>', () => {
+  const cases = [
+    {
+      prefix: 'A\nThe following is a <SYSTEM_MESSAGE>h</SYSTEM_MESSAGE>\r',
+      suffix: 'World',
+      expected: 'A\n\rWorld',
+    },
+    {
+      prefix: 'A\nThe following is a <SYSTEM_MESSAGE>h</SYSTEM_MESSAGE>\r',
+      suffix: '',
+      expected: 'A\n\r',
+    },
+    {
+      prefix: 'A\nThe following is a <SYSTEM_MESSAGE>h</SYSTEM_MESSAGE>\r',
+      suffix: '\nWorld',
+      expected: 'A\nWorld',
+    },
+  ]
+  for (const { prefix, suffix, expected } of cases) {
+    const full = prefix + suffix
+    const splitFilter = new StreamTextFilter()
+    const splitOut =
+      splitFilter.push(prefix) + splitFilter.push(suffix) + splitFilter.flush()
+    assert.equal(splitOut, expected, `boundary split: ${JSON.stringify(full)}`)
+
+    const wholeFilter = new StreamTextFilter()
+    assert.equal(
+      wholeFilter.push(full) + wholeFilter.flush(),
+      expected,
+      `single chunk: ${JSON.stringify(full)}`,
+    )
+
+    const charFilter = new StreamTextFilter()
+    let charOut = ''
+    for (const ch of full) charOut += charFilter.push(ch)
+    charOut += charFilter.flush()
+    assert.equal(charOut, expected, `1-char split: ${JSON.stringify(full)}`)
+  }
+})
+
 test('SegmentTextObserver distinguishes whitespace and >2KB agy banners from legitimate ⚠ text across all chunk splits', () => {
   const runSplit = (text, chunkSize) => {
     const f = new StreamTextFilter()

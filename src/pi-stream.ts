@@ -13,6 +13,7 @@ import type {
 } from '@earendil-works/pi-ai'
 import { requestMessages } from './pi-messages.ts'
 import type {
+  ContentBlock,
   FailureDisposition,
   FailureKind,
   GenerateOptions,
@@ -26,6 +27,94 @@ import { mapError } from './runtime-errors.ts'
 import { isRecord } from './util.ts'
 
 export { requestMessages }
+
+const VALID_MESSAGE_ROLES = new Set(['system', 'user', 'assistant', 'tool'])
+
+function isValidContentBlock(block: unknown): block is ContentBlock {
+  if (!isRecord(block) || typeof block.type !== 'string') return false
+  switch (block.type) {
+    case 'text':
+    case 'reasoning':
+      return typeof block.text === 'string'
+    case 'image':
+      return typeof block.data === 'string' && typeof block.mimeType === 'string'
+    case 'tool-call':
+      return (
+        typeof block.id === 'string' &&
+        typeof block.name === 'string' &&
+        typeof block.arguments === 'string'
+      )
+    default:
+      return false
+  }
+}
+
+function validatePayloadMessages(
+  messages: readonly unknown[],
+): asserts messages is RequestMessage[] {
+  for (const m of messages) {
+    if (!isRecord(m)) {
+      throw new PayloadValidationError(
+        'onPayload replacement messages entries must be objects',
+      )
+    }
+    if (typeof m.role !== 'string' || !VALID_MESSAGE_ROLES.has(m.role)) {
+      throw new PayloadValidationError(
+        'onPayload replacement message role must be system, user, assistant, or tool',
+      )
+    }
+    if (!Array.isArray(m.content) || !m.content.every(isValidContentBlock)) {
+      throw new PayloadValidationError(
+        'onPayload replacement message content must be an array of valid content blocks',
+      )
+    }
+    if (
+      m.role === 'tool' &&
+      (typeof m.toolCallId !== 'string' || m.toolCallId.trim().length === 0)
+    ) {
+      throw new PayloadValidationError(
+        'onPayload replacement tool message must include a non-empty string toolCallId',
+      )
+    }
+    if (
+      m.role === 'assistant' &&
+      (!isRecord(m.source) ||
+        typeof m.source.kind !== 'string' ||
+        typeof m.source.provider !== 'string')
+    ) {
+      throw new PayloadValidationError(
+        'onPayload replacement assistant message must include a source object with string kind and provider',
+      )
+    }
+  }
+}
+
+function validatePayloadTools(
+  tools: readonly unknown[],
+): asserts tools is ToolSchema[] {
+  for (const t of tools) {
+    if (!isRecord(t)) {
+      throw new PayloadValidationError(
+        'onPayload replacement tools entries must be objects',
+      )
+    }
+    if (typeof t.name !== 'string' || t.name.trim().length === 0) {
+      throw new PayloadValidationError(
+        'onPayload replacement tool must include a non-empty string name',
+      )
+    }
+    if (typeof t.description !== 'string') {
+      throw new PayloadValidationError(
+        'onPayload replacement tool must include a string description',
+      )
+    }
+    if (!isRecord(t.parameters)) {
+      throw new PayloadValidationError(
+        'onPayload replacement tool must include an object parameters schema',
+      )
+    }
+  }
+}
 
 function clonePayloadMessages(
   messages: readonly RequestMessage[],
@@ -45,12 +134,37 @@ function clonePayloadMessages(
   })
 }
 
+function cloneToolParameters(
+  parameters: Record<string, unknown>,
+): Record<string, unknown> {
+  let serialized: string | undefined
+  try {
+    serialized = JSON.stringify(parameters)
+  } catch {
+    throw new PayloadValidationError(
+      'onPayload replacement tool parameters must be JSON-serializable',
+    )
+  }
+  if (serialized === undefined) {
+    throw new PayloadValidationError(
+      'onPayload replacement tool parameters must serialize to a JSON object',
+    )
+  }
+  const cloned: unknown = JSON.parse(serialized)
+  if (!isRecord(cloned)) {
+    throw new PayloadValidationError(
+      'onPayload replacement tool parameters must serialize to a JSON object',
+    )
+  }
+  return cloned
+}
+
 function clonePayloadTools(tools: readonly ToolSchema[]): ToolSchema[] {
   return tools.map((t) => ({
     ...t,
     parameters:
       t.parameters !== undefined
-        ? (JSON.parse(JSON.stringify(t.parameters)) as Record<string, unknown>)
+        ? cloneToolParameters(t.parameters)
         : t.parameters,
   }))
 }
@@ -356,6 +470,12 @@ export function streamPi(
         throw new PayloadValidationError(
           'onPayload replacement reasoningEffort must be a string when provided',
         )
+      }
+      if (options.onPayload !== undefined) {
+        validatePayloadMessages(candidate.messages)
+        if (candidate.tools !== undefined) {
+          validatePayloadTools(candidate.tools)
+        }
       }
       request = {
         model: candidate.model,

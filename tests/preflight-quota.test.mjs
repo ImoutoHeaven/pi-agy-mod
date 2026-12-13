@@ -34,7 +34,7 @@ import {
   readSessionCursors,
   readSessionTurnData,
 } from '../src/session-db.ts'
-import { DEFAULT_CONFIG } from '../src/config.ts'
+import { DEFAULT_CONFIG, writeQuotaDisplayPreference } from '../src/config.ts'
 import { AntigravityRuntime } from '../src/runtime.ts'
 import {
   ModelCatalog,
@@ -1894,7 +1894,7 @@ setInterval(() => {}, 60000)
   },
 )
 
-test('binaryFingerprint and ModelCatalog invalidate cached contextWindows and observed on binary change', (t) => {
+test('binaryFingerprint and ModelCatalog invalidate cache freshness and observed on binary change', (t) => {
   const root = isolateHome(t)
   const binPath = join(root, 'fake-bin')
   writeFileSync(binPath, 'v1')
@@ -1940,7 +1940,7 @@ test('binaryFingerprint and ModelCatalog invalidate cached contextWindows and ob
   assert.equal(updated.hasFreshCache(), false)
 
   // Live catalog syncBinaryFingerprint clears observed without forging fp2.
-  assert.equal(catalog.syncBinaryFingerprint(fp2), false)
+  catalog.syncBinaryFingerprint(fp2)
   assert.equal(catalog.isObserved(), false)
   assert.equal(catalog.hasFreshCache(), false)
   assert.equal(catalog.isCurrent(), false)
@@ -1973,19 +1973,20 @@ test('binaryFingerprint and ModelCatalog invalidate cached contextWindows and ob
   assert.equal(tierOnly.hasFreshCache(), false)
   assert.equal(tierOnly.isCurrent(), false)
 
-  // Resolving the same binary after constructing with undefined fingerprint keeps cached contextWindows.
+  // Resolving the same binary after constructing with undefined fingerprint keeps cache freshness.
   const delayedPath = join(root, 'delayed-fp-catalog.json')
   writeFileSync(
     delayedPath,
     JSON.stringify({
       models: [{ id: 'gemini-4-argon', name: 'Gemini 4 Argon' }],
-      contextWindows: { 'gemini-4-argon': 512_000 },
       binaryFingerprint: fp2,
     }),
   )
   const delayed = new ModelCatalog(delayedPath)
-  assert.equal(delayed.syncBinaryFingerprint(fp2), false)
+  delayed.syncBinaryFingerprint(fp2)
   assert.equal(delayed.hasFreshCache(), true)
+  delayed.syncBinaryFingerprint(fp1)
+  assert.equal(delayed.hasFreshCache(), false)
 })
 
 test('extractContextWindowMetadata decodes estimated_tokens_used and SQLite rejects symlinked WAL/SHM sidecars', (t) => {
@@ -2403,4 +2404,38 @@ test('collectHomeLogCandidates and accountInfo discover per-PID logs safely with
   const fileAsHome = join(home, 'not-a-dir')
   writeFileSync(fileAsHome, 'file')
   assert.deepEqual(collectHomeLogCandidates(fileAsHome), [])
+})
+
+test('writeQuotaDisplayPreference and ModelCatalog.save refuse symlinked home directories', (t) => {
+  const root = makeTempDir(t, 'pi-symlink-home-')
+  const outside = makeTempDir(t, 'pi-symlink-outside-')
+  const linkedHome = join(root, 'linked-home')
+  try {
+    symlinkSync(outside, linkedHome, process.platform === 'win32' ? 'junction' : 'dir')
+  } catch (error) {
+    if (process.platform === 'win32' && error?.code === 'EPERM') {
+      t.skip('symlink creation requires elevated privilege on this Windows host')
+      return
+    }
+    throw error
+  }
+
+  writeQuotaDisplayPreference(linkedHome, 'remaining')
+  assert.equal(existsSync(join(outside, 'settings.json')), false)
+
+  const catalog = new ModelCatalog(join(linkedHome, 'catalog.json'))
+  catalog.observe([
+    { id: 'model', options: [{ value: 'gemini-4-argon', name: 'Gemini 4 Argon' }] },
+  ])
+  assert.equal(existsSync(join(outside, 'catalog.json')), false)
+
+  // Real directory still persists both files cleanly.
+  const realHome = join(root, 'real-home')
+  writeQuotaDisplayPreference(realHome, 'remaining')
+  assert.equal(JSON.parse(readFileSync(join(realHome, 'settings.json'), 'utf8')).quotaDisplay, 'remaining')
+  const realCatalog = new ModelCatalog(join(realHome, 'catalog.json'))
+  realCatalog.observe([
+    { id: 'model', options: [{ value: 'gemini-4-argon', name: 'Gemini 4 Argon' }] },
+  ])
+  assert.equal(JSON.parse(readFileSync(join(realHome, 'catalog.json'), 'utf8')).models[0].id, 'gemini-4-argon')
 })
