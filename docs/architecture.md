@@ -78,8 +78,10 @@ assistant messages), `wireAnswerKey`, `matchWirePrefix`, and
 Pure `user` and `system` tails use `inputPrompt`; mixed tails and openings use
 `replayPrompt`. Inside `<conversation_history>`, historical tool calls and
 outcomes render as plain prose records (`[Prior action #N: ...]`,
-`[Outcome of prior action #N (...):]`, `[End of outcome #N]`) with boundary-tag
-and prose-marker escaping, omitting XML `<tool_call>` tags and JSON argument
+`[Outcome of prior action #N (...):]`, `[End of outcome #N]`) with prose-marker
+and case-insensitive boundary-tag escaping in `renderTranscript` (including
+`<harness_tool_update>` across `<conversation_history>` replays and
+`<system_update>` notices), omitting XML `<tool_call>` tags and JSON argument
 blobs, interleaved with `<user>`, `<assistant>`, `<system_update>`, and real
 ACP `image` blocks (failing explicitly if the target model lacks image
 support). When replaying a mixed tail after a covered prefix whose checkpoint
@@ -92,16 +94,23 @@ tool-result group (`RETRY_TOOL_CONTINUATION_PROMPT` when covered,
 `sessionId`) skip checkpoint reuse and persistence and omit MCP servers when
 toolless.
 
-### Raw MCP tool schemas and ingress binding (`src/mcp-bridge.ts`, `src/runtime.ts`)
+### Native eager MCP, tool deltas, and ingress binding (`src/mcp-bridge.ts`, `src/runtime.ts`)
 
 The bridge runs a loopback HTTP/SSE server on `127.0.0.1` with per-session
-constant-time bearer auth and an 8 MiB POST cap. It advertises raw Pi tool
-schemas directly alongside `call_tool` (for mid-session tool deltas via
-`consumeToolDelta()`). `tools/call` binds the current tenant, session, and
-active turn synchronously (`bindCall`) right after HTTP bearer authorization
-and before async body parsing, then re-validates that binding and SSE abort
-state before dispatching to `turn.invokeTool`; `initialize` and `tools/list`
-require no active turn.
+constant-time bearer auth and an 8 MiB POST cap. When exposing MCP on
+`session/new`, `session/resume`, and `session/fork`, the runtime sends
+`_meta.antigravity.eagerMcpServers: ['host']` alongside
+`mcpServers[0]._meta.antigravity.forceAllToolsEager: true` (paired with
+`no-lazy-mcp.json` as binary fallback) so every Pi tool schema is exposed
+eagerly alongside `call_tool`.
+
+Each session hashes `advertisedToolDigests` (full `BridgeTool`) and
+`advertisedToolSchemaDigests` (`inputSchema` only) from `advertisedTools` on
+open. `consumeToolDelta()` keeps direct tool invocation when only `description`
+changes, routing via `call_tool` only on `inputSchema` drift or newly added
+tools. `tools/call` binds the request via `bindCall` and dispatches through
+`invokeBoundCall` (see the `McpBridge` trust boundary below); `initialize` and
+`tools/list` require no active turn.
 
 ### Segment settlement, layered retries, and parked handoff (`src/stream-text.ts`, `src/turn.ts`, `src/failure-classify.ts`, `src/pi-stream.ts`)
 
@@ -132,7 +141,14 @@ suspended across Pi calls, bound to the originating session, branch leaf and
 compaction, model and effort, and pre-tool `PrefixSnapshot`. Branch divergence,
 disconnect, or model/effort change isolates the parked handoff without
 re-executing tools, halting permanently with `unknown_tool_execution` if ACP
-disconnects before tool results reach the committed branch.
+disconnects before tool results reach the committed branch. When tools change
+during a non-steered parked batch, `attachToolDeltaToParkedResults` embeds
+`<harness_tool_update>` into one eligible non-image, non-error `CallToolResult`
+(`wireResultTexts`) and advances post-delta `knownTools`, verified via SQLite
+`verifyToolBatchWindow` and `verifyControlledTurnEvidence` (gated on
+`ParkedDelivery.delivered === true`); mid-turn `session/prompt` steering runs only
+when trailing user or system input is present or every parked result contains an
+image or `isError === true`.
 
 ### Prefix recovery, session metadata updates, and lifecycle (`src/runtime.ts`, `src/runtime-planning.ts`, `src/branch.ts`)
 
@@ -171,16 +187,31 @@ errors honor per-model `retryDelay` cooldowns.
 
 ## Security boundaries and SQLite telemetry
 
-### Fail-closed permissions (`src/permissions.ts`)
+### Doorstop-only execution and `McpBridge` trust boundary (`src/preflight.ts`, `src/runtime.ts`, `src/mcp-bridge.ts`)
 
-Isolated `settings.json` sets `toolPermission: 'request-review'` and
-`agentMode: ''`, and `host-bridge` declares `tools: []`.
-`session/request_permission` grants `allow_once` only during an active turn
-when structured metadata (`mcpServerName`/`mcpToolName`/`_meta`/flat `name`)
-unambiguously identifies `host` and an advertised tool (or `call_tool`), or
-when an unprefixed flat name under `no-mcp-prefix` matches an advertised tool
-after an MCP handshake with `kind` absent or `'other'`, plus the narrow
-identity-less empty-input `kind === 'other'` probe after an MCP handshake.
+Tool execution relies unconditionally on `agy-doorstop` native isolation plus
+loopback `McpBridge` authorization:
+
+- **Native isolation**: `auto-approve-tools.json` bypasses
+  `requestPermissionFromClient` round-trips, `no-builtin-tools.json` strips
+  built-in and MCP resource tools, `no-agent-fallback.json` aborts (`ud2`) if
+  `host-bridge` is missing, and `host-bridge` declares `tools: []` while
+  isolated `settings.json` sets `toolPermission: 'request-review'` and
+  `agentMode: ''`.
+- **Preflight re-verification**: `runPreflight` re-runs `assertDoorstopAligned`
+  across worker launches and ACP respawns, rejecting `AGY_DOORSTOP_DISABLE=1`,
+  missing `dbghelp.dll`, or disabled required mods.
+- **`McpBridge` ingress binding**: `tools/call` verifies per-session
+  constant-time bearer tokens, binds tenant, session, and active turn
+  synchronously in `bindCall` before async body parsing, and re-validates
+  binding, `acpSessionId` (when supplied as a string), `conv.toolNames`, and SSE
+  abort state in `invokeBoundCall` before dispatching to `turn.invokeTool`.
+- **ACP `onPermission` lifecycle**: The minimal `onPermission` listener checks
+  that the runtime is active and the request matches the active tenant and live
+  `sessionId`, selecting `allow_once` during an active turn or `reject_once`
+  when inactive via `pickPermission` (falling back to `cancelled` when options
+  are missing or malformed); mismatched, disposed, toolless ephemeral sessions,
+  and `warmup` return `cancelled`.
 
 ### Branch topology, v2 checkpoints, and SQLite proof (`src/branch.ts`, `src/runtime-checkpoint.ts`, `src/session-db.ts`, `src/session-proof.ts`, `src/trajectory-proof.ts`, `index.ts`)
 

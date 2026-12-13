@@ -24,7 +24,7 @@ In TUI mode, `/agy-acp quota` and `/agy-acp refresh` show cancellable loaders
 | `PI_AGY_QUOTA_DISPLAY` | Startup quota display mode (`used` or `remaining`). | Saved `settings.json`, then `used`. |
 | `PI_AGY_DEBUG` | Set to `1` to emit runtime warnings on `stderr`. | Unset (silent). |
 | `AGY_DOORSTOP_LOG` | Set to `1` to log `[OK]`/`[SKIP]` mod status to `agy-mods/doorstop.log` (errors always log). | Unset (errors only). |
-| `AGY_DOORSTOP_DISABLE` | Set to `1` to bypass `agy-doorstop` patching at `agy.exe` startup; preflight rejects `1` when `requireDoorstop` is enabled. | Unset (enabled). |
+| `AGY_DOORSTOP_DISABLE` | Set to `1` to bypass `agy-doorstop` patching at `agy.exe` standalone startup; preflight rejects `1` unconditionally. | Unset (enabled). |
 
 ## Doorstop alignment
 

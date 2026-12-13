@@ -59,8 +59,8 @@ When `PI_AGY_COMMAND` is unset on Windows, the extension resolves
 | `pre-stream-api-retry.json` | Bounds internal API retries in `core.(*Machine).completeModelError` to pre-stream failures with zero server `retryDelay` and at most 2 native retries, failing fast on mid-stream drops and server-directed 429 cooldowns. |
 
 Preflight verifies that `dbghelp.dll` and all 22 mods are enabled alongside the
-resolved `agy` binary. Set `AGY_DOORSTOP_DISABLE=1` to bypass patching when
-running `agy.exe` standalone or with `requireDoorstop: false`.
+resolved `agy` binary. Set `AGY_DOORSTOP_DISABLE=1` to bypass patching only when
+running `agy.exe` standalone.
 
 ## Commands
 
@@ -75,5 +75,5 @@ running `agy.exe` standalone or with `requireDoorstop: false`.
 
 - [Reference](docs/reference.md): commands, quota UI, environment variables, and limits.
 - [Development](docs/development.md): source layout, building `agy-doorstop`, and verification.
-- [Architecture](docs/architecture.md): doorstop loader design, ACP/MCP transport, permissions, and SQLite telemetry.
+- [Architecture](docs/architecture.md): doorstop loader design, ACP/MCP transport, trust boundaries, and SQLite telemetry.
 - [Attribution](NOTICE) and [MIT license](LICENSE).

@@ -3,7 +3,7 @@
 ## Contextual Docs
 
 - `README.md`: OOBE quickstart, included native mods, and `/agy-acp` commands.
-- `docs/architecture.md`: `agy-doorstop` loader design, ACP/MCP transport, permissions, and SQLite telemetry.
+- `docs/architecture.md`: `agy-doorstop` loader design, ACP/MCP transport, trust boundaries, and SQLite telemetry.
 - `docs/development.md`: Source layout, local setup, and verification commands.
 - `docs/reference.md`: Commands, environment variables, doorstop alignment, and compatibility limits.
 
