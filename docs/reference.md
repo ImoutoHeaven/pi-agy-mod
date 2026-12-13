@@ -34,27 +34,36 @@ exist and are enabled alongside the resolved `agy` binary:
 `auto-approve-tools.json`, `context-1m.json`, `enable-local-plugins.json`,
 `no-agent-fallback.json`, `no-autoupdate.json`, `no-builtin-tools.json`,
 `no-checkpoint.json`, `no-customization-truncation.json`,
-`no-dynamic-reminders.json`, `no-error-chunks.json`, `no-internal-retry.json`,
-`no-lazy-mcp.json`, `no-mcp-desc-prefix.json`, `no-mcp-prefix.json`,
-`no-mcp-timeout.json`, `no-restart-notice.json`, `no-retry-notices.json`,
-`no-settings-change.json`, `no-step-truncation.json`,
-`no-tool-output-truncation.json`, `no-tool-summary.json`,
-`no-tool-timestamp.json`.
+`no-dynamic-reminders.json`, `no-error-chunks.json`, `no-lazy-mcp.json`,
+`no-mcp-desc-prefix.json`, `no-mcp-prefix.json`, `no-mcp-timeout.json`,
+`no-restart-notice.json`, `no-retry-notices.json`, `no-settings-change.json`,
+`no-step-truncation.json`, `no-tool-output-truncation.json`,
+`no-tool-summary.json`, `no-tool-timestamp.json`,
+`pre-stream-api-retry.json`.
 
 If any file is missing or disabled, startup fails with instructions to run
 `npm run pin-agy`.
 
 ## Models, context, and usage
 
-- **Context window:** All models advertise `1,000,000` tokens (`CONTEXT_WINDOW_1M`),
+- All models advertise a `1,000,000`-token context window (`CONTEXT_WINDOW_1M`),
   enforced natively by `context-1m.json`.
-- **Reasoning levels:** `/model` exposes each model's offered efforts (`low`,
-  `medium`, `high`, `xhigh`, `max`); requests clamp to the nearest offered level.
-- **Usage normalization:** Prompt token buckets (`input`, `cacheRead`,
-  `cacheWrite`) are normalized to single-call context occupancy so multi-step
-  tool turns do not false-trigger Pi's overflow check, while `output` and
-  `reasoning` remain cumulative across `max_tokens` continuations.
-- **Pricing:** Default model prices are `0`; Pi pricing overrides apply when configured.
+- `/model` exposes each model's offered reasoning efforts (`low`, `medium`,
+  `high`, `xhigh`, `max`); requests clamp to the nearest offered level.
+- Prompt token buckets (`input`, `cacheRead`, `cacheWrite`) normalize to
+  single-call context occupancy so multi-step tool turns do not false-trigger
+  Pi's overflow check, while `output` and `reasoning` stay cumulative across
+  `max_tokens` continuations.
+- Default model prices are `0`; Pi pricing overrides apply when configured.
+
+## Retries
+
+Pre-stream transient transport and API errors retry up to 2 times inside
+`agy.exe` (`pre-stream-api-retry.json`) when the server returns no `retryDelay`.
+Mid-stream drops, server-directed 429 cooldowns, and malformed or empty model
+outputs (`no-retry-notices.json`) fail fast to the TypeScript bridge and Pi,
+where `malformed_tool_call` is classified as `transient` and mapped to
+`provider stopped with: malformed_response` for bounded outer retry.
 
 ## Compatibility limits
 

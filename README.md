@@ -31,7 +31,7 @@ under the reported `.backup` path if rollback itself fails).
 When `PI_AGY_COMMAND` is unset on Windows, the extension resolves
 `vendor/agy/agy.exe` automatically.
 
-## Included Native Mods (`agy-mods/`)
+## Included native mods (`agy-mods/`)
 
 | Mod | Effect |
 | --- | --- |
@@ -45,18 +45,18 @@ When `PI_AGY_COMMAND` is unset on Windows, the extension resolves
 | `no-customization-truncation.json` | Disables the 20,000-token customization/MCP-tool truncation budget in `customizations.truncateLeavesFromBreakdownWithExempt` so large tool schemas are never silently dropped (`STATUS_TRUNCATED`). |
 | `no-dynamic-reminders.json` | Disables mid-turn dynamic reminder/context prehooks (`work_efficiently_reminder`, `exploration_budget_v2`, `directory_customizations`, `steer_framing`) that inject `<SYSTEM_MESSAGE>` steps. |
 | `no-error-chunks.json` | Suppresses `⚠ ...` `agent_message_chunk` emission for `ERROR_MESSAGE` steps in `server.(*Server).sendStepUpdatesForGen` while keeping SQLite `step_type = 17` and `acp.log` error logging intact. |
-| `no-internal-retry.json` | Disables the internal model-error retry loop in `core.(*Machine).completeModelError` so Pi owns retries. |
 | `no-lazy-mcp.json` | Exposes all enabled MCP tools eagerly without 1.5 KB lazy truncation. |
 | `no-mcp-desc-prefix.json` | Skips the `This is a tool from the <server> MCP server.` description prefix in MCP tool constructors. |
 | `no-mcp-prefix.json` | Returns raw MCP tool names in `mcpcore.GetMcpToolNameWithPrefix` without `mcp_host_` prefixing. |
 | `no-mcp-timeout.json` | Removes the 180 s MCP tool call deadline and raises manager fallback to 3600 s. |
 | `no-restart-notice.json` | Suppresses the synthetic `[Notice] All your subagents and background tasks have been stopped due to server restart...` (`step_type = 101`) step injected on `session/resume`. |
-| `no-retry-notices.json` | Silences internal retry/output-cap notices from assistant text output. |
+| `no-retry-notices.json` | NOPs `appendErrorStep` in `core.(*Machine).completeModelError` and sets `maxOutputRetries = 0` in `core.(*Machine).finishModelOutput` so malformed or empty output stops immediately without silent retry loops or model-visible error steps. |
 | `no-settings-change.json` | Short-circuits `buildOutputStringForConfigChange` in `serializers` and `chatconverters` so `<USER_SETTINGS_CHANGE>` notices are not injected into user prompts. |
 | `no-step-truncation.json` | Disables per-step string truncation in both legacy `TrajectoryChatConverter` and `oneharness` `DefaultSerializer.stepToMessage`. |
 | `no-tool-output-truncation.json` | Disables `outputTruncationTool` decorator wrapping and MCP `maxOutputBytes` file-offload truncation so tool results pass through intact without `.system_generated/.../output.txt` notices. |
 | `no-tool-summary.json` | Short-circuits `tooldecorators.augmentParameterSchema` and `tooldecorators.AddIntentFieldsToSchema` so `toolSummary` is not injected into tool schemas. |
 | `no-tool-timestamp.json` | Disables `toolTimestampTool` decorator wrapping so tools running `>= 10s` return results without `"Duration: <N>s\n"` prefixes. |
+| `pre-stream-api-retry.json` | Bounds internal API retries in `core.(*Machine).completeModelError` to pre-stream failures with zero server `retryDelay` and at most 2 native attempts, failing fast on mid-stream drops and server-directed 429 cooldowns. |
 
 Preflight verifies that `dbghelp.dll` and all 22 mods are enabled alongside the
 resolved `agy` binary. Set `AGY_DOORSTOP_DISABLE=1` to bypass patching when
