@@ -16,7 +16,7 @@ import {
   statSync,
 } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { unsupportedAgyVersionMessage } from '../src/agy-version.mjs'
 
@@ -28,18 +28,65 @@ function assertSupportedAgyVersion(version, binary) {
 const __dirname = dirname(fileURLToPath(import.meta.url))
 const repoRoot = resolve(__dirname, '..')
 
+const USAGE = 'Usage: node scripts/pin-agy.mjs [--source <agy.exe>] [--dest <dir>]'
+
 function parseArgs(argv) {
   const opts = { source: '', dest: '' }
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]
-    if (arg === '--source' && argv[i + 1]) opts.source = argv[++i]
-    else if (arg === '--dest' && argv[i + 1]) opts.dest = argv[++i]
-    else if (arg === '--help' || arg === '-h') {
-      console.log('Usage: node scripts/pin-agy.mjs [--source <agy.exe>] [--dest <dir>]')
+    if (arg === '--source') {
+      if (i + 1 >= argv.length || argv[i + 1].length === 0 || argv[i + 1].startsWith('-')) {
+        throw new Error(`Missing value for --source\n${USAGE}`)
+      }
+      opts.source = argv[++i]
+    } else if (arg === '--dest') {
+      if (i + 1 >= argv.length || argv[i + 1].length === 0 || argv[i + 1].startsWith('-')) {
+        throw new Error(`Missing value for --dest\n${USAGE}`)
+      }
+      opts.dest = argv[++i]
+    } else if (arg === '--help' || arg === '-h') {
+      console.log(USAGE)
       process.exit(0)
+    } else {
+      throw new Error(`Unknown argument: ${arg}\n${USAGE}`)
     }
   }
   return opts
+}
+
+function assertRealDirOrMissing(targetPath, label) {
+  const st = lstatSync(targetPath, { throwIfNoEntry: false })
+  if (st === undefined) return
+  if (st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`Refusing to use symlink or non-directory ${label}: ${targetPath}`)
+  }
+}
+
+function assertRealDir(targetPath, label) {
+  const st = lstatSync(targetPath, { throwIfNoEntry: false })
+  if (st === undefined || st.isSymbolicLink() || !st.isDirectory()) {
+    throw new Error(`Refusing to use symlink or non-directory ${label}: ${targetPath}`)
+  }
+}
+
+function isPathInside(parent, child) {
+  const rel = relative(parent, child)
+  return rel !== '' && !isAbsolute(rel) && rel.split(/[\\/]/)[0] !== '..'
+}
+
+function assertOwnedDestDirs(destDir, modsDestDir) {
+  if (isPathInside(repoRoot, destDir)) {
+    const rel = relative(repoRoot, dirname(destDir))
+    if (rel && rel !== '.') {
+      let cur = repoRoot
+      for (const part of rel.split(/[\\/]/)) {
+        cur = join(cur, part)
+        assertRealDirOrMissing(cur, 'destination parent directory')
+      }
+    }
+  }
+  assertRealDirOrMissing(destDir, 'destination directory')
+  assertRealDirOrMissing(modsDestDir, 'destination mods directory')
 }
 
 function findSourceAgy(explicit) {
@@ -105,12 +152,15 @@ function isDoorstopStale(dllPath) {
 
 function main() {
   const opts = parseArgs(process.argv.slice(2))
-  const sourceAgy = findSourceAgy(opts.source)
   const destDir = opts.dest
     ? resolve(opts.dest)
     : join(repoRoot, 'vendor', 'agy')
+  const modsDestDir = join(destDir, 'agy-mods')
   const agyDest = join(destDir, 'agy.exe')
 
+  assertOwnedDestDirs(destDir, modsDestDir)
+
+  const sourceAgy = findSourceAgy(opts.source)
   assertNotSameFile(sourceAgy, agyDest)
   assertSupportedAgyVersion(readAgyVersion(sourceAgy), sourceAgy)
 
@@ -122,9 +172,10 @@ function main() {
   }
 
   const modsSrcDir = join(repoRoot, 'agy-mods')
-  const modsDestDir = join(destDir, 'agy-mods')
 
+  assertOwnedDestDirs(destDir, modsDestDir)
   mkdirSync(dirname(destDir), { recursive: true })
+  assertOwnedDestDirs(destDir, modsDestDir)
   const stageDir = mkdtempSync(join(dirname(destDir), '.pin-agy-stage-'))
   const stageAgy = join(stageDir, 'agy.exe')
   const stageDll = join(stageDir, 'dbghelp.dll')
@@ -183,9 +234,13 @@ function main() {
       }
     }
 
-    const createdDestDir = !existsSync(destDir)
-    const createdModsDir = !existsSync(modsDestDir)
+    assertOwnedDestDirs(destDir, modsDestDir)
+    const createdDestDir = lstatSync(destDir, { throwIfNoEntry: false }) === undefined
+    const createdModsDir = lstatSync(modsDestDir, { throwIfNoEntry: false }) === undefined
     mkdirSync(modsDestDir, { recursive: true })
+    assertOwnedDestDirs(destDir, modsDestDir)
+    assertRealDir(destDir, 'destination directory')
+    assertRealDir(modsDestDir, 'destination mods directory')
 
     const backupDir = join(stageDir, '.backup')
     const backups = []
@@ -217,6 +272,8 @@ function main() {
     }
 
     try {
+      assertRealDir(destDir, 'destination directory')
+      assertRealDir(modsDestDir, 'destination mods directory')
       commitFile(stageAgy, agyDest, join(backupDir, 'agy.exe'), 0o444)
       commitFile(stageDll, join(destDir, 'dbghelp.dll'), join(backupDir, 'dbghelp.dll'))
       for (const entry of readdirSync(stageModsDir)) {
@@ -226,10 +283,13 @@ function main() {
           join(backupDir, 'agy-mods', entry),
         )
       }
+      assertRealDir(destDir, 'destination directory')
+      assertRealDir(modsDestDir, 'destination mods directory')
       for (const entry of readdirSync(modsDestDir)) {
         if (entry.endsWith('.json') && !sourceModFiles.has(entry)) {
           const stalePath = join(modsDestDir, entry)
-          if (lstatSync(stalePath, { throwIfNoEntry: false })?.isFile()) {
+          const st = lstatSync(stalePath, { throwIfNoEntry: false })
+          if (st !== undefined && !st.isSymbolicLink() && st.isFile()) {
             backupTarget(stalePath, join(backupDir, 'agy-mods', entry))
           }
         }

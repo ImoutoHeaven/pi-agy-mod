@@ -59,10 +59,10 @@ jobs:
           if (Test-Path "C:\msys64\mingw64\bin") {
             "C:\msys64\mingw64\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           }
-      - name: Build and test agy-doorstop
-        run: |
-          npm run build:doorstop
-          npm run test:doorstop
+      - name: Build agy-doorstop
+        run: npm run build:doorstop
+      - name: Test agy-doorstop
+        run: npm run test:doorstop
       - name: Typecheck
         run: npm run check
       - name: Run tests

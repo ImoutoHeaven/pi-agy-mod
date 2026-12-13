@@ -395,7 +395,7 @@ export function pruneStaleSessionArtifacts(
   const cutoffMs = nowMs - maxAgeMs
   const preservedKeys =
     preserveIds !== undefined && preserveIds.size > 0
-      ? new Set(Array.from(preserveIds, sessionNameKey))
+      ? new Set(Array.from(preserveIds, (id) => sessionNameKey(id)))
       : undefined
   let entries: string[]
   try {

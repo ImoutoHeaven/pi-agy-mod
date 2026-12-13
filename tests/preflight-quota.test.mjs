@@ -446,7 +446,9 @@ test('quota reads without ACP startup, coalesces requests and preserves command 
     /exit 7.*sign in required/,
   )
   result = { code: 8, stdout: 'fallback diagnostic', stderr: '' }
-  assert.match((await runtime.quota.read(true)).error, /fallback diagnostic/)
+  const fallbackSnap = await runtime.quota.read(true)
+  assert.equal(fallbackSnap.error, 'agy usage failed (exit 8)')
+  assert.equal(fallbackSnap.error.includes('fallback diagnostic'), false)
 })
 
 test('quota command survives failed optional model discovery', async (t) => {
@@ -2236,6 +2238,86 @@ test('QuotaReader auth-required error mentions agy acp --login', async () => {
   const snap = await reader.read(true)
   assert.equal(snap.status, 'error')
   assert.match(snap.error ?? '', /agy acp --login/)
+})
+
+test('QuotaReader never discloses stdout or unredacted secrets in exit or JSON parse errors', async () => {
+  const exitReader = new QuotaReader(
+    () => '/usr/bin/agy',
+    async () => ({
+      code: 1,
+      stdout: 'Bearer DUMMY_SECRET',
+      stderr: '',
+    }),
+    60_000,
+  )
+  const exitSnap = await exitReader.read(true)
+  assert.equal(exitSnap.status, 'error')
+  assert.equal(exitSnap.error, 'agy usage failed (exit 1)')
+  assert.equal((exitSnap.error ?? '').includes('Bearer'), false)
+  assert.equal((exitSnap.error ?? '').includes('DUMMY_SECRET'), false)
+
+  const stderrReader = new QuotaReader(
+    () => '/usr/bin/agy',
+    async () => ({
+      code: 1,
+      stdout: 'STDOUT_SECRET',
+      stderr: `Bearer DUMMY_SECRET ${'x'.repeat(300)}`,
+    }),
+    60_000,
+  )
+  const stderrSnap = await stderrReader.read(true)
+  assert.equal(stderrSnap.status, 'error')
+  assert.equal((stderrSnap.error ?? '').includes('DUMMY_SECRET'), false)
+  assert.equal((stderrSnap.error ?? '').includes('STDOUT_SECRET'), false)
+  assert.match(stderrSnap.error ?? '', /^agy usage failed \(exit 1\): Bearer \[REDACTED\] /)
+  assert.ok((stderrSnap.error ?? '').length <= 280)
+
+  const jsonStderrReader = new QuotaReader(
+    () => '/usr/bin/agy',
+    async () => ({
+      code: 1,
+      stdout: '',
+      stderr: '{"refresh_token":"DUMMY_SECRET_R","client_secret":"DUMMY_SECRET_C"}',
+    }),
+    60_000,
+  )
+  const jsonStderrSnap = await jsonStderrReader.read(true)
+  assert.equal(jsonStderrSnap.status, 'error')
+  assert.equal((jsonStderrSnap.error ?? '').includes('DUMMY_SECRET_R'), false)
+  assert.equal((jsonStderrSnap.error ?? '').includes('DUMMY_SECRET_C'), false)
+  assert.match(
+    jsonStderrSnap.error ?? '',
+    /"refresh_token":"\[REDACTED\]","client_secret":"\[REDACTED\]"/,
+  )
+
+  const truncatedStderrReader = new QuotaReader(
+    () => '/usr/bin/agy',
+    async () => ({
+      code: 1,
+      stdout: '',
+      stderr: '{"refresh_token":"DUMMY_SECRET_TRUNC\\',
+    }),
+    60_000,
+  )
+  const truncatedStderrSnap = await truncatedStderrReader.read(true)
+  assert.equal(truncatedStderrSnap.status, 'error')
+  assert.equal((truncatedStderrSnap.error ?? '').includes('DUMMY_SECRET_TRUNC'), false)
+  assert.match(truncatedStderrSnap.error ?? '', /"refresh_token":"\[REDACTED\]"/)
+
+  const jsonReader = new QuotaReader(
+    () => '/usr/bin/agy',
+    async () => ({
+      code: 0,
+      stdout: 'Bearer DUMMY_SECRET',
+      stderr: '',
+    }),
+    60_000,
+  )
+  const jsonSnap = await jsonReader.read(true)
+  assert.equal(jsonSnap.status, 'error')
+  assert.equal(jsonSnap.error, 'agy usage returned invalid JSON')
+  assert.equal((jsonSnap.error ?? '').includes('Bearer'), false)
+  assert.equal((jsonSnap.error ?? '').includes('DUMMY_SECRET'), false)
 })
 
 test('parseUsage rejects non-object JSON roots and filters malformed group entries', () => {

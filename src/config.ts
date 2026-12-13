@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { lstatSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { atomicWriteFile, ensureRealDirectory, isRecord } from './util.ts'
 
@@ -84,14 +84,47 @@ export function asQuotaDisplay(
 
 const SETTINGS_FILE = 'settings.json'
 
+export type ReadJsonObjectResult =
+  | { kind: 'missing' }
+  | { kind: 'ok'; value: Record<string, unknown> }
+  | { kind: 'invalid'; reason: 'symlink' | 'unreadable' | 'invalid_json' }
+
+/**
+ * Inspect and parse a regular JSON object file without following symlinks,
+ * stripping a single leading UTF-8 BOM when present.
+ */
+export function readJsonObject(path: string): ReadJsonObjectResult {
+  let st: ReturnType<typeof lstatSync> | undefined
+  try {
+    st = lstatSync(path, { throwIfNoEntry: false })
+  } catch {
+    return { kind: 'invalid', reason: 'unreadable' }
+  }
+  if (st === undefined) return { kind: 'missing' }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return { kind: 'invalid', reason: 'symlink' }
+  }
+  let raw: string
+  try {
+    raw = readFileSync(path, 'utf8')
+  } catch {
+    return { kind: 'invalid', reason: 'unreadable' }
+  }
+  const text = raw.startsWith('\uFEFF') ? raw.slice(1) : raw
+  try {
+    const parsed: unknown = JSON.parse(text)
+    return isRecord(parsed)
+      ? { kind: 'ok', value: parsed }
+      : { kind: 'invalid', reason: 'invalid_json' }
+  } catch {
+    return { kind: 'invalid', reason: 'invalid_json' }
+  }
+}
+
 /** Read a JSON file as a plain object, returning `{}` when missing or invalid. */
 export function readJson(path: string): Record<string, unknown> {
-  try {
-    const parsed: unknown = JSON.parse(readFileSync(path, 'utf8'))
-    return isRecord(parsed) ? parsed : {}
-  } catch {
-    return {}
-  }
+  const res = readJsonObject(path)
+  return res.kind === 'ok' ? res.value : {}
 }
 
 /** Read the last remembered quota display preference from `home/settings.json`. */
@@ -112,7 +145,9 @@ export function writeQuotaDisplayPreference(
   const path = join(home, SETTINGS_FILE)
   try {
     ensureRealDirectory(home, [])
-    const existing = readJson(path)
+    const res = readJsonObject(path)
+    if (res.kind === 'invalid') return
+    const existing = res.kind === 'ok' ? res.value : {}
     const content = `${JSON.stringify({ ...existing, quotaDisplay }, null, 2)}\n`
     atomicWriteFile(path, content)
   } catch {

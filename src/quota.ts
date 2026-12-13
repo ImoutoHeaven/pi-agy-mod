@@ -15,6 +15,7 @@ import {
   statSync,
 } from 'node:fs'
 import { join } from 'node:path'
+import { redactStderr } from './host.ts'
 import type { CommandRunner } from './preflight.ts'
 import { isPathContained, isRecord, lstatOrMissing } from './util.ts'
 
@@ -32,6 +33,13 @@ const AUTH_EMAIL_PATTERN =
   /(?:applyAuthResult:\s*email=|OAuth:\s*authenticated successfully as\s+)([^\s,]+)/g
 const AUTH_REQUIRED_STDERR = /Authentication required\b/i
 const USAGE_MAX_STDOUT_BYTES = 1024 * 1024
+const MAX_QUOTA_ERROR_DETAIL_CHARS = 240
+
+function sanitizeQuotaErrorDetail(stderr: string): string {
+  const cleaned = redactStderr(stderr).replace(/\s+/g, ' ').trim()
+  if (cleaned.length <= MAX_QUOTA_ERROR_DETAIL_CHARS) return cleaned
+  return `${cleaned.slice(0, MAX_QUOTA_ERROR_DETAIL_CHARS - 3)}...`
+}
 
 function lastEmailInText(text: string): string | undefined {
   let email: string | undefined
@@ -305,7 +313,12 @@ function parseBucket(raw: unknown): QuotaBucket | undefined {
  * @returns the quota groups.
  */
 export function parseUsage(stdout: string): QuotaGroup[] {
-  const parsed: unknown = JSON.parse(stdout)
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(stdout)
+  } catch {
+    throw new Error('agy usage returned invalid JSON')
+  }
   const command = isRecord(parsed) ? parsed.command : undefined
   const data = isRecord(command) ? command.data : undefined
   const groups = isRecord(data) ? data.groups : undefined
@@ -406,10 +419,14 @@ export class QuotaReader {
           `agy usage stdout exceeded ${USAGE_MAX_STDOUT_BYTES} bytes`,
         )
       }
-      if (result.code !== 0)
+      if (result.code !== 0) {
+        const detail = sanitizeQuotaErrorDetail(result.stderr)
         throw new Error(
-          `agy usage failed (exit ${result.code}): ${result.stderr.trim() || result.stdout.trim()}`,
+          detail.length > 0
+            ? `agy usage failed (exit ${result.code}): ${detail}`
+            : `agy usage failed (exit ${result.code})`,
         )
+      }
       const snapshot: QuotaSnapshot = {
         status: 'ok',
         updatedAt: new Date().toISOString(),

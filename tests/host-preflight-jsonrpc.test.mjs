@@ -43,7 +43,7 @@ import {
   unregisterHomePid,
 } from '../src/preflight.ts'
 import { AntigravityRuntime, mapError } from '../src/runtime.ts'
-import { DEFAULT_CONFIG } from '../src/config.ts'
+import { DEFAULT_CONFIG, writeQuotaDisplayPreference } from '../src/config.ts'
 import { LlmError } from '../src/protocol.ts'
 import {
   atomicWriteFile,
@@ -296,6 +296,69 @@ test('prepareHome rejects symlinked settings.json, writes atomically, and warns 
     /symlink|non-directory/i,
   )
   assert.equal(existsSync(join(externalConfig, 'plugins')), false)
+})
+
+test('writeQuotaDisplayPreference and prepareHome handle UTF-8 BOM and refuse to overwrite corrupt settings.json', (t) => {
+  const root = makeTempRoot(t, 'pi-settings-bom-corrupt-')
+  const userHome = join(root, 'user')
+
+  // 1. Valid UTF-8 BOM-prefixed settings.json preserves unrelated keys in both helpers.
+  const bomPrefHome = join(root, 'bom-pref')
+  mkdirSync(bomPrefHome, { recursive: true })
+  const bomPrefSettings = join(bomPrefHome, 'settings.json')
+  writeFileSync(
+    bomPrefSettings,
+    '\uFEFF{"customKey":"keep-pref","existing":42}\n',
+    'utf8',
+  )
+  writeQuotaDisplayPreference(bomPrefHome, 'remaining')
+  assert.deepEqual(JSON.parse(readFileSync(bomPrefSettings, 'utf8')), {
+    customKey: 'keep-pref',
+    existing: 42,
+    quotaDisplay: 'remaining',
+  })
+
+  const bomPrepareHome = join(root, 'bom-prepare')
+  mkdirSync(join(bomPrepareHome, 'agy'), { recursive: true })
+  const bomPrepareSettings = join(bomPrepareHome, 'agy', 'settings.json')
+  writeFileSync(
+    bomPrepareSettings,
+    '\uFEFF{"customKey":"keep-prepare","quotaDisplay":"remaining"}\n',
+    'utf8',
+  )
+  prepareHome(bomPrepareHome, userHome, {})
+  assert.deepEqual(JSON.parse(readFileSync(bomPrepareSettings, 'utf8')), {
+    customKey: 'keep-prepare',
+    quotaDisplay: 'remaining',
+    toolPermission: 'request-review',
+    agentMode: '',
+  })
+
+  // 2. Corrupt settings.json is left byte-for-byte intact by writeQuotaDisplayPreference
+  //    and causes prepareHome to throw without overwriting the file.
+  const corruptPrefHome = join(root, 'corrupt-pref')
+  mkdirSync(corruptPrefHome, { recursive: true })
+  const corruptPrefSettings = join(corruptPrefHome, 'settings.json')
+  writeFileSync(corruptPrefSettings, '{not-json', 'utf8')
+  writeQuotaDisplayPreference(corruptPrefHome, 'remaining')
+  assert.equal(readFileSync(corruptPrefSettings, 'utf8'), '{not-json')
+
+  const corruptPrepareHome = join(root, 'corrupt-prepare')
+  mkdirSync(join(corruptPrepareHome, 'agy'), { recursive: true })
+  const corruptPrepareSettings = join(corruptPrepareHome, 'agy', 'settings.json')
+  writeFileSync(corruptPrepareSettings, '{not-json', 'utf8')
+  assert.throws(
+    () => prepareHome(corruptPrepareHome, userHome, {}),
+    (err) => {
+      assert.ok(err instanceof LlmError)
+      assert.equal(err.code, 'PROVIDER_ERROR')
+      assert.equal(err.kind, 'config_error')
+      assert.equal(err.disposition, 'permanent')
+      assert.match(err.message, /unreadable or invalid settings file/i)
+      return true
+    },
+  )
+  assert.equal(readFileSync(corruptPrepareSettings, 'utf8'), '{not-json')
 })
 
 test('prepareHome skips cleanArtifacts when another live sibling PID is registered', (t) => {
@@ -653,6 +716,34 @@ test('redactStderr scrubs Bearer tokens, Google API keys, OAuth tokens, secret p
   assert.match(redacted, /https:\/\/accounts\.google\.com\/o\/oauth2\/v2\/auth\?\[REDACTED\]/)
   assert.match(redacted, /safe=ok/)
   assert.match(redacted, /Authentication required\. Please run agy to sign in\./)
+
+  // Escaped quotes & escaped backslashes stay bounded to the secret value.
+  assert.equal(
+    redactStderr('{"token":"a\\"b\\\\","keep":"ok"}'),
+    '{"token":"[REDACTED]","keep":"ok"}',
+  )
+
+  // Truncated JSON values (no closing quote or dangling trailing backslash) still redact.
+  const truncated = redactStderr('{"refresh_token":"DUMMY_SECRET')
+  assert.equal(truncated.includes('DUMMY_SECRET'), false)
+  assert.equal(truncated, '{"refresh_token":"[REDACTED]"')
+
+  const danglingSlash = redactStderr('{"refresh_token":"DUMMY_SECRET\\')
+  assert.equal(danglingSlash.includes('DUMMY_SECRET'), false)
+  assert.equal(danglingSlash, '{"refresh_token":"[REDACTED]"')
+
+  // Unclosed backslash runs complete in linear time without ReDoS.
+  for (const payload of [
+    `"token":"${'\\a'.repeat(5000)}\n`,
+    `"token":"${'\\'.repeat(5000)}`,
+    `"token":"${'\\'.repeat(5001)}`,
+  ]) {
+    const startMs = performance.now()
+    const out = redactStderr(payload)
+    const elapsedMs = performance.now() - startMs
+    assert.ok(elapsedMs < 100, `expected linear redaction (<100ms), got ${elapsedMs}ms`)
+    assert.match(out, /^"token":"\[REDACTED\]"/)
+  }
 })
 
 test('terminateProcessTree uses taskkill /T /F /PID on win32 and falls back to child.kill on error', () => {

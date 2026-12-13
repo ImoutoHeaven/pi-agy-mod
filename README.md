@@ -10,7 +10,7 @@ and 1M context windows while running an unmodified, read-only pinned `agy.exe`.
 
 - Windows x86_64 (for `agy-doorstop` native patches; TypeScript runtime is cross-platform).
 - Node.js >= 22.19.0 and Pi (`@earendil-works/pi-coding-agent`) >= 1.9.1.
-- MinGW-w64 (`x86_64-w64-mingw32-gcc`) and Python 3 (only required to rebuild `dbghelp.dll`).
+- MinGW-w64 (`x86_64-w64-mingw32-gcc`) and Python 3 (required on first `npm run pin-agy` to build `dbghelp.dll`).
 - Official `agy` CLI (`>= 1.5.29`, mods verified on `1.5.30`), signed in once with `agy` (or `agy acp --login`).
 
 ## Quickstart (OOBE)

@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import {
   chmodSync,
   copyFileSync,
@@ -12,6 +12,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -299,4 +300,107 @@ test('pin-agy refuses non-regular managed target and preserves remaining backups
   const stageDirs = readdirSync(root).filter((e) => e.startsWith('.pin-agy-stage-'))
   assert.equal(stageDirs.length, 1)
   assert.equal(readFileSync(join(root, stageDirs[0], '.backup', 'dbghelp.dll'), 'utf8'), 'WORKING_DLL')
+})
+
+test('pin-agy rejects malformed argv and unknown flags before touching filesystem', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-pin-argv-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+
+  const defaultVendorAgy = join(repoRoot, 'vendor', 'agy')
+  const vendorAgyExistedBefore = existsSync(defaultVendorAgy)
+  const untouchedTarget = join(root, 'target')
+
+  const cases = [
+    { args: ['--dest'], pattern: /Missing value for --dest/ },
+    { args: ['--dest', ''], pattern: /Missing value for --dest/ },
+    { args: ['--dest', '--source', 'x'], pattern: /Missing value for --dest/ },
+    { args: ['--source'], pattern: /Missing value for --source/ },
+    { args: ['--source', ''], pattern: /Missing value for --source/ },
+    { args: ['--source', '--dest', untouchedTarget], pattern: /Missing value for --source/ },
+    { args: ['--bogus'], pattern: /Unknown argument: --bogus/ },
+    { args: ['positional-arg'], pattern: /Unknown argument: positional-arg/ },
+  ]
+
+  for (const { args, pattern } of cases) {
+    const res = runPinWithMock(args, '1.5.29\n')
+    assert.notEqual(res.status, 0)
+    assert.match(res.stderr, pattern)
+    assert.match(res.stderr, /CALLS=\[\]/)
+  }
+
+  assert.equal(existsSync(untouchedTarget), false)
+  assert.equal(existsSync(defaultVendorAgy), vendorAgyExistedBefore)
+  assert.deepEqual(readdirSync(root), [])
+})
+
+test('pin-agy refuses redirected destDir symlink or junction before touching external files', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-pin-link-dest-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+
+  const externalDir = join(root, 'external')
+  const externalUnrelated = join(externalDir, 'unrelated.json')
+  const externalExe = join(externalDir, 'agy.exe')
+  const destDir = join(root, 'linked-dest')
+  const src = join(root, 'agy.exe')
+
+  mkdirSync(externalDir, { recursive: true })
+  writeFileSync(externalUnrelated, 'KEEP_EXTERNAL_JSON')
+  writeFileSync(externalExe, 'EXTERNAL_EXE')
+  writeFileSync(src, 'TEMP_FAKE_AGY')
+  symlinkSync(externalDir, destDir, process.platform === 'win32' ? 'junction' : 'dir')
+
+  for (const sourceArg of [src, externalExe]) {
+    assert.throws(
+      () =>
+        execFileSync(process.execPath, [scriptPath, '--source', sourceArg, '--dest', destDir], {
+          encoding: 'utf8',
+          stdio: 'pipe',
+          timeout: 15_000,
+        }),
+      (err) => {
+        assert.notEqual(err.status, 0)
+        assert.match(String(err.stderr), /Refusing to use symlink or non-directory destination directory/)
+        return true
+      },
+    )
+  }
+
+  assert.equal(readFileSync(externalUnrelated, 'utf8'), 'KEEP_EXTERNAL_JSON')
+  assert.deepEqual(readdirSync(externalDir).sort(), ['agy.exe', 'unrelated.json'])
+  assert.equal(readdirSync(root).some((e) => e.startsWith('.pin-agy-stage-')), false)
+})
+
+test('pin-agy refuses redirected destDir/agy-mods symlink or junction before touching external files', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'pi-pin-link-mods-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+
+  const externalMods = join(root, 'external-mods')
+  const externalUnrelated = join(externalMods, 'unrelated.json')
+  const destDir = join(root, 'dest')
+  const modsLink = join(destDir, 'agy-mods')
+  const src = join(root, 'agy.exe')
+
+  mkdirSync(externalMods, { recursive: true })
+  mkdirSync(destDir, { recursive: true })
+  writeFileSync(externalUnrelated, 'KEEP_MODS_EXTERNAL_JSON')
+  writeFileSync(src, 'TEMP_FAKE_AGY')
+  symlinkSync(externalMods, modsLink, process.platform === 'win32' ? 'junction' : 'dir')
+
+  assert.throws(
+    () =>
+      execFileSync(process.execPath, [scriptPath, '--source', src, '--dest', destDir], {
+        encoding: 'utf8',
+        stdio: 'pipe',
+        timeout: 15_000,
+      }),
+    (err) => {
+      assert.notEqual(err.status, 0)
+      assert.match(String(err.stderr), /Refusing to use symlink or non-directory destination mods directory/)
+      return true
+    },
+  )
+
+  assert.equal(readFileSync(externalUnrelated, 'utf8'), 'KEEP_MODS_EXTERNAL_JSON')
+  assert.deepEqual(readdirSync(externalMods), ['unrelated.json'])
+  assert.equal(readdirSync(root).some((e) => e.startsWith('.pin-agy-stage-')), false)
 })

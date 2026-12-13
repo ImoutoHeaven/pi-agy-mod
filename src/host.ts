@@ -76,6 +76,10 @@ export function redactStderr(text: string): string {
       /\b(access_token|refresh_token|id_token|client_secret|api_key|key)=[^&\s"']+/gi,
       '$1=[REDACTED]',
     )
+    .replace(
+      /(["'])(access_token|refresh_token|id_token|client_secret|api_key|private_key|authorization|token|password|secret)\1(\s*:\s*)(["'])(?:\\.|(?!\4)[^\\\r\n])*\\?\4?/gi,
+      '$1$2$1$3$4[REDACTED]$4',
+    )
 }
 
 /** Optional boundary seams for deterministic process-tree termination tests. */

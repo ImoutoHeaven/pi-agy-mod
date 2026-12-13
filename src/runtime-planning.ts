@@ -40,7 +40,7 @@ import type {
   SessionCursors,
   TruncateSessionCursors,
 } from './session-db.ts'
-import { digest, sameSessionName } from './util.ts'
+import { digest, isCaseInsensitiveSessionPlatform, sameSessionName } from './util.ts'
 
 export interface SnapshotSessionInfo {
   readonly advertisedTools: readonly BridgeTool[]
@@ -94,7 +94,7 @@ export function hasSessionName(
   targetSid: string,
 ): boolean {
   if (set.has(targetSid)) return true
-  if (process.platform === 'win32') {
+  if (isCaseInsensitiveSessionPlatform()) {
     for (const entry of set) {
       if (sameSessionName(entry, targetSid)) return true
     }

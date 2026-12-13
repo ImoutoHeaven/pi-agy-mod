@@ -32,12 +32,25 @@ export function isValidSessionId(sessionId: string): boolean {
   )
 }
 
-export function sessionNameKey(id: string): string {
-  return process.platform === 'win32' ? id.toLowerCase() : id
+export function isCaseInsensitiveSessionPlatform(
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return platform === 'win32' || platform === 'darwin'
 }
 
-export function sameSessionName(a: string, b: string): boolean {
-  return sessionNameKey(a) === sessionNameKey(b)
+export function sessionNameKey(
+  id: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  return isCaseInsensitiveSessionPlatform(platform) ? id.toLowerCase() : id
+}
+
+export function sameSessionName(
+  a: string,
+  b: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  return sessionNameKey(a, platform) === sessionNameKey(b, platform)
 }
 
 /** Whether `value` is a non-null, non-array object. */

@@ -3461,18 +3461,19 @@ export class AntigravityRuntime {
                     : 'Stream terminated with error.',
                 )
               }
-              let promptSettled = turnRef === undefined
+              const settleTurn = turnRef ?? attempt.parkedDelivery?.handoff.turn
+              let promptSettled = settleTurn === undefined
               if (
                 (outcome === 'aborted' || outcome === 'error') &&
-                turnRef !== undefined &&
+                settleTurn !== undefined &&
                 !conv.needsRebuild
               ) {
                 promptSettled = await settleWithTimeout(
-                  turnRef.promptSettled.promise,
+                  settleTurn.promptSettled.promise,
                   2_000,
                 )
               }
-              const obs = turnRef?.latestSettlement
+              const obs = settleTurn?.latestSettlement
               if (conv.poisonedSignature && conv.session !== undefined) {
                 this.poisonedSids.add(conv.session.sessionId)
               }
@@ -3916,7 +3917,8 @@ export class AntigravityRuntime {
     source: 'open' | 'update' | 'model_write' | 'effort_write',
     fallback?: { readonly model?: string; readonly effort?: Effort },
   ): void {
-    if (options.length === 0) {
+    const sanitized = sanitizeConfigOptions(options)
+    if (sanitized.length === 0) {
       if (source === 'open') {
         session.configOptions = []
         session.model = fallback?.model
@@ -3938,9 +3940,9 @@ export class AntigravityRuntime {
       return
     }
 
-    session.configOptions = [...options]
-    const modelOption = findConfigOption(options, 'model')
-    const levelOption = findConfigOption(options, 'thought_level')
+    session.configOptions = sanitized
+    const modelOption = findConfigOption(sanitized, 'model')
+    const levelOption = findConfigOption(sanitized, 'thought_level')
     const prevModel = session.model
 
     if (modelOption !== undefined) {
@@ -3979,7 +3981,7 @@ export class AntigravityRuntime {
       source !== 'open' &&
       this.lifecycle === 'active' &&
       !this.shutdown.signal.aborted &&
-      this.catalog.observe(options)
+      this.catalog.observe(sanitized)
     ) {
       this.notifyModelsChanged()
     }
@@ -6083,11 +6085,21 @@ export class AntigravityRuntime {
       }) => Promise<AcpSessionResult>
     },
   ): Promise<void> {
+    const advertisedTools: readonly BridgeTool[] = options.advertisedTools.map(
+      (t) => ({
+        name: t.name,
+        description: t.description,
+        inputSchema: JSON.parse(JSON.stringify(t.inputSchema)) as Record<
+          string,
+          unknown
+        >,
+      }),
+    )
     const advertisedToolDigests = new Map(
-      options.advertisedTools.map((t) => [t.name, digest(t)]),
+      advertisedTools.map((t) => [t.name, digest(t)]),
     )
     const advertisedToolSchemaDigests = new Map(
-      options.advertisedTools.map((t) => [t.name, digest(t.inputSchema)]),
+      advertisedTools.map((t) => [t.name, digest(t.inputSchema)]),
     )
     try {
       syncOAuthToken(this.home)
@@ -6140,7 +6152,7 @@ export class AntigravityRuntime {
 
       options.assertValid?.()
 
-      const exposeMcp = !(conv.ephemeral && options.advertisedTools.length === 0)
+      const exposeMcp = !(conv.ephemeral && advertisedTools.length === 0)
       if (exposeMcp) {
         if (this.lifecycle !== 'active') {
           throw new LlmError(
@@ -6159,7 +6171,7 @@ export class AntigravityRuntime {
         this.tenants.set(tenantKey, {
           conv,
           secret: tenantSecret,
-          advertisedTools: options.advertisedTools,
+          advertisedTools,
         })
         mcpServers = [
           {
@@ -6199,7 +6211,7 @@ export class AntigravityRuntime {
               update.sessionUpdate === 'config_option_update' &&
               Array.isArray(update.configOptions)
             ) {
-              pendingConfigOptions = update.configOptions
+              pendingConfigOptions = sanitizeConfigOptions(update.configOptions)
             }
             return
           }
@@ -6273,6 +6285,10 @@ export class AntigravityRuntime {
         throw error
       }
 
+      const activeConfigOptions =
+        active.configOptions !== undefined
+          ? sanitizeConfigOptions(active.configOptions)
+          : undefined
       let planValid = false
       let planError: unknown
       try {
@@ -6280,7 +6296,7 @@ export class AntigravityRuntime {
         if (this.lifecycle === 'active' && !proc.hasExited && proc.alive) {
           if (
             this.catalog.observe(
-              pendingConfigOptions ?? active.configOptions,
+              pendingConfigOptions ?? activeConfigOptions,
               active.models?.availableModels,
               active._meta?.antigravity?.tier,
             )
@@ -6360,7 +6376,7 @@ export class AntigravityRuntime {
         process: proc,
         tenantKey,
         configOptions: [],
-        advertisedTools: options.advertisedTools,
+        advertisedTools,
         advertisedToolDigests,
         advertisedToolSchemaDigests,
         knownTools: options.knownTools ?? new Map(advertisedToolDigests),
@@ -6371,7 +6387,7 @@ export class AntigravityRuntime {
       }
       this.applySessionConfigOptions(
         openedSession,
-        active.configOptions ?? [],
+        activeConfigOptions ?? [],
         'open',
         {
           model: options.fallbackModel,
@@ -7394,6 +7410,14 @@ export class AntigravityRuntime {
       ...(tierId ? { tierId } : {}),
     }
   }
+}
+
+function sanitizeConfigOptions(options: unknown): AcpConfigOption[] {
+  return Array.isArray(options)
+    ? options.filter(
+        (o): o is AcpConfigOption => isRecord(o) && typeof o.id === 'string',
+      )
+    : []
 }
 
 function toolError(text: string): Promise<BridgeToolResult> {

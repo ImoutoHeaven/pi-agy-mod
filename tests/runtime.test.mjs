@@ -23,6 +23,7 @@ import {
 } from '@earendil-works/pi-ai'
 import { SessionManager } from '@earendil-works/pi-coding-agent'
 import { AcpProcess } from '../src/acp-process.ts'
+import { findConfigOption, offeredEffortsFrom } from '../src/catalog.ts'
 import { inspectCommittedBranch } from '../src/branch.ts'
 import { CONTEXT_WINDOW_1M, DEFAULT_CONFIG } from '../src/config.ts'
 import {
@@ -1122,6 +1123,77 @@ test('DP3: circular tool parameters schema rejects cleanly before opening ACP se
   } finally {
     newSpy.mock.restore()
   }
+})
+
+test('DP3: mutating caller tool parameters after Turn 1 does not alias session.advertisedTools, MCP tools/list, checkpoint sidecar, or Turn 2 call_tool delta', async (t) => {
+  const logFile = join(makeTempDir(t, 'pi-agy-schema-clone-'), 'prompts.jsonl')
+  const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
+  const alpha = {
+    name: 'alpha',
+    description: 'Alpha tool',
+    parameters: {
+      type: 'object',
+      properties: { q: { type: 'string' } },
+      required: ['q'],
+    },
+  }
+  const sid = 'S-DP3-SCHEMA-CLONE'
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] }
+  const r1 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: sid,
+      system: 'Sys.',
+      tools: [alpha],
+      messages: [u1],
+    }),
+  )
+  assert.equal(r1.at(-1)?.reason.kind, 'stop')
+
+  const conv = runtime.conversations.get(sid)
+  const tenantKey = conv.session.tenantKey
+  const secret = runtime.tenants.get(tenantKey).secret
+
+  // Mutate caller's nested parameters object in place after Turn 1 settles.
+  alpha.parameters.properties.q.type = 'number'
+
+  assert.equal(
+    conv.session.advertisedTools.find((tool) => tool.name === 'alpha')?.inputSchema.properties.q.type,
+    'string',
+  )
+  const listRes = await fetch(`${runtime.bridge.url}/${tenantKey}`, {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json, text/event-stream',
+      authorization: `Bearer ${secret}`,
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+  }).then((res) => res.text())
+  const listDataLine = listRes.split(/\r?\n/).find((l) => l.startsWith('data:'))
+  const listPayload = JSON.parse(listDataLine ? listDataLine.slice(5).trim() : listRes)
+  const listedAlpha = listPayload.result.tools.find((tool) => tool.name === 'alpha')
+  assert.equal(listedAlpha?.inputSchema?.properties?.q?.type, 'string')
+
+  const cp = runtime.captureCheckpoint(sid, cleanAnchor(r1, 'a1'))
+  assert.ok(cp, 'v2 checkpoint capture must succeed with matching cloned sidecar digest')
+  runtime.confirmCheckpointPublished(sid, cp)
+
+  const r2 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: sid,
+      system: 'Sys.',
+      tools: [alpha],
+      messages: [u1, makeOwnAssistant('a1', r1), { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2' }] }],
+    }),
+  )
+  assert.equal(r2.at(-1)?.reason.kind, 'stop')
+  const entries = readJsonlLog(logFile)
+  assert.equal(entries.length, 2)
+  assert.match(entries[1].text, /<harness_tool_update>/)
+  assert.match(entries[1].text, /call_tool/)
+  assert.match(entries[1].text, /"type":"number"/)
 })
 
 test('capacity enforcement evicts oldest idle session when maxLiveSessions is reached', async (t) => {
@@ -13485,6 +13557,189 @@ test('CP5 #418.1: same-chunk config_option_update on session/new/resume/fork+tru
   assert.equal(convEff.session, undefined)
 })
 
+test('malformed ACP configOptions (same-chunk [null] + [] on open and live [null] update) neither leaks session nor poisons effort lookup', async (t) => {
+  const { PassThrough, Writable } = await import('node:stream')
+  const home = makeTempDir(t, 'pi-agy-malformed-cfg-')
+
+  const makeOpts = (modelVal, levelVal) => [
+    {
+      id: 'model',
+      category: 'model',
+      type: 'select',
+      currentValue: modelVal,
+      options: [
+        { value: 'gemini-4-argon', name: 'Gemini 4 Argon' },
+        { value: 'gemini-4-neon', name: 'Gemini 4 Neon' },
+      ],
+    },
+    {
+      id: 'thought_level',
+      category: 'thought_level',
+      type: 'select',
+      currentValue: levelVal,
+      options: [
+        { value: 'low', name: 'Low' },
+        { value: 'medium', name: 'Medium' },
+        { value: 'high', name: 'High' },
+      ],
+    },
+  ]
+
+  let seq = 0
+  let currentModel = 'gemini-4-argon'
+  let currentLevel = 'high'
+  let openMode = 'malformed_same_chunk' // 'malformed_same_chunk' | 'normal'
+  let injectLiveNull = false
+
+  const runtime = new AntigravityRuntime({
+    config: { ...DEFAULT_CONFIG, command: fakeAgy, home, requireDoorstop: false },
+    spawnAcp: () => {
+      const stdout = new PassThrough()
+      const exited = Promise.withResolvers()
+      const write = (payload) => stdout.write(`${JSON.stringify(payload)}\n`)
+      const stdin = new Writable({
+        write(chunk, _enc, done) {
+          for (const line of String(chunk).split('\n').filter(Boolean)) {
+            const req = JSON.parse(line)
+            if (req.method === 'initialize') {
+              write({ jsonrpc: '2.0', id: req.id, result: { protocolVersion: 1 } })
+            } else if (req.method === 'session/new') {
+              const sid = `s-mal-${++seq}`
+              currentModel = 'gemini-4-argon'
+              currentLevel = 'high'
+              if (openMode === 'malformed_same_chunk') {
+                openMode = 'normal'
+                const resLine = JSON.stringify({
+                  jsonrpc: '2.0',
+                  id: req.id,
+                  result: {
+                    sessionId: sid,
+                    configOptions: [null],
+                    models: { availableModels: [null, { modelId: 'gemini-4-argon-high' }] },
+                  },
+                })
+                const updLine = JSON.stringify({
+                  jsonrpc: '2.0',
+                  method: 'session/update',
+                  params: {
+                    sessionId: sid,
+                    update: { sessionUpdate: 'config_option_update', configOptions: [] },
+                  },
+                })
+                stdout.write(`${resLine}\n${updLine}\n`)
+              } else {
+                write({
+                  jsonrpc: '2.0',
+                  id: req.id,
+                  result: { sessionId: sid, configOptions: makeOpts(currentModel, currentLevel) },
+                })
+              }
+            } else if (req.method === 'session/set_config_option') {
+              if (req.params.configId === 'model') currentModel = req.params.value
+              if (req.params.configId === 'thought_level') currentLevel = req.params.value
+              write({
+                jsonrpc: '2.0',
+                id: req.id,
+                result: { configOptions: makeOpts(currentModel, currentLevel) },
+              })
+            } else if (req.method === 'session/prompt') {
+              const sid = req.params.sessionId
+              if (injectLiveNull) {
+                injectLiveNull = false
+                write({
+                  jsonrpc: '2.0',
+                  method: 'session/update',
+                  params: {
+                    sessionId: sid,
+                    update: { sessionUpdate: 'config_option_update', configOptions: [null] },
+                  },
+                })
+              }
+              write({
+                jsonrpc: '2.0',
+                method: 'session/update',
+                params: {
+                  sessionId: sid,
+                  update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } },
+                },
+              })
+              write({ jsonrpc: '2.0', id: req.id, result: { stopReason: 'end_turn' } })
+            } else if (req.method === 'session/close') {
+              write({ jsonrpc: '2.0', id: req.id, result: {} })
+            }
+          }
+          done()
+        },
+      })
+      return {
+        stdin,
+        stdout,
+        exited: exited.promise,
+        stderrTail: () => '',
+        terminate: () => exited.resolve({ code: 0, signal: null }),
+      }
+    },
+    runCommand: async () => ({ code: 0, stdout: '1.5.29', stderr: '' }),
+    log: { info() {}, warn() {} },
+    onModelsChanged() {},
+  })
+  addCleanup(t, () => runtime.dispose())
+
+  // Direct catalog guard sanity checks for malformed arrays/entries.
+  assert.equal(
+    findConfigOption([null, { id: 'thought_level', options: [null, { group: 'g', options: [null, { value: 'high' }] }] }], 'thought_level')?.id,
+    'thought_level',
+  )
+  assert.deepEqual(
+    offeredEffortsFrom({ id: 'thought_level', options: [null, { group: 'g', options: [null, { value: 'high' }] }] }),
+    ['high'],
+  )
+
+  // (a) Same-chunk session/new { configOptions: [null] } + config_option_update: [] installs cleanly with zero leak.
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 't1' }] }
+  const r1 = await collect(
+    runtime.stream({ model: 'gemini-4-argon', reasoningEffort: 'high', sessionId: 'S-MAL-OPEN', system: 'Sys.', messages: [u1] }),
+  )
+  assert.equal(r1.at(-1)?.reason.kind, 'stop')
+  assert.equal(runtime.status().liveSessions, 1)
+  assert.equal(runtime.tenants.size, 1)
+  const convA = runtime.conversations.get('S-MAL-OPEN')
+  assert.ok(convA.session)
+  assert.equal(runtime.claimedByProc.get(convA.session.process)?.size, 1)
+  assert.ok(convA.session.configOptions.every((o) => o !== null && typeof o === 'object'))
+
+  // (b) Live config_option_update: [null] does not poison session.configOptions or crash subsequent effort lookup.
+  injectLiveNull = true
+  const r2 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      reasoningEffort: 'high',
+      sessionId: 'S-MAL-OPEN',
+      system: 'Sys.',
+      messages: [u1, makeOwnAssistant('a1', r1), { id: 'u2', role: 'user', content: [{ type: 'text', text: 't2' }] }],
+    }),
+  )
+  assert.equal(r2.at(-1)?.reason.kind, 'stop')
+  assert.ok(convA.session.configOptions.every((o) => o !== null && typeof o === 'object'))
+
+  const r3 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      reasoningEffort: 'high',
+      sessionId: 'S-MAL-OPEN',
+      system: 'Sys.',
+      messages: [
+        u1,
+        makeOwnAssistant('a1', r1),
+        { id: 'u2', role: 'user', content: [{ type: 'text', text: 't2' }] },
+        makeOwnAssistant('a2', r2),
+        { id: 'u3', role: 'user', content: [{ type: 'text', text: 't3' }] },
+      ],
+    }),
+  )
+  assert.equal(r3.at(-1)?.reason.kind, 'stop')
+})
+
 function makeSplitProofRuntime(t, onPrompt) {
   const home = makeTempDir(t, 'pi-agy-split-proof-')
   const openDbs = []
@@ -16125,7 +16380,11 @@ test('DP4: routing exception, pre-delivery abort, and failed deliverToolResult l
       h.insertPlanner(execId, { toolCalls: [c0] })
       await h.runTool(execId, c0)
       h.insertPlanner(execId, { toolCalls: [c1] })
-      await h.runTool(execId, c1)
+      const r1 = await h.runTool(execId, c1)
+      if (r1.result?.isError) {
+        h.finishActivePrompt('cancelled')
+        return
+      }
       h.insertPlanner(execId, { response: 'OK' })
       h.emitText('OK')
       h.finishActivePrompt('end_turn')
@@ -16183,6 +16442,58 @@ test('DP4: routing exception, pre-delivery abort, and failed deliverToolResult l
     assert.equal(conv.verifiedToolSnapshot, undefined, 'baseInvalidated=true must never promote preSnapshot')
     assert.equal(conv.session?.knownTools?.has('beta'), false, 'failed routing must roll back mutated knownTools')
     assert.ok(conv.session?.knownTools?.has('alpha'))
+  }
+
+  // 5a-companion. Hung cancel during mid-handoff routing error must wait for promptSettled timeout and isolate conv.session.
+  {
+    const c0 = { id: 'agy-route-hung-base', name: 'alpha', argumentsJson: '{"step":0}' }
+    const c1 = { id: 'agy-route-hung-err', name: 'alpha', argumentsJson: '{"step":1}' }
+    const { runtime } = makeDp4ProofRuntime(t, async (_p, text, execId, h) => {
+      h.insertUser(execId, text)
+      h.insertPlanner(execId, { toolCalls: [c0] })
+      await h.runTool(execId, c0)
+      h.insertPlanner(execId, { toolCalls: [c1] })
+      const r1 = await h.runTool(execId, c1)
+      if (r1.result?.isError) {
+        // Simulate hung cancel: never settle activePrompt after routing failure.
+        return
+      }
+      h.insertPlanner(execId, { response: 'OK' })
+      h.emitText('OK')
+      h.finishActivePrompt('end_turn')
+    })
+    const sid = 'S-DP4-ROUTE-ERR-HUNG'
+    const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'park hung' }] }
+    const r0 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: [toolA], messages: [u1] }))
+    const tc0 = r0.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    const m0 = [
+      u1,
+      { id: 'a0', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tc0] },
+      { id: 'tr0', role: 'tool', toolCallId: tc0.id, content: [{ type: 'text', text: 'BASE_OK' }] },
+    ]
+    const r1 = await collect(runtime.stream({ model: 'gemini-4-argon', sessionId: sid, tools: [toolA], messages: m0 }))
+    const tc1 = r1.find((c) => c.type === 'block-end' && c.block.type === 'tool-call')?.block
+    const conv = runtime.conversations.get(sid)
+    const circularSchema = { type: 'object' }
+    circularSchema.self = circularSchema
+    const toolCircular = { name: 'gamma_circ', description: 'C', parameters: circularSchema }
+    await assert.rejects(
+      () =>
+        collect(
+          runtime.stream({
+            model: 'gemini-4-argon',
+            sessionId: sid,
+            tools: [toolA, toolB, toolCircular],
+            messages: [
+              ...m0,
+              { id: 'a1', role: 'assistant', source: { kind: 'model', provider: 'antigravity-acp' }, content: [tc1] },
+              { id: 'tr1', role: 'tool', toolCallId: tc1.id, content: [{ type: 'text', text: 'OK' }] },
+            ],
+          }),
+        ),
+      /Antigravity provider failure/,
+    )
+    assert.equal(conv.session, undefined, 'hung cancel during mid-handoff routing error must isolate session')
   }
 
   // 5b. Pre-delivery abort leaves delivered=false, skips promotion, rolls knownTools back, and re-emits delta on pre-delta catalog recovery.

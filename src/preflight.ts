@@ -26,7 +26,7 @@ import { homedir } from 'node:os'
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { MIN_AGY_VERSION, unsupportedAgyVersionMessage } from './agy-version.mjs'
-import { readJson } from './config.ts'
+import { readJsonObject } from './config.ts'
 import { LlmError } from './protocol.ts'
 import {
   pruneDeadLiveMarkers,
@@ -523,7 +523,18 @@ export function prepareHome(
     )
   }
   const settingsPath = join(appData, 'settings.json')
-  const settings = readJson(settingsPath)
+  const settingsRes = readJsonObject(settingsPath)
+  if (settingsRes.kind === 'invalid') {
+    if (settingsRes.reason === 'symlink') {
+      throw configError(
+        `Refusing to write symlink or non-regular file: ${settingsPath}`,
+      )
+    }
+    throw configError(
+      `Refusing to overwrite unreadable or invalid settings file: ${settingsPath}`,
+    )
+  }
+  const settings = settingsRes.kind === 'ok' ? settingsRes.value : {}
   writeIfChanged(
     settingsPath,
     `${JSON.stringify({ ...settings, toolPermission: 'request-review', agentMode: '' }, null, 2)}\n`,

@@ -7,15 +7,13 @@
 //   WAIT_CANCEL             block until session/cancel arrives
 //   MAXTOK                  end the first segment with max_tokens
 //   USAGEUPD <n>            emit a session/update usage_update notification
-//   MAXCTX <n>              record max_context_tokens = <n> in gen_metadata
-//   NOMAXCTX                skip writing gen_metadata for this prompt
 //   PROMPT_ERR              fail session/prompt after recording gen_metadata
 //   STEP <type> <payload>   record a row in steps (8-column 1.5.29 schema)
 //   STEP_STATUS <type> <status> <stopReason> <payload>  record explicit status/stop_reason
 //   INPLACE_CALL <tool> <json>  record 132 WAITING before MCP, UPDATE in-place to DONE after
 //   MCP38_CALL <tool> <json>    record 38 McpTool WAITING before MCP, UPDATE in-place to DONE
 //   REALISTIC_TRAJECTORY        record 14 UserInput, in-place 132 tools, 15 PlannerResponse, and gen_metadata refs
-//   OUTER_FRAMING               wrap step_payload in outer Step proto (or FAKE_AGY_STEP_FRAMING=outer)
+//   OUTER_FRAMING               wrap step_payload in outer Step proto
 //   STOP <reason>           return the given stopReason from session/prompt
 // Every received prompt is appended to $FAKE_AGY_LOG as one JSON line.
 import {
@@ -32,8 +30,6 @@ import { DatabaseSync } from 'node:sqlite'
 const log = process.env.FAKE_AGY_LOG
 const cancelLog = process.env.FAKE_AGY_CANCEL_LOG
 const eventLog = process.env.FAKE_AGY_EVENT_LOG
-const initLog = process.env.FAKE_AGY_INIT
-const mcpLog = process.env.FAKE_AGY_MCP
 const pendingTimers = new Set()
 const recordEvent = (entry) => {
   if (eventLog) appendFileSync(eventLog, `${JSON.stringify(entry)}\n`)
@@ -651,10 +647,7 @@ function estimatedTokensForFakePrompt(text) {
   return match !== null ? Number(match[1]) : undefined
 }
 
-function contextWindowForFakeModel(modelId, text) {
-  if (text.includes('NOMAXCTX')) return undefined
-  const match = /\bMAXCTX\s+(\d+)/.exec(text)
-  if (match !== null) return Number(match[1])
+function contextWindowForFakeModel(modelId) {
   if (modelId.startsWith('gpt-oss')) return 131_072
   if (
     modelId === 'gemini-4-neon' ||
@@ -670,9 +663,8 @@ function contextWindowForFakeModel(modelId, text) {
 
 function recordGenMetadata(s, text, stepIndices = []) {
   if (!s.db) return
-  const tokens = contextWindowForFakeModel(s.model, text)
+  const tokens = contextWindowForFakeModel(s.model)
   const estimated = estimatedTokensForFakePrompt(text)
-  if (tokens === undefined && estimated === undefined) return null
   const blob = encodeGenMetadataContextWindow(
     tokens,
     estimated,
@@ -706,9 +698,7 @@ function extractActivePromptText(text) {
 async function runPrompt(s, text, steers = [], promptBlocks = []) {
   const activeText = extractActivePromptText(text)
   s.execId = `exec-${s.id}-${s.execSeq + 1}`
-  s.outerFraming =
-    process.env.FAKE_AGY_STEP_FRAMING === 'outer' ||
-    activeText.includes('OUTER_FRAMING')
+  s.outerFraming = activeText.includes('OUTER_FRAMING')
   s.realisticSteps =
     process.env.FAKE_AGY_REALISTIC_STEPS !== '0' ||
     activeText.includes('REALISTIC_TRAJECTORY')
@@ -931,18 +921,6 @@ async function runPrompt(s, text, steers = [], promptBlocks = []) {
           'INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, ?, ?, 0, ?, ?)',
         )
         .run(idx, stepType, status, encodeStepMetadata(s.execId), encoded)
-    } else if (line.startsWith('AUX_STEP ')) {
-      const rest = line.slice('AUX_STEP '.length)
-      const sep = rest.indexOf(' ')
-      const stepType = Number(sep >= 0 ? rest.slice(0, sep) : rest)
-      const payload = sep >= 0 ? rest.slice(sep + 1) : ''
-      const idx = s.stepSeq++
-      s.stepIndicesThisTurn?.push(idx)
-      s.db
-        ?.prepare(
-          'INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, ?, 3, 0, ?, ?)',
-        )
-        .run(idx, stepType, encodeStepMetadata(s.execId), Buffer.from(payload, 'utf8'))
     } else if (line.startsWith('STOP ')) {
       stopReason = line.slice('STOP '.length).trim()
     } else if (line === 'WAIT_CANCEL') {
@@ -1004,8 +982,8 @@ async function runPrompt(s, text, steers = [], promptBlocks = []) {
       'INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload) VALUES (?, 15, 3, 0, ?, ?)',
     )
     .run(prIdx, encodeStepMetadata(s.execId), prPayload)
-  if (metaIdx !== null && metaIdx !== undefined && s.stepIndicesThisTurn.length > 0) {
-    const tokens = contextWindowForFakeModel(s.model, activeText)
+  if (metaIdx !== undefined && s.stepIndicesThisTurn.length > 0) {
+    const tokens = contextWindowForFakeModel(s.model)
     const estimated = estimatedTokensForFakePrompt(activeText)
     const updatedBlob = encodeGenMetadataContextWindow(
       tokens,
@@ -1059,11 +1037,6 @@ async function handleLine(line) {
   }
   try {
     if (method === 'initialize') {
-      if (initLog)
-        appendFileSync(
-          initLog,
-          `${JSON.stringify({ clientInfo: params?.clientInfo })}\n`,
-        )
       return send({
         jsonrpc: '2.0',
         id,
@@ -1132,12 +1105,6 @@ async function handleLine(line) {
             params: {},
           })
         ).result.tools.map((t) => t.name)
-      }
-      if (mcpLog) {
-        appendFileSync(
-          mcpLog,
-          `${JSON.stringify({ session: s.id, url: s.mcp?.url, authorization: s.mcp?.headers?.find((h) => h.name.toLowerCase() === 'authorization')?.value })}\n`,
-        )
       }
       return send({
         jsonrpc: '2.0',
@@ -1246,12 +1213,6 @@ async function handleLine(line) {
           })
         ).result.tools.map((t) => t.name)
       }
-      if (mcpLog) {
-        appendFileSync(
-          mcpLog,
-          `${JSON.stringify({ session: s.id, forkedFrom: targetId, url: s.mcp?.url, authorization: s.mcp?.headers?.find((h) => h.name.toLowerCase() === 'authorization')?.value })}\n`,
-        )
-      }
       return send({
         jsonrpc: '2.0',
         id,
@@ -1272,16 +1233,6 @@ async function handleLine(line) {
     }
     if (method === 'session/resume') {
       const targetId = params?.sessionId
-      if (process.env.FAKE_AGY_RESUME_ERROR) {
-        return send({
-          jsonrpc: '2.0',
-          id,
-          error: {
-            code: Number(process.env.FAKE_AGY_RESUME_ERROR),
-            message: `Failed to read session ${targetId}; retry, or load it with session/load`,
-          },
-        })
-      }
       const dbPath =
         home && typeof targetId === 'string'
           ? join(home, 'agy', 'conversations', `${targetId}.db`)
@@ -1344,12 +1295,6 @@ async function handleLine(line) {
             params: {},
           })
         ).result.tools.map((t) => t.name)
-      }
-      if (mcpLog) {
-        appendFileSync(
-          mcpLog,
-          `${JSON.stringify({ session: s.id, resumed: true, url: s.mcp?.url, authorization: s.mcp?.headers?.find((h) => h.name.toLowerCase() === 'authorization')?.value })}\n`,
-        )
       }
       return send({
         jsonrpc: '2.0',

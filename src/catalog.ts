@@ -29,6 +29,9 @@ export interface AvailableModel {
   name?: string
 }
 
+const isConfigOptionValue = (v: unknown): v is AcpConfigOptionValue =>
+  isRecord(v) && typeof v.value === 'string'
+
 /** Flatten flat or grouped ACP select option entries. */
 export function flattenConfigOptions(
   options: AcpConfigOption['options'],
@@ -36,11 +39,12 @@ export function flattenConfigOptions(
   if (!Array.isArray(options)) return []
   return options.flatMap((entry) => {
     if (!isRecord(entry)) return []
-    return 'group' in entry
-      ? Array.isArray(entry.options)
-        ? entry.options
+    if ('group' in entry) {
+      return Array.isArray(entry.options)
+        ? entry.options.filter(isConfigOptionValue)
         : []
-      : [entry]
+    }
+    return isConfigOptionValue(entry) ? [entry] : []
   })
 }
 
@@ -49,14 +53,17 @@ export function findConfigOption(
   options: readonly AcpConfigOption[] | undefined,
   id: string,
 ): AcpConfigOption | undefined {
-  return options?.find((o) => o.id === id || o.category === id)
+  if (!Array.isArray(options)) return undefined
+  return options.find(
+    (o) => isRecord(o) && (o.id === id || o.category === id),
+  )
 }
 
 /** Extract valid `Effort` values from a `thought_level` config option. */
 export function offeredEffortsFrom(
   option: AcpConfigOption | undefined,
 ): Effort[] | undefined {
-  if (option?.options === undefined) return undefined
+  if (!isRecord(option) || option.options === undefined) return undefined
   return flattenConfigOptions(option.options)
     .map((o) => asEffort(o.value))
     .filter((v): v is Effort => v !== undefined)
@@ -272,9 +279,14 @@ export class ModelCatalog {
     const tierChanged =
       nextTier !== undefined && !equalTier(nextTier, this.tierInfo)
     if (tierChanged) this.tierInfo = nextTier
-    if (available !== undefined && available.length > 0)
-      this.available = available
-    if (options === undefined) {
+    if (Array.isArray(available) && available.length > 0) {
+      const validAvailable = available.filter(
+        (entry): entry is AvailableModel =>
+          isRecord(entry) && typeof entry.modelId === 'string',
+      )
+      if (validAvailable.length > 0) this.available = validAvailable
+    }
+    if (!Array.isArray(options)) {
       if (tierChanged) this.save()
       return false
     }
@@ -287,7 +299,7 @@ export class ModelCatalog {
       modelEntries.length > 0
         ? modelEntries.map((o) => ({
             id: o.value,
-            name: o.name ?? o.value,
+            name: typeof o.name === 'string' ? o.name : o.value,
           }))
         : this.models
     this.observed = true

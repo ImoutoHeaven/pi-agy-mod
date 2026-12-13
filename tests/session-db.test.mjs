@@ -18,6 +18,11 @@ import { isContextOverflow, isRetryableAssistantError } from '@earendil-works/pi
 import { AcpProcess } from '../src/acp-process.ts'
 import { McpBridge } from '../src/mcp-bridge.ts'
 import { prepareHome } from '../src/preflight.ts'
+import {
+  isCaseInsensitiveSessionPlatform,
+  sameSessionName,
+  sessionNameKey,
+} from '../src/util.ts'
 import { hasAnyLiveSessionOwner } from './helpers/runtime.mjs'
 import {
   claimLiveSession,
@@ -881,14 +886,14 @@ test('touchSessionDb refreshes mtime, pruneStaleSessionArtifacts honors preserve
   assert.equal(existsSync(preservedDb), true, 'preserveIds DB must survive stale pruning')
   assert.equal(existsSync(expiredDb), false, 'unpreserved aged DB must be pruned')
   assert.equal(existsSync(orphanAged), false, 'unpreserved aged orphan sidecar must be pruned')
-  if (process.platform === 'win32') {
-    assert.equal(existsSync(caseDb), true, 'Windows case-mismatched preserveIds DB must survive')
-    assert.equal(existsSync(caseSidecar), true, 'Windows case-mismatched companion sidecar must survive')
-    assert.equal(existsSync(orphanPreserved), true, 'Windows case-mismatched orphan sidecar in preserveIds must survive')
+  if (isCaseInsensitiveSessionPlatform()) {
+    assert.equal(existsSync(caseDb), true, 'case-insensitive platform preserveIds DB must survive')
+    assert.equal(existsSync(caseSidecar), true, 'case-insensitive platform companion sidecar must survive')
+    assert.equal(existsSync(orphanPreserved), true, 'case-insensitive platform orphan sidecar in preserveIds must survive')
   } else {
-    assert.equal(existsSync(caseDb), false, 'POSIX preserves case-sensitive preserveIds DB pruning')
-    assert.equal(existsSync(caseSidecar), false, 'POSIX preserves case-sensitive companion sidecar pruning')
-    assert.equal(existsSync(orphanPreserved), false, 'POSIX preserves case-sensitive orphan sidecar pruning')
+    assert.equal(existsSync(caseDb), false, 'case-sensitive platform preserves case-sensitive preserveIds DB pruning')
+    assert.equal(existsSync(caseSidecar), false, 'case-sensitive platform preserves case-sensitive companion sidecar pruning')
+    assert.equal(existsSync(orphanPreserved), false, 'case-sensitive platform preserves case-sensitive orphan sidecar pruning')
   }
 
   // Reject junctioned/symlinked conversations directory unconditionally (works on unprivileged Windows).
@@ -1092,13 +1097,27 @@ test('live ownership markers handle dotted IDs, sibling owners, dead-PID reaping
     rmSync(join(malHome, 'live', badName))
   }
 
-  // Case-insensitive matching on Windows prevents bypassing markers via case variation.
-  if (process.platform === 'win32') {
+  // Case-insensitive matching on Windows and macOS prevents bypassing markers via case variation.
+  if (isCaseInsensitiveSessionPlatform()) {
     assert.equal(claimLiveSession(malHome, 'CaseSess', instB), true)
     assert.equal(isSessionLiveInOtherOwner(malHome, 'casesess', instA), true)
     assert.equal(hasAnyLiveSessionOwner(malHome, 'CASESESS'), true)
     releaseLiveSession(malHome, 'CaseSess', instB)
   }
+
+  // Explicit platform-parameter unit assertions for win32, darwin, and linux.
+  assert.equal(isCaseInsensitiveSessionPlatform('win32'), true)
+  assert.equal(isCaseInsensitiveSessionPlatform('darwin'), true)
+  assert.equal(isCaseInsensitiveSessionPlatform('linux'), false)
+
+  assert.equal(sessionNameKey('CaseSess', 'win32'), 'casesess')
+  assert.equal(sessionNameKey('CaseSess', 'darwin'), 'casesess')
+  assert.equal(sessionNameKey('CaseSess', 'linux'), 'CaseSess')
+
+  assert.equal(sameSessionName('CaseSess', 'casesess', 'win32'), true)
+  assert.equal(sameSessionName('CaseSess', 'casesess', 'darwin'), true)
+  assert.equal(sameSessionName('CaseSess', 'casesess', 'linux'), false)
+  assert.equal(sameSessionName('CaseSess', 'CaseSess', 'linux'), true)
 })
 
 test('classifyStepErrorPayload classifies network/transport errors, native truncation, and fail-closed unknown step errors', (t) => {
