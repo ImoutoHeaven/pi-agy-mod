@@ -71,20 +71,6 @@ export type TrajectoryVerifyResult =
   | { readonly ok: true; readonly proof: TrajectoryDigestProof }
   | { readonly ok: false; readonly reason: string }
 
-export interface DurableTurnSegmentProof {
-  readonly expectedInputTexts?: readonly string[]
-  readonly expectedInputImages?: readonly ExpectedImageContent[]
-  readonly expectedAnswerText?: string
-  readonly requireNonEmptyAnswerText?: boolean
-  readonly expectedToolCalls?: readonly ExpectedToolCallProof[]
-}
-
-export interface DurableTurnProofRequest extends DurableTurnSegmentProof {
-  readonly afterStepIdx: number
-  readonly endStepIdx: number
-  readonly segments?: readonly DurableTurnSegmentProof[]
-}
-
 export type DurableProofResult =
   | {
       readonly ok: true
@@ -706,7 +692,6 @@ export function computeSessionTrajectoryDigestIncremental(
 
 function decodeValidatedUserInput(
   row: StreamedStepRow,
-  allowMixedMedia = false,
 ):
   | {
       ok: true
@@ -744,9 +729,6 @@ function decodeValidatedUserInput(
   const ui = decodeUserInput(unwrapped.innerBytes)
   if (ui === null) {
     return { ok: false, reason: 'undecodable_user_input' }
-  }
-  if (!allowMixedMedia && ui.texts.length > 0 && ui.images.length > 0) {
-    return { ok: false, reason: 'ambiguous_mixed_input_order' }
   }
   return { ok: true, idx: row.idx, texts: ui.texts, images: ui.images }
 }
@@ -803,31 +785,6 @@ function matchesProjectedUserInput(
   )
 }
 
-function matchesExpectedUserInput(
-  ui: { readonly texts: readonly string[]; readonly images: readonly VerifiedImageEntry[] },
-  expectedTexts: readonly string[] | undefined,
-  expectedImages: readonly ExpectedImageContent[] | undefined,
-): boolean {
-  if (expectedTexts !== undefined) {
-    if (
-      ui.texts.length !== expectedTexts.length ||
-      !ui.texts.every((t, idx) => t === expectedTexts[idx])
-    ) {
-      return false
-    }
-  } else if (ui.texts.length > 0) {
-    return false
-  }
-  if (expectedImages !== undefined) {
-    if (!verifyImageSequence(ui.images, expectedImages)) {
-      return false
-    }
-  } else if (ui.images.length > 0) {
-    return false
-  }
-  return true
-}
-
 export function isToolCallPlannerStep(
   stopReason: number | undefined,
   toolCallsCount: number,
@@ -871,19 +828,6 @@ function validatePlannerToolCalls(
       tc.argumentsJson !== undefined &&
       !canonicalArgumentsDigest(tc.argumentsJson)
     ) {
-      return false
-    }
-  }
-  return true
-}
-
-function reconcilePendingPlannerCalls(
-  pendingCalls: readonly { id?: string; name?: string; argumentsJson?: string }[],
-  completedTools: readonly VerifiedToolStep[],
-): boolean {
-  if (pendingCalls.length !== completedTools.length) return false
-  for (let i = 0; i < pendingCalls.length; i++) {
-    if (!matchesPlannerCallAt(pendingCalls[i]!, completedTools[i]!)) {
       return false
     }
   }
@@ -957,7 +901,7 @@ function recordUnrecoveredError(
   return { executionId, sawInputAfter: false }
 }
 
-// shortcut: pendingPlannerCalls prefix matching requires in-order tool execution (matching agy.exe serial MCP execution and existing reconcilePendingPlannerCalls), and concurrent pre-created RUNNING sibling rows rely on transient incomplete_tool_step retry in priorUncommitted rather than ignoring non-DONE rows inside the window; upgrade to callId-keyed unordered reconciliation only if a future agy version executes MCP tools concurrently out of order.
+// shortcut: pendingPlannerCalls prefix matching requires in-order tool execution (matching agy.exe serial MCP execution), and concurrent pre-created RUNNING sibling rows rely on transient incomplete_tool_step retry in priorUncommitted rather than ignoring non-DONE rows inside the window; upgrade to callId-keyed unordered reconciliation only if a future agy version executes MCP tools concurrently out of order.
 function scanToolSegmentRow(
   row: StreamedStepRow,
   state: ToolSegmentScanState,
@@ -982,7 +926,7 @@ function scanToolSegmentRow(
         ? 'unexpected_prompt_in_batch'
         : 'reordered_or_extra_step'
     }
-    const uiRes = decodeValidatedUserInput(row, true)
+    const uiRes = decodeValidatedUserInput(row)
     if (!uiRes.ok) {
       return uiRes.reason
     }
@@ -1342,7 +1286,7 @@ export function verifyControlledTurnEvidence(
               }
               return false
             }
-            const uiRes = decodeValidatedUserInput(row, true)
+            const uiRes = decodeValidatedUserInput(row)
             if (!uiRes.ok) {
               earlyFailure = { ok: false, reason: uiRes.reason }
               return false
@@ -1487,503 +1431,6 @@ export function verifyControlledTurnEvidence(
       return {
         ok: true,
         answerStepIdx: state.lastAnswerStepIdx,
-        ...(inputStepIdx !== undefined ? { inputStepIdx } : {}),
-      }
-    },
-  )
-}
-
-function segmentExpectsInput(segment: DurableTurnSegmentProof): boolean {
-  return (
-    segment.expectedInputTexts !== undefined ||
-    segment.expectedInputImages !== undefined
-  )
-}
-
-interface CollectedDurableSegment {
-  readonly turnState: {
-    phase: 'await_input' | 'await_planner' | 'await_tools' | 'done'
-    pendingPlannerCalls?: readonly {
-      id?: string
-      name?: string
-      argumentsJson?: string
-    }[]
-    pendingExecutedTools: VerifiedToolStep[]
-  }
-  readonly userInputs: readonly {
-    idx: number
-    texts: readonly string[]
-    images: readonly VerifiedImageEntry[]
-  }[]
-  readonly lastAnswer:
-    | {
-        idx: number
-        text: string
-        stopReason: number
-        toolCalls: readonly { id?: string; name?: string; argumentsJson?: string }[]
-      }
-    | undefined
-  readonly unrecoveredError:
-    | { executionId?: string; sawInputAfter: boolean }
-    | undefined
-  readonly executedTools: readonly VerifiedToolStep[]
-  readonly sawUnpairedExecutedTools: boolean
-}
-
-function verifyCollectedDurableSegment(
-  request: DurableTurnSegmentProof,
-  collected: CollectedDurableSegment,
-): DurableProofResult {
-  const {
-    turnState,
-    userInputs,
-    lastAnswer,
-    unrecoveredError,
-    executedTools,
-    sawUnpairedExecutedTools,
-  } = collected
-  const expectsInput = segmentExpectsInput(request)
-
-  if (
-    lastAnswer !== undefined &&
-    lastAnswer.toolCalls.length > 0 &&
-    ((request.expectedToolCalls?.length ?? 0) === 0 ||
-      request.expectedAnswerText !== undefined ||
-      request.requireNonEmptyAnswerText === true)
-  ) {
-    return { ok: false, reason: 'unexpected_tool_calls' }
-  }
-  if (sawUnpairedExecutedTools) {
-    return { ok: false, reason: 'missing_or_mismatched_tool_proof' }
-  }
-
-  if (turnState.phase === 'await_tools') {
-    if (turnState.pendingExecutedTools.length > 0) {
-      if (
-        turnState.pendingPlannerCalls === undefined ||
-        !reconcilePendingPlannerCalls(
-          turnState.pendingPlannerCalls,
-          turnState.pendingExecutedTools,
-        )
-      ) {
-        return { ok: false, reason: 'missing_or_mismatched_tool_proof' }
-      }
-    } else if (executedTools.length > 0) {
-      return { ok: false, reason: 'missing_or_mismatched_tool_proof' }
-    }
-  }
-
-  if (unrecoveredError !== undefined) {
-    return { ok: false, reason: 'unrecovered_step_error' }
-  }
-
-  let inputStepIdx: number | undefined
-  if (expectsInput) {
-    if (userInputs.length !== 1) {
-      return { ok: false, reason: 'missing_or_mismatched_input' }
-    }
-    const ui = userInputs[0]!
-    if (
-      !matchesExpectedUserInput(
-        ui,
-        request.expectedInputTexts,
-        request.expectedInputImages,
-      )
-    ) {
-      return { ok: false, reason: 'missing_or_mismatched_input' }
-    }
-    inputStepIdx = ui.idx
-  } else if (userInputs.length > 0) {
-    return { ok: false, reason: 'unexpected_user_input' }
-  }
-
-  if (lastAnswer === undefined) {
-    return { ok: false, reason: 'missing_completed_answer' }
-  }
-  if (
-    request.expectedAnswerText !== undefined &&
-    lastAnswer.text.trim() !== request.expectedAnswerText.trim()
-  ) {
-    return { ok: false, reason: 'answer_text_mismatch' }
-  }
-  if (
-    request.requireNonEmptyAnswerText &&
-    lastAnswer.text.trim().length === 0
-  ) {
-    return { ok: false, reason: 'empty_answer_text' }
-  }
-
-  const expectedTools = request.expectedToolCalls ?? []
-  const needsExecutedResult = expectedTools.some(
-    (e) =>
-      e.requireResult ||
-      e.expectedResultText !== undefined ||
-      e.expectedResultImages !== undefined ||
-      e.isError !== undefined,
-  )
-  if (expectedTools.length === 0) {
-    if (executedTools.length > 0 || lastAnswer.toolCalls.length > 0) {
-      return { ok: false, reason: 'unexpected_tool_calls' }
-    }
-  } else if (executedTools.length > 0 || needsExecutedResult) {
-    if (executedTools.length !== expectedTools.length) {
-      return { ok: false, reason: 'missing_or_mismatched_tool_proof' }
-    }
-    for (let i = 0; i < expectedTools.length; i++) {
-      if (!matchToolCallProof(executedTools[i]!, expectedTools[i]!)) {
-        return { ok: false, reason: 'missing_or_mismatched_tool_proof' }
-      }
-    }
-  } else {
-    if (
-      !isToolCallPlannerStep(
-        lastAnswer.stopReason,
-        lastAnswer.toolCalls.length,
-      ) ||
-      lastAnswer.toolCalls.length !== expectedTools.length
-    ) {
-      return { ok: false, reason: 'missing_or_mismatched_tool_proof' }
-    }
-    for (let i = 0; i < expectedTools.length; i++) {
-      const tc = lastAnswer.toolCalls[i]!
-      const expected = expectedTools[i]!
-      if (!tc.name || tc.name !== expected.name) {
-        return { ok: false, reason: 'missing_or_mismatched_tool_proof' }
-      }
-      if (tc.id !== undefined && tc.id.length === 0) {
-        return { ok: false, reason: 'missing_or_mismatched_tool_proof' }
-      }
-      if (
-        expected.agyToolCallId !== undefined &&
-        tc.id !== expected.agyToolCallId
-      ) {
-        return { ok: false, reason: 'missing_or_mismatched_tool_proof' }
-      }
-      if (
-        tc.argumentsJson !== undefined &&
-        canonicalArgumentsDigest(tc.argumentsJson) === null
-      ) {
-        return { ok: false, reason: 'missing_or_mismatched_tool_proof' }
-      }
-      if (expected.argumentsJson !== undefined) {
-        const expectedDigest = canonicalArgumentsDigest(expected.argumentsJson)
-        const actualDigest = canonicalArgumentsDigest(tc.argumentsJson)
-        if (!expectedDigest || !actualDigest || actualDigest !== expectedDigest) {
-          return { ok: false, reason: 'missing_or_mismatched_tool_proof' }
-        }
-      }
-    }
-  }
-
-  return {
-    ok: true,
-    answerStepIdx: lastAnswer.idx,
-    ...(inputStepIdx !== undefined ? { inputStepIdx } : {}),
-  }
-}
-
-/**
- * Independently verify durable user input (including exact image content),
- * completed clean answer (`status=3`, safe clean `stop_reason`), and correlated
- * tool calls/results in `steps (afterStepIdx .. endStepIdx]` (e.g. for legacy v1
- * checkpoints lacking `trajectoryDigest`).
- */
-export function verifyDurableTurnProof(
-  home: string,
-  sessionId: string,
-  request: DurableTurnProofRequest,
-): DurableProofResult {
-  if (
-    !Number.isSafeInteger(request.afterStepIdx) ||
-    request.afterStepIdx < -1 ||
-    !Number.isSafeInteger(request.endStepIdx) ||
-    request.endStepIdx <= request.afterStepIdx
-  ) {
-    return { ok: false, reason: 'invalid_range' }
-  }
-  const segments: readonly DurableTurnSegmentProof[] =
-    request.segments !== undefined ? request.segments : [request]
-  if (segments.length === 0) {
-    return { ok: false, reason: 'invalid_range' }
-  }
-  for (const seg of segments) {
-    if (
-      (seg.expectedInputTexts?.length ?? 0) > 0 &&
-      (seg.expectedInputImages?.length ?? 0) > 0
-    ) {
-      return { ok: false, reason: 'ambiguous_mixed_input_order' }
-    }
-  }
-  return withReadSnapshot<DurableProofResult>(
-    home,
-    sessionId,
-    () => ({ ok: false, reason: 'invalid_or_missing_db' }),
-    () => ({ ok: false, reason: 'sqlite_error' }),
-    (db, _stamp, tables) => {
-      if (!tables.has('steps') || !has1529StepsColumns(stepsColumns(db))) {
-        return { ok: false, reason: 'missing_tables' }
-      }
-      if (!rowExistsAtIdx(db, 'steps', request.endStepIdx)) {
-        return { ok: false, reason: 'cursor_not_found' }
-      }
-      let segmentIndex = 0
-      const createSegmentState = (seg: DurableTurnSegmentProof) => ({
-        turnState: {
-          phase: (segmentExpectsInput(seg) ? 'await_input' : 'await_planner') as
-            | 'await_input'
-            | 'await_planner'
-            | 'await_tools'
-            | 'done',
-          pendingPlannerCalls: undefined as
-            | readonly { id?: string; name?: string; argumentsJson?: string }[]
-            | undefined,
-          pendingExecutedTools: [] as VerifiedToolStep[],
-        },
-        userInputs: [] as Array<{
-          idx: number
-          texts: readonly string[]
-          images: readonly VerifiedImageEntry[]
-        }>,
-        lastAnswer: undefined as
-          | {
-              idx: number
-              text: string
-              stopReason: number
-              toolCalls: readonly { id?: string; name?: string; argumentsJson?: string }[]
-            }
-          | undefined,
-        unrecoveredError: undefined as
-          | { executionId?: string; sawInputAfter: boolean }
-          | undefined,
-        executedTools: [] as VerifiedToolStep[],
-        sawUnpairedExecutedTools: false,
-      })
-      let segState = createSegmentState(segments[0]!)
-      let firstInputStepIdx: number | undefined
-      let earlyFailure: DurableProofResult | undefined
-
-      const scan = forEachBoundedSegmentStep(
-        db,
-        request.afterStepIdx + 1,
-        request.endStepIdx,
-        (row) => {
-          const {
-            turnState,
-            userInputs,
-            executedTools,
-          } = segState
-          if (!isTerminalAllowedInPrefix(row.status)) {
-            earlyFailure = { ok: false, reason: 'non_terminal_step' }
-            return false
-          }
-          if (turnState.phase === 'done') {
-            earlyFailure = { ok: false, reason: 'trailing_step_after_answer' }
-            return false
-          }
-          if (row.stepType === STEP_TYPE.ERROR_MESSAGE) {
-            if (turnState.phase === 'await_input') {
-              earlyFailure = { ok: false, reason: 'reordered_or_extra_step' }
-              return false
-            }
-            const execRes = resolveErrorStepExecutionId(row)
-            if (!execRes.ok) {
-              earlyFailure = { ok: false, reason: 'contradictory_step_metadata' }
-              return false
-            }
-            segState.unrecoveredError = recordUnrecoveredError(
-              segState.unrecoveredError,
-              execRes.executionId,
-            )
-            return true
-          }
-          if (row.stepType === STEP_TYPE.USER_INPUT) {
-            if (turnState.phase !== 'await_input') {
-              earlyFailure = { ok: false, reason: 'reordered_or_extra_step' }
-              return false
-            }
-            const uiRes = decodeValidatedUserInput(row)
-            if (!uiRes.ok) {
-              earlyFailure = { ok: false, reason: uiRes.reason }
-              return false
-            }
-            if (segState.unrecoveredError !== undefined) {
-              segState.unrecoveredError.sawInputAfter = true
-            }
-            userInputs.push({
-              idx: uiRes.idx,
-              texts: uiRes.texts,
-              images: uiRes.images,
-            })
-            turnState.phase = 'await_planner'
-            return true
-          }
-          if (
-            row.stepType === STEP_TYPE.GENERIC ||
-            row.stepType === STEP_TYPE.MCP_TOOL
-          ) {
-            if (turnState.phase === 'await_input') {
-              earlyFailure = { ok: false, reason: 'reordered_or_extra_step' }
-              return false
-            }
-            const verifiedTool = extractVerifiedToolStep(row)
-            if (verifiedTool === null) {
-              earlyFailure = { ok: false, reason: 'undecodable_or_invalid_tool_step' }
-              return false
-            }
-            if (
-              verifiedTool.requiresPrecedingPlanner &&
-              turnState.phase !== 'await_tools'
-            ) {
-              earlyFailure = {
-                ok: false,
-                reason: 'missing_or_mismatched_tool_proof',
-              }
-              return false
-            }
-            executedTools.push(verifiedTool)
-            if (turnState.phase === 'await_tools') {
-              if (
-                turnState.pendingPlannerCalls === undefined ||
-                turnState.pendingExecutedTools.length >=
-                  turnState.pendingPlannerCalls.length
-              ) {
-                earlyFailure = {
-                  ok: false,
-                  reason: 'missing_or_mismatched_tool_proof',
-                }
-                return false
-              }
-              turnState.pendingExecutedTools.push(verifiedTool)
-            }
-            return true
-          }
-          if (row.stepType === STEP_TYPE.PLANNER_RESPONSE) {
-            if (turnState.phase === 'await_input') {
-              earlyFailure = { ok: false, reason: 'reordered_or_extra_step' }
-              return false
-            }
-            if (row.status !== STEP_STATUS.DONE) {
-              earlyFailure = { ok: false, reason: 'planner_not_done' }
-              return false
-            }
-            const decoded = decodeValidatedPlannerStep(row)
-            if (!decoded.ok) {
-              earlyFailure = { ok: false, reason: decoded.reason }
-              return false
-            }
-            const { executionId, pr } = decoded
-            const execRes = { executionId }
-            if (
-              pr.stopReason === undefined ||
-              !CLEAN_PLANNER_STOP_REASONS.has(pr.stopReason)
-            ) {
-              earlyFailure = { ok: false, reason: 'unsafe_planner_stop_reason' }
-              return false
-            }
-            if (turnState.phase === 'await_tools') {
-              if (
-                turnState.pendingPlannerCalls === undefined ||
-                !reconcilePendingPlannerCalls(
-                  turnState.pendingPlannerCalls,
-                  turnState.pendingExecutedTools,
-                )
-              ) {
-                earlyFailure = {
-                  ok: false,
-                  reason: 'missing_or_mismatched_tool_proof',
-                }
-                return false
-              }
-              turnState.pendingPlannerCalls = undefined
-              turnState.pendingExecutedTools = []
-            }
-            if (
-              segState.unrecoveredError !== undefined &&
-              !segState.unrecoveredError.sawInputAfter &&
-              segState.unrecoveredError.executionId === execRes.executionId
-            ) {
-              segState.unrecoveredError = undefined
-            }
-            const answerText = extractPlannerAnswerText(pr)
-            const toolCalls =
-              pr.toolCalls.length > 0 ? pr.toolCalls : pr.nestedToolCalls
-            const isToolCallStep = isToolCallPlannerStep(
-              pr.stopReason,
-              toolCalls.length,
-            )
-            if (isToolCallStep) {
-              if (toolCalls.length === 0) {
-                earlyFailure = {
-                  ok: false,
-                  reason: 'missing_or_mismatched_tool_proof',
-                }
-                return false
-              }
-              if (
-                turnState.phase === 'await_planner' &&
-                executedTools.length > 0
-              ) {
-                segState.sawUnpairedExecutedTools = true
-              }
-            } else if (
-              pr.toolCalls.length > 0 ||
-              pr.nestedToolCalls.length > 0
-            ) {
-              earlyFailure = { ok: false, reason: 'unexpected_tool_calls' }
-              return false
-            }
-            segState.lastAnswer = {
-              idx: row.idx,
-              text: answerText,
-              stopReason: pr.stopReason,
-              toolCalls,
-            }
-            if (isToolCallStep) {
-              turnState.pendingPlannerCalls = toolCalls
-              turnState.pendingExecutedTools = []
-              turnState.phase = 'await_tools'
-            } else {
-              turnState.pendingPlannerCalls = undefined
-              turnState.pendingExecutedTools = []
-              turnState.phase = 'done'
-              if (segmentIndex < segments.length - 1) {
-                const segRes = verifyCollectedDurableSegment(
-                  segments[segmentIndex]!,
-                  segState,
-                )
-                if (!segRes.ok) {
-                  earlyFailure = segRes
-                  return false
-                }
-                if (segmentIndex === 0) {
-                  firstInputStepIdx = segRes.inputStepIdx
-                }
-                segmentIndex++
-                segState = createSegmentState(segments[segmentIndex]!)
-              }
-            }
-            return true
-          }
-          earlyFailure = { ok: false, reason: 'unexpected_step_type' }
-          return false
-        },
-      )
-      if (!scan.ok) return { ok: false, reason: scan.reason }
-      if (earlyFailure !== undefined) return earlyFailure
-
-      const finalRes = verifyCollectedDurableSegment(
-        segments[segmentIndex]!,
-        segState,
-      )
-      if (!finalRes.ok) return finalRes
-      if (segmentIndex !== segments.length - 1) {
-        return { ok: false, reason: 'missing_completed_answer' }
-      }
-      const inputStepIdx =
-        segmentIndex === 0 ? finalRes.inputStepIdx : firstInputStepIdx
-      return {
-        ok: true,
-        answerStepIdx: finalRes.answerStepIdx,
         ...(inputStepIdx !== undefined ? { inputStepIdx } : {}),
       }
     },

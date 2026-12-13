@@ -1,7 +1,7 @@
 /**
- * Pi committed branch projection, anchor validation, ordered checkpoint
- * discovery (metadata descendants + trusted read-only fork parent fallback),
- * and committed boundary rewrite detection.
+ * Committed Pi branch topology inspection, anchor evidence extraction,
+ * ordered v2 checkpoint/recovery-ref validation (metadata descendants and
+ * trusted read-only fork parent fallback), and boundary rewrite detection.
  * @module pi-agy-acp/branch
  */
 
@@ -16,23 +16,12 @@ import {
 import { isAbsolute, join, resolve } from 'node:path'
 import {
   buildSessionProjection,
-  convertToLlm,
   getAgentDir,
   parseSessionEntries,
   type SessionEntry,
   type SessionHeader,
   type SessionProjection,
 } from '@earendil-works/pi-coding-agent'
-import {
-  BranchPayloadHasher,
-  messagePrefixKey,
-  prefixContentKey,
-  PROJECTION_DIGEST_RE,
-  computeCheckpointProjectionDigest,
-  textOf,
-} from './history.ts'
-import { requestMessages } from './pi-messages.ts'
-import type { ContentBlock, RequestMessage } from './protocol.ts'
 import {
   parseSessionCheckpoint,
   parseSessionRecoveryRef,
@@ -103,28 +92,22 @@ export interface CommittedBranchState {
   readonly pendingToolCallIds: ReadonlySet<string>
   readonly projectedToolCallIds: ReadonlySet<string>
   readonly projectedToolResultIds: ReadonlySet<string>
-  readonly projectedStrictKeys?: readonly string[]
   readonly candidates: readonly SessionCheckpoint[]
   readonly recoveryRefs?: readonly SessionRecoveryRef[]
 }
 
-export interface CheckpointAnchorEvidence {
+export interface CleanAnchorEvidence {
   readonly anchorEntryId: string
   readonly leafId: string | null
-  readonly prefixIds: readonly string[]
-  readonly branchPayloadDigest: string
-  readonly isCleanAssistant: boolean
-  readonly anchorText?: string
-  readonly anchorHasImage?: boolean
+  readonly answerText: string
+  readonly answerHasImage: boolean
 }
 
 export interface ToolAnchorEvidence {
   readonly anchorEntryId: string
   readonly leafId: string | null
   readonly compactionId?: string
-  readonly coveredCount: number
-  readonly prefixIds: readonly string[]
-  readonly branchPayloadDigest: string
+  readonly batchToolCallIds: readonly string[]
 }
 
 export interface RetainedForkCandidate {
@@ -136,7 +119,7 @@ export interface BranchInspection {
   readonly state: CommittedBranchState
   readonly candidates: readonly SessionCheckpoint[]
   readonly recoveryRefs: readonly SessionRecoveryRef[]
-  readonly anchorEvidence?: CheckpointAnchorEvidence
+  readonly anchorEvidence?: CleanAnchorEvidence
   readonly toolAnchors: readonly ToolAnchorEvidence[]
   readonly latestRewriteId?: string
   readonly hasRewriteAfterLastAssistant: boolean
@@ -298,33 +281,21 @@ function projectFullBranch(
   }
 }
 
-interface AnchorSnapshot {
-  readonly prefixCount: number
-  readonly branchPayloadDigest: string
-  readonly anchorText: string
-  readonly anchorHasImage: boolean
+interface CleanAnchorSnapshot {
+  readonly answerText: string
+  readonly answerHasImage: boolean
 }
 
 interface ToolAnchorSnapshot {
-  readonly prefixCount: number
-  readonly branchPayloadDigest: string
+  readonly batchToolCallIds: readonly string[]
 }
 
-interface LinearProjectionScan {
-  readonly sharedPrefixIds: readonly string[]
-  readonly projectedStrictKeys: readonly string[]
-  readonly strictPrefixIds: readonly string[]
-  readonly anchorSnapshots: ReadonlyMap<string, AnchorSnapshot>
-  readonly toolAnchorSnapshots: ReadonlyMap<string, ToolAnchorSnapshot>
+interface StructuralProjectionScan {
+  readonly cleanAnchors: ReadonlyMap<string, CleanAnchorSnapshot>
+  readonly toolAnchorsById: ReadonlyMap<string, ToolAnchorSnapshot>
   readonly lastProjectedEntryId: string | undefined
   readonly projectedToolCallIds: ReadonlySet<string>
   readonly projectedToolResultIds: ReadonlySet<string>
-}
-
-const MID_SYSTEM_SENTINEL = {
-  role: 'user' as const,
-  content: [{ type: 'text' as const, text: '' }],
-  timestamp: 0,
 }
 
 class ToolBatchTracker {
@@ -384,22 +355,62 @@ class ToolBatchTracker {
   }
 }
 
-function scanProjectionLinear(
+function inspectRawAssistantContent(content: unknown): {
+  readonly rawJoinedText: string
+  readonly answerHasImage: boolean
+  readonly hasToolCall: boolean
+  readonly toolCallIds: readonly string[]
+} {
+  if (typeof content === 'string') {
+    return {
+      rawJoinedText: content,
+      answerHasImage: false,
+      hasToolCall: false,
+      toolCallIds: [],
+    }
+  }
+  if (!Array.isArray(content)) {
+    return {
+      rawJoinedText: '',
+      answerHasImage: false,
+      hasToolCall: false,
+      toolCallIds: [],
+    }
+  }
+  const textParts: string[] = []
+  const toolCallIds: string[] = []
+  let answerHasImage = false
+  let hasToolCall = false
+  for (const block of content) {
+    if (!isRecord(block)) continue
+    if (block.type === 'toolCall') {
+      hasToolCall = true
+      toolCallIds.push(typeof block.id === 'string' ? block.id : '')
+    } else if (block.type === 'text' && typeof block.text === 'string') {
+      textParts.push(block.text)
+    } else if (block.type === 'image') {
+      answerHasImage = true
+    }
+  }
+  return {
+    rawJoinedText: textParts.join(''),
+    answerHasImage,
+    hasToolCall,
+    toolCallIds,
+  }
+}
+
+function scanProjection(
   projection: SessionProjection,
   editedEntryIds: ReadonlySet<string>,
   provider: string,
-): LinearProjectionScan {
-  const sharedPrefixIds: string[] = []
-  const projectedStrictKeys: string[] = []
-  const strictPrefixIds: string[] = []
-  const anchorSnapshots = new Map<string, AnchorSnapshot>()
-  const toolAnchorSnapshots = new Map<string, ToolAnchorSnapshot>()
+): StructuralProjectionScan {
+  const cleanAnchors = new Map<string, CleanAnchorSnapshot>()
+  const toolAnchorsById = new Map<string, ToolAnchorSnapshot>()
   const projectedTools = new ToolBatchTracker()
-  const hasher = new BranchPayloadHasher()
-  const strictHasher = new BranchPayloadHasher()
 
   let seenNonSystem = false
-  let pendingOrder: string[] | undefined
+  let pendingOrder: readonly string[] | undefined
   let pendingCursor = 0
   let pairingError = false
   let lastProjectedEntryId: string | undefined
@@ -412,89 +423,31 @@ function scanProjectionLinear(
     }
 
     for (const rawMsg of projEntry.messages) {
-      if (rawMsg.role === 'assistant' && Array.isArray(rawMsg.content)) {
-        const callIds: string[] = []
-        for (const block of rawMsg.content) {
-          if (
-            isRecord(block) &&
-            block.type === 'toolCall' &&
-            typeof block.id === 'string' &&
-            block.id.length > 0
-          ) {
-            callIds.push(block.id)
-          }
-        }
-        projectedTools.recordAssistant(callIds)
-      } else if (rawMsg.role === 'toolResult' && typeof rawMsg.toolCallId === 'string') {
-        projectedTools.recordToolResult(rawMsg.toolCallId)
-      } else {
-        projectedTools.closeBatch()
-      }
-    }
-
-    const llmMsgs = convertToLlm(projEntry.messages)
-    const rawReqs = seenNonSystem
-      ? requestMessages([MID_SYSTEM_SENTINEL, ...llmMsgs]).slice(1)
-      : requestMessages(llmMsgs)
-    const reqMsgs: RequestMessage[] = []
-    for (const m of rawReqs) {
-      if (!seenNonSystem && m.role === 'system') continue
-      seenNonSystem = true
-      reqMsgs.push(m)
-    }
-
-    const isAssistantSource =
-      sourceEntry.type === 'message' && sourceEntry.message?.role === 'assistant'
-    const isExactProvider =
-      isAssistantSource && sourceEntry.message?.provider === provider
-    const stopReason = isAssistantSource ? sourceEntry.message?.stopReason : undefined
-    const isUnedited =
-      typeof sourceEntry.id !== 'string' || !editedEntryIds.has(sourceEntry.id)
-    const isConfirmedPrefixOwn =
-      isExactProvider &&
-      isUnedited &&
-      (stopReason === 'stop' || stopReason === 'toolUse')
-
-    if (
-      isExactProvider &&
-      isUnedited &&
-      stopReason === 'stop' &&
-      typeof sourceEntry.id === 'string' &&
-      sourceEntry.id.length > 0 &&
-      !pairingError &&
-      pendingOrder === undefined &&
-      reqMsgs.length === 1
-    ) {
-      const anchorReq = reqMsgs[0]!
       if (
-        anchorReq.role === 'assistant' &&
-        !anchorReq.content.some((b) => b.type === 'tool-call') &&
-        anchorReq.content.some(
-          (b) => (b.type === 'text' && b.text.trim().length > 0) || b.type === 'image',
-        )
+        rawMsg.role === 'bashExecution' &&
+        isRecord(rawMsg) &&
+        rawMsg.excludeFromContext === true
       ) {
-        anchorSnapshots.set(sourceEntry.id, {
-          prefixCount: sharedPrefixIds.length,
-          branchPayloadDigest: hasher.digestWithAnchor(anchorReq, provider, true),
-          anchorText: textOf(anchorReq.content).trim(),
-          anchorHasImage: anchorReq.content.some((b) => b.type === 'image'),
-        })
+        continue
       }
-    }
+      if (!seenNonSystem && rawMsg.role === 'system') continue
+      seenNonSystem = true
 
-    for (const m of reqMsgs) {
-      let completedToolAnchorDigest: string | undefined
-      if (!pairingError) {
-        if (m.role === 'tool') {
+      if (rawMsg.role === 'toolResult') {
+        const callId = typeof rawMsg.toolCallId === 'string' ? rawMsg.toolCallId : ''
+        if (callId.length > 0) projectedTools.recordToolResult(callId)
+        if (!pairingError) {
           if (
             pendingOrder === undefined ||
             pendingCursor >= pendingOrder.length ||
-            pendingOrder[pendingCursor] !== m.toolCallId
+            callId.length === 0 ||
+            pendingOrder[pendingCursor] !== callId
           ) {
             pairingError = true
           } else {
             pendingCursor++
             if (pendingCursor === pendingOrder.length) {
+              const completedBatch = pendingOrder
               pendingOrder = undefined
               pendingCursor = 0
               if (
@@ -503,55 +456,82 @@ function scanProjectionLinear(
                 typeof sourceEntry.id === 'string' &&
                 sourceEntry.id.length > 0 &&
                 !editedEntryIds.has(sourceEntry.id) &&
-                reqMsgs.length === 1
+                projEntry.messages.length === 1
               ) {
-                completedToolAnchorDigest = strictHasher.digestWithAnchor(m, provider, false)
-              }
-            }
-          }
-        } else {
-          if (pendingOrder !== undefined) {
-            pairingError = true
-          } else if (m.role === 'assistant') {
-            const ids = m.content
-              .filter((b): b is Extract<ContentBlock, { type: 'tool-call' }> => b.type === 'tool-call')
-              .map((b) => b.id)
-            if (ids.length > 0) {
-              if (new Set(ids).size !== ids.length || ids.some((id) => id.length === 0)) {
-                pairingError = true
-              } else {
-                pendingOrder = ids
-                pendingCursor = 0
+                toolAnchorsById.set(sourceEntry.id, {
+                  batchToolCallIds: completedBatch,
+                })
               }
             }
           }
         }
-      }
-      const key = messagePrefixKey(m, sharedPrefixIds.length, provider, isConfirmedPrefixOwn)
-      sharedPrefixIds.push(key)
-      projectedStrictKeys.push(prefixContentKey(m, provider, 'strict'))
-      strictPrefixIds.push(messagePrefixKey(m, strictPrefixIds.length, provider, false))
-      hasher.pushPrefixMessage(m, provider, isConfirmedPrefixOwn)
-      strictHasher.pushPrefixMessage(m, provider, false)
-      if (completedToolAnchorDigest !== undefined) {
-        toolAnchorSnapshots.set(sourceEntry.id as string, {
-          prefixCount: strictPrefixIds.length,
-          branchPayloadDigest: completedToolAnchorDigest,
-        })
+      } else if (rawMsg.role === 'assistant') {
+        const info = inspectRawAssistantContent(rawMsg.content)
+        projectedTools.recordAssistant(info.toolCallIds.filter((id) => id.length > 0))
+        if (!pairingError) {
+          if (pendingOrder !== undefined) {
+            pairingError = true
+          } else if (info.hasToolCall) {
+            if (
+              info.toolCallIds.some((id) => id.length === 0) ||
+              new Set(info.toolCallIds).size !== info.toolCallIds.length
+            ) {
+              pairingError = true
+            } else {
+              pendingOrder = info.toolCallIds
+              pendingCursor = 0
+            }
+          } else if (
+            projEntry.messages.length === 1 &&
+            sourceEntry.type === 'message' &&
+            sourceEntry.message?.role === 'assistant' &&
+            sourceEntry.message.provider === provider &&
+            sourceEntry.message.stopReason === 'stop' &&
+            typeof sourceEntry.id === 'string' &&
+            sourceEntry.id.length > 0 &&
+            !editedEntryIds.has(sourceEntry.id) &&
+            (info.rawJoinedText.trim().length > 0 || info.answerHasImage)
+          ) {
+            cleanAnchors.set(sourceEntry.id, {
+              answerText: info.rawJoinedText,
+              answerHasImage: info.answerHasImage,
+            })
+          }
+        }
+      } else {
+        projectedTools.closeBatch()
+        if (pendingOrder !== undefined) {
+          pairingError = true
+        }
       }
     }
   }
 
   return {
-    sharedPrefixIds,
-    projectedStrictKeys,
-    strictPrefixIds,
-    anchorSnapshots,
-    toolAnchorSnapshots,
+    cleanAnchors,
+    toolAnchorsById,
     lastProjectedEntryId,
     projectedToolCallIds: projectedTools.committed,
     projectedToolResultIds: projectedTools.completed(),
   }
+}
+
+function isNonTurnMetadata(entry: BranchEntryLike | undefined): boolean {
+  return (
+    (entry?.type === 'custom' && entry.customType === CHECKPOINT_ENTRY_TYPE) ||
+    (typeof entry?.type === 'string' && NON_TURN_METADATA_TYPES.has(entry.type))
+  )
+}
+
+function stringArraysEqual(
+  a: readonly string[],
+  b: readonly string[],
+): boolean {
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false
+  }
+  return true
 }
 
 function extractRawCheckpoint(entry: BranchEntryLike | undefined): SessionCheckpoint | undefined {
@@ -566,7 +546,7 @@ function extractRawRecoveryRef(entry: BranchEntryLike | undefined): SessionRecov
     : undefined
 }
 
-function validateRecoveryRef(
+function validateRecoveryRefOnBranch(
   ref: SessionRecoveryRef,
   branch: readonly BranchEntryLike[],
   branchIndexById: ReadonlyMap<string, number>,
@@ -575,12 +555,18 @@ function validateRecoveryRef(
   minEditedTargetIdx: number,
   sessionId: string,
   compactionId: string | undefined,
-  scan: LinearProjectionScan | undefined,
+  scan: StructuralProjectionScan | undefined,
 ): boolean {
-  if (scan === undefined || sessionId.length === 0) return false
+  if (
+    ref.version !== 2 ||
+    scan === undefined ||
+    sessionId.length === 0 ||
+    minEditedTargetIdx < 0
+  ) {
+    return false
+  }
   if (ref.piSessionId !== sessionId) return false
   if ((ref.compactionId ?? undefined) !== compactionId) return false
-  if (minEditedTargetIdx < 0) return false
   const anchorIdx = branchIndexById.get(ref.anchorEntryId)
   if (
     anchorIdx === undefined ||
@@ -592,6 +578,7 @@ function validateRecoveryRef(
   }
   for (let k = anchorIdx + 1; k < refBranchIdx; k++) {
     const mid = branch[k]
+    if (mid?.type === 'compaction') return false
     if (mid?.type === 'context_edit') {
       const targetIdx =
         typeof mid.targetId === 'string' && mid.targetId.length > 0
@@ -606,110 +593,52 @@ function validateRecoveryRef(
   if (anchorEntry?.type !== 'message' || anchorEntry.message?.role !== 'toolResult') {
     return false
   }
-  const snapshot = scan.toolAnchorSnapshots.get(ref.anchorEntryId)
-  if (snapshot === undefined || ref.coveredCount !== snapshot.prefixCount) {
-    return false
-  }
-  if (!prefixMatchesCount(ref.knownIds, scan.strictPrefixIds, snapshot.prefixCount)) {
-    return false
-  }
-  const expected = computeCheckpointProjectionDigest({
-    systemHash: ref.systemHash,
-    branchPayloadDigest: snapshot.branchPayloadDigest,
-    toolsDigest: ref.toolsDigest,
-    knownTools: ref.knownTools,
-    anchorEntryId: ref.anchorEntryId,
-  })
-  return expected === ref.projectionDigest
+  const toolAnchor = scan.toolAnchorsById.get(ref.anchorEntryId)
+  if (toolAnchor === undefined) return false
+  return stringArraysEqual(toolAnchor.batchToolCallIds, ref.batchToolCallIds)
 }
 
-function prefixMatchesCount(
-  knownIds: readonly string[],
-  sharedPrefixIds: readonly string[],
-  count: number,
-): boolean {
-  if (knownIds.length !== count) return false
-  for (let i = 0; i < count; i++) {
-    if (knownIds[i] !== sharedPrefixIds[i]) return false
-  }
-  return true
-}
-
-function validateCandidate(
+function validateCheckpointOnBranch(
   cp: SessionCheckpoint,
   branch: readonly BranchEntryLike[],
+  branchIndexById: ReadonlyMap<string, number>,
   cpBranchIdx: number,
   compactionIdx: number,
   minEditedTargetIdx: number,
+  scan: StructuralProjectionScan | undefined,
   provider: string,
-  scan: LinearProjectionScan | undefined,
+  expectedAnchorId?: string,
 ): string | undefined {
-  if (scan === undefined) return undefined
-  let anchorIdx = -1
-  for (let i = cpBranchIdx; i > compactionIdx; i--) {
-    const entry = branch[i]
-    if (!entry) return undefined
-    if (
-      (entry.type === 'custom' && entry.customType === CHECKPOINT_ENTRY_TYPE) ||
-      (typeof entry.type === 'string' && NON_TURN_METADATA_TYPES.has(entry.type))
-    ) {
-      continue
+  if (cp.version !== 2 || scan === undefined || minEditedTargetIdx < 0) {
+    return undefined
+  }
+  if (expectedAnchorId !== undefined && cp.anchorEntryId !== expectedAnchorId) {
+    return undefined
+  }
+  const anchorIdx = branchIndexById.get(cp.anchorEntryId)
+  if (
+    anchorIdx === undefined ||
+    anchorIdx <= compactionIdx ||
+    anchorIdx >= minEditedTargetIdx ||
+    anchorIdx > cpBranchIdx
+  ) {
+    return undefined
+  }
+  if (anchorIdx < cpBranchIdx) {
+    for (let k = anchorIdx + 1; k <= cpBranchIdx; k++) {
+      if (!isNonTurnMetadata(branch[k])) return undefined
     }
-    anchorIdx = i
-    break
   }
-  if (anchorIdx <= compactionIdx || anchorIdx >= minEditedTargetIdx) return undefined
   const anchorEntry = branch[anchorIdx]
-  if (!anchorEntry || typeof anchorEntry.id !== 'string' || anchorEntry.id.length === 0) {
-    return undefined
-  }
-  if (anchorEntry.type !== 'message' || anchorEntry.message?.role !== 'assistant') {
-    return undefined
-  }
-  if (anchorEntry.message.provider !== provider) return undefined
-  if (cp.anchorEntryId !== undefined && cp.anchorEntryId !== anchorEntry.id) return undefined
   if (
-    cp.trajectoryDigest !== undefined &&
-    (cp.anchorEntryId === undefined || !PROJECTION_DIGEST_RE.test(cp.trajectoryDigest))
+    anchorEntry?.type !== 'message' ||
+    anchorEntry.message?.role !== 'assistant' ||
+    anchorEntry.message.provider !== provider
   ) {
     return undefined
   }
-  if (
-    cp.projectionDigest !== undefined &&
-    (cp.anchorEntryId === undefined ||
-      cp.knownTools === undefined ||
-      !PROJECTION_DIGEST_RE.test(cp.projectionDigest))
-  ) {
-    return undefined
-  }
-
-  const snapshot = scan.anchorSnapshots.get(anchorEntry.id)
-  if (snapshot === undefined) return undefined
-  if (!prefixMatchesCount(cp.knownIds, scan.sharedPrefixIds, snapshot.prefixCount)) {
-    return undefined
-  }
-
-  if (
-    cp.advertisedTools !== undefined &&
-    cp.toolsDigest !== undefined &&
-    digest(cp.advertisedTools) !== cp.toolsDigest
-  ) {
-    return undefined
-  }
-  if (cp.projectionDigest !== undefined) {
-    const toolsDigest =
-      cp.toolsDigest ?? (cp.advertisedTools !== undefined ? digest(cp.advertisedTools) : undefined)
-    if (toolsDigest === undefined) return undefined
-    const expected = computeCheckpointProjectionDigest({
-      systemHash: cp.systemHash,
-      branchPayloadDigest: snapshot.branchPayloadDigest,
-      toolsDigest,
-      knownTools: cp.knownTools!,
-      anchorEntryId: cp.anchorEntryId!,
-    })
-    if (expected !== cp.projectionDigest) return undefined
-  }
-  return anchorEntry.id
+  if (!scan.cleanAnchors.has(cp.anchorEntryId)) return undefined
+  return cp.anchorEntryId
 }
 
 function buildChildrenIndex(
@@ -950,42 +879,36 @@ export function checkpointDedupKey(
   cp: SessionCheckpoint | SessionRecoveryRef,
   anchorEntryId: string,
 ): string {
-  const resolvedToolsDigest =
-    cp.toolsDigest ??
-    ('advertisedTools' in cp && cp.advertisedTools !== undefined
-      ? digest(cp.advertisedTools)
-      : '')
-  const canonicalKnownTools =
-    cp.knownTools !== undefined
-      ? digest(
-          Object.entries(cp.knownTools).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)),
-        )
-      : ''
-  return [
+  const canonicalKnownTools = Object.entries(cp.knownTools).sort(([a], [b]) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  )
+  const isRecoveryRef = 'batchToolCallIds' in cp
+  return JSON.stringify([
+    cp.version,
     cp.acpSessionId,
-    String(cp.lastStepIdx),
-    String(cp.lastGenMetaIdx),
-    String(cp.lastExecMetaIdx),
+    cp.lastStepIdx,
+    cp.lastGenMetaIdx,
+    cp.lastExecMetaIdx,
     anchorEntryId,
     cp.systemHash,
-    resolvedToolsDigest,
+    cp.toolsDigest,
     canonicalKnownTools,
-    cp.projectionDigest ?? '',
-    cp.trajectoryDigest ?? '',
-    'issuedIds' in cp ? digest(cp.issuedIds) : '',
-    'piSessionId' in cp ? cp.piSessionId : '',
-    'compactionId' in cp ? (cp.compactionId ?? '') : '',
-    cp.model ?? '',
-    cp.effort ?? '',
-    String(cp.hasHistory),
-  ].join('\0')
+    cp.trajectoryDigest,
+    cp.wirePrefixKeys,
+    cp.hasHistory,
+    cp.model ?? null,
+    cp.effort ?? null,
+    isRecoveryRef ? cp.piSessionId : null,
+    isRecoveryRef ? (cp.compactionId ?? null) : null,
+    isRecoveryRef ? cp.batchToolCallIds : null,
+  ])
 }
 
 /**
  * Inspect the committed Pi branch in O(N), track committed vs projected tool
- * state, discover and validate all ordered checkpoint candidates (with single
- * metadata traversal and optional trusted fork-parent fallback/retention), and
- * evaluate settle anchor validity.
+ * state, discover and validate all ordered v2 checkpoint/recovery-ref
+ * candidates (with single metadata traversal and optional trusted fork-parent
+ * fallback/retention), and evaluate settle anchor validity.
  */
 export function inspectCommittedBranch(
   sessionManager: BranchSessionManager | undefined,
@@ -1070,26 +993,59 @@ export function inspectCommittedBranch(
     }
   }
 
+  const minEditedAtIdx = new Array<number>(branch.length).fill(Number.POSITIVE_INFINITY)
+  let minEditedTargetIdx = Number.POSITIVE_INFINITY
+  let hasUnknownRewriteTarget = false
+  for (let i = branch.length - 1; i > compactionIdx; i--) {
+    const entry = branch[i]!
+    if (entry.type === 'context_edit') {
+      const targetIdx =
+        typeof entry.targetId === 'string' && entry.targetId.length > 0
+          ? branchIndexById.get(entry.targetId)
+          : undefined
+      if (targetIdx === undefined) {
+        hasUnknownRewriteTarget = true
+        for (let j = i; j > compactionIdx; j--) {
+          minEditedAtIdx[j] = -1
+        }
+        break
+      }
+      if (targetIdx < minEditedTargetIdx) minEditedTargetIdx = targetIdx
+    }
+    minEditedAtIdx[i] = minEditedTargetIdx
+  }
+
   const fullProjection = projectFullBranch(branch, sessionManager)
   const scan =
     fullProjection !== undefined
-      ? scanProjectionLinear(fullProjection, editedEntryIds, provider)
+      ? scanProjection(fullProjection, editedEntryIds, provider)
       : undefined
 
-  let anchorEvidence: CheckpointAnchorEvidence | undefined
-  if (!hasRewriteAfterLastAssistant && lastAssistantIdx > compactionIdx && scan !== undefined) {
-    const lastEntryId = branch[lastAssistantIdx]?.id
-    if (typeof lastEntryId === 'string' && scan.lastProjectedEntryId === lastEntryId) {
-      const snapshot = scan.anchorSnapshots.get(lastEntryId)
-      if (snapshot !== undefined) {
-        anchorEvidence = {
-          anchorEntryId: lastEntryId,
-          leafId,
-          prefixIds: scan.sharedPrefixIds.slice(0, snapshot.prefixCount),
-          branchPayloadDigest: snapshot.branchPayloadDigest,
-          isCleanAssistant: true,
-          anchorText: snapshot.anchorText,
-          anchorHasImage: snapshot.anchorHasImage,
+  let anchorEvidence: CleanAnchorEvidence | undefined
+  if (!hasUnknownRewriteTarget && !hasRewriteAfterLastAssistant && scan !== undefined) {
+    let latestNonMetadataIdx = -1
+    for (let i = branch.length - 1; i > compactionIdx; i--) {
+      if (isNonTurnMetadata(branch[i])) continue
+      latestNonMetadataIdx = i
+      break
+    }
+    if (latestNonMetadataIdx > compactionIdx) {
+      const bound = minEditedAtIdx[latestNonMetadataIdx]!
+      const entryId = branch[latestNonMetadataIdx]?.id
+      if (
+        bound >= 0 &&
+        latestNonMetadataIdx < bound &&
+        typeof entryId === 'string' &&
+        scan.lastProjectedEntryId === entryId
+      ) {
+        const snapshot = scan.cleanAnchors.get(entryId)
+        if (snapshot !== undefined) {
+          anchorEvidence = {
+            anchorEntryId: entryId,
+            leafId,
+            answerText: snapshot.answerText,
+            answerHasImage: snapshot.answerHasImage,
+          }
         }
       }
     }
@@ -1104,15 +1060,22 @@ export function inspectCommittedBranch(
   const coveredAnchors = new Set<string>()
   const visitedMetadata = new Set<string>()
 
-  const pushValid = (cp: SessionCheckpoint, branchIdx: number, bound: number): string | undefined => {
-    const anchorEntryId = validateCandidate(
+  const pushValid = (
+    cp: SessionCheckpoint,
+    branchIdx: number,
+    bound: number,
+    expectedAnchorId?: string,
+  ): string | undefined => {
+    const anchorEntryId = validateCheckpointOnBranch(
       cp,
       branch,
+      branchIndexById,
       branchIdx,
       compactionIdx,
       bound,
-      provider,
       scan,
+      provider,
+      expectedAnchorId,
     )
     if (anchorEntryId === undefined) return undefined
     coveredAnchors.add(anchorEntryId)
@@ -1124,37 +1087,22 @@ export function inspectCommittedBranch(
     return anchorEntryId
   }
 
-  const minEditedAtIdx = new Array<number>(branch.length).fill(Number.POSITIVE_INFINITY)
-  let minEditedTargetIdx = Number.POSITIVE_INFINITY
-  let hasUnknownRewriteTarget = false
   for (let i = branch.length - 1; i > compactionIdx; i--) {
+    const bound = minEditedAtIdx[i]!
+    if (bound < 0) break
     const entry = branch[i]!
-    if (entry.type === 'context_edit') {
-      const targetIdx =
-        typeof entry.targetId === 'string' && entry.targetId.length > 0
-          ? branchIndexById.get(entry.targetId)
-          : undefined
-      if (targetIdx === undefined) {
-        hasUnknownRewriteTarget = true
-        minEditedAtIdx[i] = -1
-        break
-      }
-      if (targetIdx < minEditedTargetIdx) minEditedTargetIdx = targetIdx
-      minEditedAtIdx[i] = minEditedTargetIdx
-      continue
-    }
-    minEditedAtIdx[i] = minEditedTargetIdx
+    if (entry.type === 'context_edit') continue
 
     const directRef = extractRawRecoveryRef(entry)
     if (
       directRef !== undefined &&
-      validateRecoveryRef(
+      validateRecoveryRefOnBranch(
         directRef,
         branch,
         branchIndexById,
         i,
         compactionIdx,
-        minEditedTargetIdx,
+        bound,
         sessionId,
         compactionId,
         scan,
@@ -1167,10 +1115,10 @@ export function inspectCommittedBranch(
       }
     }
 
-    if (i >= minEditedTargetIdx) continue
+    if (i >= bound) continue
 
     const directCp = extractRawCheckpoint(entry)
-    if (directCp !== undefined) pushValid(directCp, i, minEditedTargetIdx)
+    if (directCp !== undefined) pushValid(directCp, i, bound)
 
     if (
       childrenByParent !== undefined &&
@@ -1179,12 +1127,13 @@ export function inspectCommittedBranch(
       (entry.type === 'message' ||
         (typeof entry.type === 'string' && NON_TURN_METADATA_TYPES.has(entry.type)))
     ) {
+      const expectedAnchorId = entry.type === 'message' ? entry.id : undefined
       for (const descCp of findMetadataDescendantCheckpoints(
         entry.id,
         childrenByParent,
         visitedMetadata,
       )) {
-        pushValid(descCp, i, minEditedTargetIdx)
+        pushValid(descCp, i, bound, expectedAnchorId)
       }
       if (typeof entry.type === 'string' && NON_TURN_METADATA_TYPES.has(entry.type)) {
         visitedMetadata.add(entry.id)
@@ -1221,7 +1170,7 @@ export function inspectCommittedBranch(
       const retained = byAnchor.get(entry.id)
       if (retained === undefined) continue
       for (const cp of retained) {
-        if (pushValid(cp, i, bound) !== undefined) {
+        if (pushValid(cp, i, bound, entry.id) !== undefined) {
           retainedForkCandidates.push({ anchorEntryId: entry.id, cp })
         }
       }
@@ -1276,7 +1225,7 @@ export function inspectCommittedBranch(
                 parentChildren,
                 parentVisited,
               )) {
-                if (pushValid(parentCp, i, bound) !== undefined) {
+                if (pushValid(parentCp, i, bound, entryId) !== undefined) {
                   retainedForkCandidates.push({ anchorEntryId: entryId, cp: parentCp })
                 }
               }
@@ -1300,15 +1249,13 @@ export function inspectCommittedBranch(
         entry.message?.role === 'toolResult' &&
         typeof entry.id === 'string'
       ) {
-        const snapshot = scan.toolAnchorSnapshots.get(entry.id)
-        if (snapshot !== undefined) {
+        const toolAnchor = scan.toolAnchorsById.get(entry.id)
+        if (toolAnchor !== undefined) {
           toolAnchors.push({
             anchorEntryId: entry.id,
             leafId,
             ...(compactionId !== undefined ? { compactionId } : {}),
-            coveredCount: snapshot.prefixCount,
-            prefixIds: scan.strictPrefixIds,
-            branchPayloadDigest: snapshot.branchPayloadDigest,
+            batchToolCallIds: toolAnchor.batchToolCallIds,
           })
         }
       }
@@ -1327,7 +1274,6 @@ export function inspectCommittedBranch(
     pendingToolCallIds,
     projectedToolCallIds: scan?.projectedToolCallIds ?? new Set<string>(),
     projectedToolResultIds: scan?.projectedToolResultIds ?? new Set<string>(),
-    ...(scan !== undefined ? { projectedStrictKeys: scan.projectedStrictKeys } : {}),
     candidates,
     recoveryRefs,
   }

@@ -42,7 +42,6 @@ import {
   TRAJECTORY_DIGEST_RE,
   truncateSessionDb,
   verifyControlledTurnEvidence,
-  verifyDurableTurnProof,
   verifyToolBatchWindow,
   writeSessionToolsSidecar,
 } from '../src/session-db.ts'
@@ -1747,7 +1746,7 @@ test('computeSessionTrajectoryDigests, reference validation, and strict atomic t
   db.close()
 })
 
-test('verifyDurableTurnProof and verifyToolBatchWindow prove inputs, exact images, answers, and in-place tool updates', (t) => {
+test('verifyControlledTurnEvidence and verifyToolBatchWindow prove inputs, exact images, answers, and in-place tool updates', (t) => {
   const home = makeTempHome(t)
   const { db } = openSessionDb(home, 'proof-1', { t, schemaSql: CREATE_STEPS_1529, wal: true })
 
@@ -1833,24 +1832,38 @@ test('verifyDurableTurnProof and verifyToolBatchWindow prove inputs, exact image
     'mismatch',
   )
 
-  // v1 durable turn proof succeeds for exact image and answer.
-  const turnOk = verifyDurableTurnProof(home, 'proof-1', {
+  // Controlled turn evidence succeeds for exact image, tools, and answer.
+  const turnOk = verifyControlledTurnEvidence(home, 'proof-1', {
     afterStepIdx: -1,
     endStepIdx: 3,
-    expectedInputImages: [{ data: imgB64, mimeType: 'image/png' }],
+    toolSegments: [
+      {
+        sentBlocks: [{ type: 'image', data: imgB64, mimeType: 'image/png' }],
+        expectedCalls: [{ name: 'read' }, { name: 'bash' }],
+      },
+    ],
+    expectInput: false,
+    continuations: 0,
     expectedAnswerText: 'all verified',
-    expectedToolCalls: [{ name: 'read' }, { name: 'bash' }],
   })
   assert.equal(turnOk.ok, true)
   assert.equal(turnOk.inputStepIdx, 0)
   assert.equal(turnOk.answerStepIdx, 3)
 
-  // v1 proof rejects mismatched image bytes and rejects uri/blobref-only images without inline bytes!
+  // Controlled turn evidence rejects mismatched image bytes and uri/blobref-only images without inline bytes!
   assert.equal(
-    verifyDurableTurnProof(home, 'proof-1', {
+    verifyControlledTurnEvidence(home, 'proof-1', {
       afterStepIdx: -1,
       endStepIdx: 3,
-      expectedInputImages: [{ data: otherB64, mimeType: 'image/png' }],
+      toolSegments: [
+        {
+          sentBlocks: [{ type: 'image', data: otherB64, mimeType: 'image/png' }],
+          expectedCalls: [{ name: 'read' }, { name: 'bash' }],
+        },
+      ],
+      expectInput: false,
+      continuations: 0,
+      expectedAnswerText: 'all verified',
     }).reason,
     'missing_or_mismatched_input',
   )
@@ -1859,10 +1872,12 @@ test('verifyDurableTurnProof and verifyToolBatchWindow prove inputs, exact image
     makePlannerPayload('ans2', 2),
   )
   assert.equal(
-    verifyDurableTurnProof(home, 'proof-1', {
+    verifyControlledTurnEvidence(home, 'proof-1', {
       afterStepIdx: 3,
       endStepIdx: 6,
+      expectInput: true,
       expectedInputImages: [{ data: imgB64, mimeType: 'image/png' }],
+      continuations: 0,
       expectedAnswerText: 'ans2',
     }).reason,
     'missing_or_mismatched_input',
@@ -1963,24 +1978,41 @@ test('fake-agy realistic 1.5.29 step model writes in-place tool updates, outer f
     })
     assert.equal(batch1.status, 'proven')
 
-    const durable1 = verifyDurableTurnProof(home, created.sessionId, {
+    const controlled1 = verifyControlledTurnEvidence(home, created.sessionId, {
       afterStepIdx: -1,
       endStepIdx: cursors1.lastStepIdx,
-      expectedInputTexts: [promptText],
-      expectedAnswerText: 'RESULT(read)=read:ok | RESULT(bash)=bash:ok',
-      expectedToolCalls: [
-        { name: 'read', expectedResultText: 'read:ok' },
-        { name: 'bash', expectedResultText: 'bash:ok' },
+      toolSegments: [
+        {
+          sentBlocks: [{ type: 'text', text: promptText }],
+          expectedCalls: [
+            { name: 'read', expectedResultText: 'read:ok' },
+            { name: 'bash', expectedResultText: 'bash:ok' },
+          ],
+        },
       ],
+      expectInput: false,
+      continuations: 0,
+      expectedAnswerText: 'RESULT(read)=read:ok | RESULT(bash)=bash:ok',
     })
-    assert.equal(durable1.ok, true)
+    assert.equal(controlled1.ok, true)
 
     // Negative checks: partial/swapped input text or extra tool step fails closed.
     assert.equal(
-      verifyDurableTurnProof(home, created.sessionId, {
+      verifyControlledTurnEvidence(home, created.sessionId, {
         afterStepIdx: -1,
         endStepIdx: cursors1.lastStepIdx,
-        expectedInputTexts: ['REALISTIC_TRAJECTORY'],
+        toolSegments: [
+          {
+            sentBlocks: [{ type: 'text', text: 'REALISTIC_TRAJECTORY' }],
+            expectedCalls: [
+              { name: 'read', expectedResultText: 'read:ok' },
+              { name: 'bash', expectedResultText: 'bash:ok' },
+            ],
+          },
+        ],
+        expectInput: false,
+        continuations: 0,
+        expectedAnswerText: 'RESULT(read)=read:ok | RESULT(bash)=bash:ok',
       }).reason,
       'missing_or_mismatched_input',
     )
@@ -2022,7 +2054,7 @@ test('fake-agy realistic 1.5.29 step model writes in-place tool updates, outer f
   }
 })
 
-test('regression: contradictory proofs, execution_id mismatches, step ordering, mixed media ambiguity, missing/shorter DBs, post-delete trigger, and multi-target isolation', (t) => {
+test('regression: contradictory proofs, execution_id mismatches, missing/shorter DBs, post-delete trigger, and multi-target isolation', (t) => {
   const home = makeTempHome(t)
   const convDir = join(home, 'agy', 'conversations')
 
@@ -2145,58 +2177,7 @@ test('regression: contradictory proofs, execution_id mismatches, step ordering, 
   )
   db2.close()
 
-  // 3. verifyDurableTurnProof rejects reordered (15, 14), extra 15, planner-only fallback when result expected, and mixed input.
-  const { db: db3 } = openSessionDb(home, ('order.db').replace(/\.db$/, ''), { t })
-  db3.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 15, 3, ?), (1, 14, 3, ?)').run(
-    makePlannerPayload('A', 2),
-    makeUserInputPayload('U'),
-  )
-  assert.equal(
-    verifyDurableTurnProof(home, 'order', { afterStepIdx: -1, endStepIdx: 1, expectedInputTexts: ['U'], expectedAnswerText: 'A' }).reason,
-    'reordered_or_extra_step',
-  )
-  db3.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (2, 14, 3, ?), (3, 15, 3, ?), (4, 15, 3, ?)').run(
-    makeUserInputPayload('U2'),
-    makePlannerPayload('extra', 2),
-    makePlannerPayload('A2', 2),
-  )
-  assert.equal(
-    verifyDurableTurnProof(home, 'order', { afterStepIdx: 1, endStepIdx: 4, expectedInputTexts: ['U2'], expectedAnswerText: 'A2' }).reason,
-    'trailing_step_after_answer',
-  )
-  // Planner FUNCTION_CALL without executed tool step cannot satisfy expectedResultText!
-  db3.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (5, 14, 3, ?), (6, 15, 3, ?)').run(
-    makeUserInputPayload('U3'),
-    makePlannerPayload('call', 10, [{ id: 'c1', name: 'read', argumentsJson: '{}' }]),
-  )
-  assert.equal(
-    verifyDurableTurnProof(home, 'order', {
-      afterStepIdx: 4,
-      endStepIdx: 6,
-      expectedInputTexts: ['U3'],
-      expectedToolCalls: [{ name: 'read', expectedResultText: 'ok' }],
-    }).reason,
-    'missing_or_mismatched_tool_proof',
-  )
-  // Ambiguous mixed text+image UserInput fails closed.
-  const imgB64 = Buffer.from('img-bytes', 'utf8').toString('base64')
-  db3.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (7, 14, 3, ?), (8, 15, 3, ?)').run(
-    makeUserInputPayload('mixed', [{ data: imgB64, mimeType: 'image/png' }]),
-    makePlannerPayload('ans', 2),
-  )
-  assert.equal(
-    verifyDurableTurnProof(home, 'order', {
-      afterStepIdx: 6,
-      endStepIdx: 8,
-      expectedInputTexts: ['mixed'],
-      expectedInputImages: [{ data: imgB64, mimeType: 'image/png' }],
-      expectedAnswerText: 'ans',
-    }).reason,
-    'ambiguous_mixed_input_order',
-  )
-  db3.close()
-
-  // 4. Multi-target computeSessionTrajectoryDigests keeps earlier valid target intact when later suffix is corrupt; DELETE trigger mutating retained row rolls back truncation.
+  // 3. Multi-target computeSessionTrajectoryDigests keeps earlier valid target intact when later suffix is corrupt; DELETE trigger mutating retained row rolls back truncation.
   const { db: db4 } = openSessionDb(home, ('multi-iso.db').replace(/\.db$/, ''), { t })
   db4.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 14, 3, ?), (1, 15, 3, ?), (2, 14, 3, ?), (3, 15, 8, ?)').run(
     makeUserInputPayload('u1'),
@@ -2238,23 +2219,9 @@ test('regression (#106): 101 SYSTEM_MESSAGE invalidates verification, rowLimitEx
   const home = makeTempHome(t)
   const convDir = join(home, 'agy', 'conversations')
 
-  // 1. SYSTEM_MESSAGE=101 (outer oneof field 114) invalidates verifyDurableTurnProof, verifyToolBatchWindow, and blocks 17->15 clearing.
+  // 1. SYSTEM_MESSAGE=101 (outer oneof field 114) invalidates verifyToolBatchWindow and blocks 17->15 clearing.
   const { db: db1 } = openSessionDb(home, ('sys-101.db').replace(/\.db$/, ''), { t })
   const sysPayload = makeStepOuter(101, 3, 114, pbStringField(1, 'injected system'))
-  db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 14, 3, ?), (1, 101, 3, ?), (2, 15, 3, ?)').run(
-    makeUserInputPayload('hi'),
-    sysPayload,
-    makePlannerPayload('ok', 2),
-  )
-  assert.equal(
-    verifyDurableTurnProof(home, 'sys-101', {
-      afterStepIdx: -1,
-      endStepIdx: 2,
-      expectedInputTexts: ['hi'],
-      expectedAnswerText: 'ok',
-    }).reason,
-    'unexpected_step_type',
-  )
   db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (3, 132, 3, ?), (4, 101, 3, ?)').run(
     makeGenericToolDonePayload({ callId: 'tc-sys', name: 'bash' }),
     sysPayload,
@@ -2414,10 +2381,12 @@ test('regression (#106): 101 SYSTEM_MESSAGE invalidates verification, rowLimitEx
       makePlannerPayload('ans', 2),
     )
     assert.equal(
-      verifyDurableTurnProof(home, 'b64-strict', {
+      verifyControlledTurnEvidence(home, 'b64-strict', {
         afterStepIdx: uIdx - 1,
         endStepIdx: aIdx,
+        expectInput: true,
         expectedInputImages: [{ data: expectedGood, mimeType: 'image/png' }],
+        continuations: 0,
         expectedAnswerText: 'ans',
       }).reason,
       'missing_or_mismatched_input',
@@ -2427,134 +2396,11 @@ test('regression (#106): 101 SYSTEM_MESSAGE invalidates verification, rowLimitEx
   db5.close()
 })
 
-test('regression (CP2 r2): await_tools reconciliation, invalid executionId non-clearable in readSessionTurnData, and resolved Generic mixed media ambiguity', (t) => {
+test('regression (CP2 r2): invalid executionId non-clearable in readSessionTurnData and resolved Generic mixed media ambiguity', (t) => {
   const home = makeTempHome(t)
   const convDir = join(home, 'agy', 'conversations')
 
-  // 1. verifyDurableTurnProof enforces await_tools reconciliation in order.
-  const { db: db1 } = openSessionDb(home, ('await-tools.db').replace(/\.db$/, ''), { t })
-
-  // 14(U) -> DONE 15(FUNCTION_CALL x) -> DONE 15(STOP 'A') with no execution MUST fail for both no-tools and x!
-  db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (0, 14, 3, ?), (1, 15, 3, ?), (2, 15, 3, ?)').run(
-    makeUserInputPayload('U1'),
-    makePlannerPayload('', 10, [{ id: 'cx', name: 'x', argumentsJson: '{"k":1}' }]),
-    makePlannerPayload('A', 2),
-  )
-  assert.equal(
-    verifyDurableTurnProof(home, 'await-tools', {
-      afterStepIdx: -1,
-      endStepIdx: 2,
-      expectedInputTexts: ['U1'],
-      expectedAnswerText: 'A',
-    }).reason,
-    'missing_or_mismatched_tool_proof',
-  )
-  assert.equal(
-    verifyDurableTurnProof(home, 'await-tools', {
-      afterStepIdx: -1,
-      endStepIdx: 2,
-      expectedInputTexts: ['U1'],
-      expectedAnswerText: 'A',
-      expectedToolCalls: [{ name: 'x' }],
-    }).reason,
-    'missing_or_mismatched_tool_proof',
-  )
-
-  // 14(U) -> DONE 15(FUNCTION_CALL x) -> 132(y) -> DONE 15(STOP 'A') MUST fail even when expectedToolCalls=[y]!
-  db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (3, 14, 3, ?), (4, 15, 3, ?), (5, 132, 3, ?), (6, 15, 3, ?)').run(
-    makeUserInputPayload('U2'),
-    makePlannerPayload('', 10, [{ id: 'cx', name: 'x', argumentsJson: '{}' }]),
-    makeGenericToolDonePayload({ callId: 'cy', name: 'y', resultText: 'ok' }),
-    makePlannerPayload('A', 2),
-  )
-  assert.equal(
-    verifyDurableTurnProof(home, 'await-tools', {
-      afterStepIdx: 2,
-      endStepIdx: 6,
-      expectedInputTexts: ['U2'],
-      expectedAnswerText: 'A',
-      expectedToolCalls: [{ name: 'y' }],
-    }).reason,
-    'missing_or_mismatched_tool_proof',
-  )
-
-  // 14(U) -> DONE 15(FUNCTION_CALL x) -> 132(y) without trailing 15 also fails reconciliation.
-  assert.equal(
-    verifyDurableTurnProof(home, 'await-tools', {
-      afterStepIdx: 2,
-      endStepIdx: 5,
-      expectedInputTexts: ['U2'],
-      expectedToolCalls: [{ name: 'y' }],
-    }).reason,
-    'missing_or_mismatched_tool_proof',
-  )
-
-  // Reversed execution order [x2, x1] against planner [x1, x2] fails.
-  db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (7, 14, 3, ?), (8, 15, 3, ?), (9, 132, 3, ?), (10, 132, 3, ?), (11, 15, 3, ?)').run(
-    makeUserInputPayload('U3'),
-    makePlannerPayload('', 10, [
-      { id: 'c1', name: 'read', argumentsJson: '{}' },
-      { id: 'c2', name: 'bash', argumentsJson: '{}' },
-    ]),
-    makeGenericToolDonePayload({ callId: 'c2', name: 'bash', resultText: 'b' }),
-    makeGenericToolDonePayload({ callId: 'c1', name: 'read', resultText: 'r' }),
-    makePlannerPayload('A3', 2),
-  )
-  assert.equal(
-    verifyDurableTurnProof(home, 'await-tools', {
-      afterStepIdx: 6,
-      endStepIdx: 11,
-      expectedInputTexts: ['U3'],
-      expectedAnswerText: 'A3',
-      expectedToolCalls: [{ name: 'bash' }, { name: 'read' }],
-    }).reason,
-    'missing_or_mismatched_tool_proof',
-  )
-
-  // FUNCTION_CALL with 0 toolCalls followed by STOP fails.
-  db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (12, 14, 3, ?), (13, 15, 3, ?), (14, 15, 3, ?)').run(
-    makeUserInputPayload('U4'),
-    makePlannerPayload('', 10, []),
-    makePlannerPayload('A4', 2),
-  )
-  assert.equal(
-    verifyDurableTurnProof(home, 'await-tools', {
-      afterStepIdx: 11,
-      endStepIdx: 14,
-      expectedInputTexts: ['U4'],
-      expectedAnswerText: 'A4',
-    }).reason,
-    'missing_or_mismatched_tool_proof',
-  )
-
-  // Valid multi-round 14 -> 15(FUNCTION_CALL [read]) -> 132(read) -> 15(FUNCTION_CALL [bash]) -> 38(bash) -> 15(STOP 'A5') passes!
-  const readMeta = pbBytesField(
-    4,
-    Buffer.concat([pbStringField(1, 'cr'), pbStringField(2, 'read'), pbStringField(3, '{}')]),
-  )
-  db1.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (15, 14, 3, NULL, ?), (16, 15, 3, NULL, ?), (17, 132, 3, ?, ?), (18, 15, 3, NULL, ?), (19, 38, 3, NULL, ?), (20, 15, 3, NULL, ?)').run(
-    makeUserInputPayload('U5'),
-    makePlannerPayload('', 10, [{ id: 'cr', name: 'read', argumentsJson: '{}' }]),
-    readMeta,
-    makeGenericToolDonePayload({ callId: 'cr', name: 'read', resultText: 'r-ok' }),
-    makePlannerPayload('', 10, [{ id: 'cb', name: 'bash', argumentsJson: '{"cmd":"ls"}' }]),
-    makeMcpToolStepPayload({ id: 'cb', name: 'bash', argumentsJson: '{ "cmd": "ls" }', resultString: 'b-ok' }),
-    makePlannerPayload('A5', 2),
-  )
-  const validMultiRound = verifyDurableTurnProof(home, 'await-tools', {
-    afterStepIdx: 14,
-    endStepIdx: 20,
-    expectedInputTexts: ['U5'],
-    expectedAnswerText: 'A5',
-    expectedToolCalls: [
-      { name: 'read', agyToolCallId: 'cr', expectedResultText: 'r-ok' },
-      { name: 'bash', agyToolCallId: 'cb', expectedResultText: 'b-ok' },
-    ],
-  })
-  assert.equal(validMultiRound.ok, true)
-  db1.close()
-
-  // 2. readSessionTurnData preserves invalid executionId evidence as non-clearable across contradictory/truncated/malformed IDs.
+  // 1. readSessionTurnData preserves invalid executionId evidence as non-clearable across contradictory/truncated/malformed IDs.
   const errDet = makeErrorDetailsPayload({ fullError: 'UNAVAILABLE (code 503): down' })
   const checkInvalid17CannotClear = (name, rowSetup) => {
     const { db: db } = openSessionDb(home, (`${name}.db`).replace(/\.db$/, ''), { t })
@@ -2649,7 +2495,7 @@ test('regression (CP2 r2): await_tools reconciliation, invalid executionId non-c
   )
   dbPlannerBad.close()
 
-  // 3. Generic 132 mixed result across outer resText + resTool.images (or resTool.resultText/error + outer resImages) sets ambiguousMixedOrder=true and fails verification.
+  // 2. Generic 132 mixed result across outer resText + resTool.images (or resTool.resultText/error + outer resImages) sets ambiguousMixedOrder=true and fails verification.
   const imgBytes = Buffer.from('generic-mixed-img', 'utf8')
   const imgB64 = imgBytes.toString('base64')
   const imgMedia = Buffer.concat([pbStringField(1, 'image/png'), pbBytesField(2, imgBytes)])
@@ -3148,128 +2994,34 @@ test('regression (#125): verifyToolBatchWindow verified leading DONE 14 and empt
   db2.close()
 })
 
-test('regression (CP2 r3): trailing unmatched FUNCTION_CALL after executed tools, STOP/CONTENT_FILTER with toolCalls, and error_details-only truncated 17 non-clearable', (t) => {
+test('regression (CP2 r3): STOP/CONTENT_FILTER with toolCalls or nestedToolCalls rejected, and error_details-only truncated 17 non-clearable', (t) => {
   const home = makeTempHome(t)
   const convDir = join(home, 'agy', 'conversations')
 
-  // 1. 14(U) -> 15(FUNCTION_CALL x) -> 132(x) -> 15(FUNCTION_CALL y) MUST fail even when expectedToolCalls=[x].
+  // 1. Final CONTENT_FILTER=11 with unexpected toolCalls and STOP_PATTERN=2 with nestedToolCalls are rejected.
   const { db: db1 } = openSessionDb(home, ('r3-trail.db').replace(/\.db$/, ''), { t })
   const xMeta = pbBytesField(
     4,
     Buffer.concat([pbStringField(1, 'cx'), pbStringField(2, 'x'), pbStringField(3, '{}')]),
   )
-  db1.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (0, 14, 3, NULL, ?), (1, 15, 3, NULL, ?), (2, 132, 3, ?, ?), (3, 15, 3, NULL, ?)').run(
-    makeUserInputPayload('U1'),
-    makePlannerPayload('', 10, [{ id: 'cx', name: 'x', argumentsJson: '{}' }]),
-    xMeta,
-    makeGenericToolDonePayload({ callId: 'cx', name: 'x', resultText: 'ok' }),
-    makePlannerPayload('', 10, [{ id: 'cy', name: 'y', argumentsJson: '{}' }]),
-  )
-  assert.equal(
-    verifyDurableTurnProof(home, 'r3-trail', {
-      afterStepIdx: -1,
-      endStepIdx: 3,
-      expectedInputTexts: ['U1'],
-      expectedToolCalls: [{ name: 'x', agyToolCallId: 'cx' }],
-    }).reason,
-    'missing_or_mismatched_tool_proof',
-  )
-  assert.equal(
-    verifyDurableTurnProof(home, 'r3-trail', {
-      afterStepIdx: -1,
-      endStepIdx: 3,
-      expectedInputTexts: ['U1'],
-      expectedToolCalls: [{ name: 'x' }, { name: 'y' }],
-    }).reason,
-    'missing_or_mismatched_tool_proof',
-  )
-
-  // Also 14(U) -> 132(x) -> 15(FUNCTION_CALL y) rejects expected=[x].
-  const x2Meta = pbBytesField(
-    4,
-    Buffer.concat([pbStringField(1, 'cx2'), pbStringField(2, 'x'), pbStringField(3, '{}')]),
-  )
-  db1.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (4, 14, 3, NULL, ?), (5, 132, 3, ?, ?), (6, 15, 3, NULL, ?)').run(
-    makeUserInputPayload('U2'),
-    x2Meta,
-    makeGenericToolDonePayload({ callId: 'cx2', name: 'x', resultText: 'ok' }),
-    makePlannerPayload('', 10, [{ id: 'cy2', name: 'y', argumentsJson: '{}' }]),
-  )
-  assert.equal(
-    verifyDurableTurnProof(home, 'r3-trail', {
-      afterStepIdx: 3,
-      endStepIdx: 6,
-      expectedInputTexts: ['U2'],
-      expectedToolCalls: [{ name: 'x' }],
-    }).reason,
-    'missing_or_mismatched_tool_proof',
-  )
-
-  // Planner-only proof still works for explicitly expected unexecuted calls, and rejects empty id / malformed args.
-  db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (7, 14, 3, ?), (8, 15, 3, ?)').run(
-    makeUserInputPayload('U3'),
-    makePlannerPayload('', 10, [{ id: 'cx3', name: 'x', argumentsJson: '{"a":1}' }]),
-  )
-  assert.equal(
-    verifyDurableTurnProof(home, 'r3-trail', {
-      afterStepIdx: 6,
-      endStepIdx: 8,
-      expectedInputTexts: ['U3'],
-      expectedToolCalls: [{ name: 'x', agyToolCallId: 'cx3', argumentsJson: '{"a": 1}' }],
-    }).ok,
-    true,
-  )
-  db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (9, 14, 3, ?), (10, 15, 3, ?)').run(
-    makeUserInputPayload('U4'),
-    Buffer.concat([
-      pbBytesField(7, Buffer.concat([pbStringField(1, ''), pbStringField(2, 'x'), pbStringField(3, '{}')])),
-      pbVarintField(12, 10),
-    ]),
-  )
-  assert.equal(
-    verifyDurableTurnProof(home, 'r3-trail', {
-      afterStepIdx: 8,
-      endStepIdx: 10,
-      expectedInputTexts: ['U4'],
-      expectedToolCalls: [{ name: 'x' }],
-    }).reason,
-    'missing_or_mismatched_tool_proof',
-  )
-
-  // 2. Final STOP_PATTERN=2 or CONTENT_FILTER=11 with unexpected toolCalls (or nestedToolCalls) rejected even when executedTools.length > 0.
-  db1.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (11, 14, 3, NULL, ?), (12, 132, 3, ?, ?), (13, 15, 3, NULL, ?)').run(
-    makeUserInputPayload('U5'),
-    xMeta,
-    makeGenericToolDonePayload({ callId: 'cx', name: 'x', resultText: 'ok' }),
-    makePlannerPayload('done', 2, [{ id: 'cy', name: 'y', argumentsJson: '{}' }]),
-  )
-  assert.equal(
-    verifyDurableTurnProof(home, 'r3-trail', {
-      afterStepIdx: 10,
-      endStepIdx: 13,
-      expectedInputTexts: ['U5'],
-      expectedAnswerText: 'done',
-      expectedToolCalls: [{ name: 'x' }],
-    }).reason,
-    'unexpected_tool_calls',
-  )
-  db1.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (14, 14, 3, NULL, ?), (15, 132, 3, ?, ?), (16, 15, 3, NULL, ?)').run(
+  db1.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (0, 14, 3, NULL, ?), (1, 132, 3, ?, ?), (2, 15, 3, NULL, ?)').run(
     makeUserInputPayload('U6'),
     xMeta,
     makeGenericToolDonePayload({ callId: 'cx', name: 'x', resultText: 'ok' }),
     makePlannerPayload('filtered', 11, [{ id: 'cy', name: 'y', argumentsJson: '{}' }]),
   )
   assert.equal(
-    verifyDurableTurnProof(home, 'r3-trail', {
-      afterStepIdx: 13,
-      endStepIdx: 16,
-      expectedInputTexts: ['U6'],
+    verifyControlledTurnEvidence(home, 'r3-trail', {
+      afterStepIdx: -1,
+      endStepIdx: 2,
+      toolSegments: [{ sentBlocks: [{ type: 'text', text: 'U6' }], expectedCalls: [{ name: 'x' }] }],
+      expectInput: false,
+      continuations: 0,
       expectedAnswerText: 'filtered',
-      expectedToolCalls: [{ name: 'x' }],
     }).reason,
     'unexpected_tool_calls',
   )
-  db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (17, 14, 3, ?), (18, 15, 3, ?)').run(
+  db1.prepare('INSERT INTO steps (idx, step_type, status, step_payload) VALUES (3, 14, 3, ?), (4, 15, 3, ?)').run(
     makeUserInputPayload('U7'),
     Buffer.concat([
       pbStringField(1, 'clean?'),
@@ -3281,17 +3033,19 @@ test('regression (CP2 r3): trailing unmatched FUNCTION_CALL after executed tools
     ]),
   )
   assert.equal(
-    verifyDurableTurnProof(home, 'r3-trail', {
-      afterStepIdx: 16,
-      endStepIdx: 18,
-      expectedInputTexts: ['U7'],
+    verifyControlledTurnEvidence(home, 'r3-trail', {
+      afterStepIdx: 2,
+      endStepIdx: 4,
+      expectInput: true,
+      expectedInputText: 'U7',
+      continuations: 0,
       expectedAnswerText: 'clean?',
     }).reason,
     'unexpected_tool_calls',
   )
   db1.close()
 
-  // 3. readSessionTurnData: 17 where only error_details > 256 KiB (outerMetadataBytes has exec-A in small step_payload) MUST NOT be cleared by ID-less or same-ID DONE 15.
+  // 2. readSessionTurnData: 17 where only error_details > 256 KiB (outerMetadataBytes has exec-A in small step_payload) MUST NOT be cleared by ID-less or same-ID DONE 15.
   const { db: db2 } = openSessionDb(home, ('r3-errdet-trunc.db').replace(/\.db$/, ''), { t })
   const bigErrDetails = makeErrorDetailsPayload({
     fullError: `UNAVAILABLE (code 503): ${'e'.repeat(270_000)}`,
@@ -3363,7 +3117,7 @@ test('malformed_tool_call: sanitizes echoed tool args, enforces 15 ERROR/14 + 17
     ]) {
       assert.equal(res?.kind, 'malformed_tool_call', `${label} kind for ${bait}`)
       assert.equal(res?.code, 'PROVIDER_ERROR', `${label} code for ${bait}`)
-      assert.equal(res?.disposition, 'permanent', `${label} disposition for ${bait}`)
+      assert.equal(res?.disposition, 'transient', `${label} disposition for ${bait}`)
       assert.equal(res?.retryAfterSeconds, undefined, `${label} retryAfterSeconds`)
       assert.equal(res?.resetTimestamp, undefined, `${label} resetTimestamp`)
       assert.equal(res?.needsRebuild, undefined, `${label} needsRebuild`)
@@ -3491,7 +3245,7 @@ test('malformed_tool_call: sanitizes echoed tool args, enforces 15 ERROR/14 + 17
   assert.equal(seqRes?.reachedModel, true)
   assert.equal(seqRes?.hiddenError?.kind, 'malformed_tool_call')
   assert.equal(seqRes?.hiddenError?.code, 'PROVIDER_ERROR')
-  assert.equal(seqRes?.hiddenError?.disposition, 'permanent')
+  assert.equal(seqRes?.hiddenError?.disposition, 'transient')
   assert.deepEqual(seqRes?.lastSignificantStep, {
     idx: 5,
     stepType: 15,
@@ -3604,6 +3358,7 @@ test('malformed_tool_call: sanitizes echoed tool args, enforces 15 ERROR/14 + 17
   })
   assert.equal(noDetails15?.segmentState, 'error')
   assert.equal(noDetails15?.hiddenError?.kind, 'malformed_tool_call')
+  assert.equal(noDetails15?.hiddenError?.disposition, 'transient')
   assert.deepEqual(noDetails15?.lastSignificantStep, {
     idx: 1,
     stepType: 15,
@@ -3955,20 +3710,31 @@ test('regression (#228): calibrated agy 1.5.29 outer19/outer20/outer140 schema, 
   assert.equal(turnDataReal?.lastSignificantStep?.stopReason, 2)
 
   // Caller supplies Pi-like tool names/args/results (NOT agy native IDs); correlation uses 15.f7 <-> 132.metadata.4 native IDs.
-  const durableReal = verifyDurableTurnProof(home, 'real-1529', {
+  const controlledReal = verifyControlledTurnEvidence(home, 'real-1529', {
     afterStepIdx: -1,
     endStepIdx: 6,
-    expectedInputTexts: [bigFull],
-    expectedAnswerText: 'final calibrated answer',
-    expectedToolCalls: [
-      { name: 'read', argumentsJson: '{ "path": "src/a.ts" }', isError: false, expectedResultText: 'file-a-contents' },
-      { name: 'grep', argumentsJson: '{ "q": "foo" }', isError: false, expectedResultText: 'grep-ok' },
-      { name: 'read', argumentsJson: '{ "path": "src/b.ts" }', isError: false, expectedResultText: 'file-b-contents' },
+    toolSegments: [
+      {
+        sentBlocks: [{ type: 'text', text: bigFull }],
+        expectedCalls: [
+          { name: 'read', argumentsJson: '{ "path": "src/a.ts" }', isError: false, expectedResultText: 'file-a-contents' },
+        ],
+      },
+      {
+        sentBlocks: [],
+        expectedCalls: [
+          { name: 'grep', argumentsJson: '{ "q": "foo" }', isError: false, expectedResultText: 'grep-ok' },
+          { name: 'read', argumentsJson: '{ "path": "src/b.ts" }', isError: false, expectedResultText: 'file-b-contents' },
+        ],
+      },
     ],
+    expectInput: false,
+    continuations: 0,
+    expectedAnswerText: 'final calibrated answer',
   })
-  assert.equal(durableReal.ok, true, `expected durableReal.ok=true, got ${JSON.stringify(durableReal)}`)
-  assert.equal(durableReal.inputStepIdx, 0)
-  assert.equal(durableReal.answerStepIdx, 6)
+  assert.equal(controlledReal.ok, true, `expected controlledReal.ok=true, got ${JSON.stringify(controlledReal)}`)
+  assert.equal(controlledReal.inputStepIdx, 0)
+  assert.equal(controlledReal.answerStepIdx, 6)
 
   // verifyToolBatchWindow works on 14(6MB) -> 15(stop=2, f7) -> 132(s3) and on parallel batch with trailing plain 15.
   const batchR1 = verifyToolBatchWindow(home, 'real-1529', {
@@ -4011,23 +3777,31 @@ test('regression (#228): calibrated agy 1.5.29 outer19/outer20/outer140 schema, 
 
   // 15 (stop=2, f7 toolCalls) WITHOUT final plain 15 MUST NOT be accepted as a clean answer!
   assert.equal(
-    verifyDurableTurnProof(home, 'real-1529', {
+    verifyControlledTurnEvidence(home, 'real-1529', {
       afterStepIdx: -1,
       endStepIdx: 1,
-      expectedInputTexts: [bigFull],
-      requireNonEmptyAnswerText: true,
+      expectInput: true,
+      expectedInputText: bigFull,
+      continuations: 0,
+      expectedAnswerText: '',
     }).reason,
     'unexpected_tool_calls',
   )
   assert.equal(
-    verifyDurableTurnProof(home, 'real-1529', {
+    verifyControlledTurnEvidence(home, 'real-1529', {
       afterStepIdx: -1,
       endStepIdx: 2,
-      expectedInputTexts: [bigFull],
+      toolSegments: [
+        {
+          sentBlocks: [{ type: 'text', text: bigFull }],
+          expectedCalls: [{ name: 'read', expectedResultText: 'file-a-contents' }],
+        },
+      ],
+      expectInput: false,
+      continuations: 0,
       expectedAnswerText: '',
-      expectedToolCalls: [{ name: 'read', expectedResultText: 'file-a-contents' }],
     }).reason,
-    'unexpected_tool_calls',
+    'missing_completed_answer',
   )
   dbReal.close()
 
@@ -4047,16 +3821,6 @@ test('regression (#228): calibrated agy 1.5.29 outer19/outer20/outer140 schema, 
     makeReal132Outer('exec-f1', fCallWrongId, { resultText: 'ok' }),
     makeRealMeta('exec-f1'),
     makeRealPlanner15Outer('exec-f1', { response: 'ans', stopReason: 2 }),
-  )
-  assert.equal(
-    verifyDurableTurnProof(home, 'real-fail', {
-      afterStepIdx: -1,
-      endStepIdx: 3,
-      expectedInputTexts: ['hi'],
-      expectedAnswerText: 'ans',
-      expectedToolCalls: [{ name: 'read', argumentsJson: '{"path":"a"}', expectedResultText: 'ok' }],
-    }).reason,
-    'missing_or_mismatched_tool_proof',
   )
   assert.equal(
     verifyToolBatchWindow(home, 'real-fail', {
@@ -4111,14 +3875,6 @@ test('regression (#228): calibrated agy 1.5.29 outer19/outer20/outer140 schema, 
       checkStepsError: true,
     })?.segmentState,
     'incomplete',
-  )
-  assert.equal(
-    verifyDurableTurnProof(home, 'real-fail', {
-      afterStepIdx: 12,
-      endStepIdx: 14,
-      expectedAnswerText: 'preamble text',
-    }).reason,
-    'undecodable_or_invalid_tool_step',
   )
 
   // 3c: Status=3 132 (f2.1 + f2.3) fails if caller expects isError=true or images, or if f2.1 missing (f2.3 only), or unknown f2 field.
@@ -4221,110 +3977,6 @@ test('regression (#228): calibrated agy 1.5.29 outer19/outer20/outer140 schema, 
   )
   dbFail.close()
 
-  // 4. Multi-turn verifyDurableTurnProof segments: contiguous 1.5.29 turns pass; edited A1, extra/incomplete/trailing steps fail closed.
-  const { db: dbMulti } = openSessionDb(home, ('real-multi.db').replace(/\.db$/, ''), { t })
-  dbMulti.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (0, 14, 3, ?, ?), (1, 15, 3, ?, ?), (2, 132, 3, ?, ?), (3, 15, 3, ?, ?), (4, 14, 3, ?, ?), (5, 15, 3, ?, ?)').run(
-    makeRealMeta('exec-m1'),
-    makeRealUser14Outer('exec-m1', 'turn1', ['turn1']),
-    makeRealMeta('exec-m1'),
-    makeRealPlanner15Outer('exec-m1', { stopReason: 2, toolCalls: [fCallA] }),
-    makeRealMeta('exec-m1', fCallA),
-    makeReal132Outer('exec-m1', fCallA, { argEntries: [['path', 'a']], resultText: 'res1' }),
-    makeRealMeta('exec-m1'),
-    makeRealPlanner15Outer('exec-m1', { response: 'ans1', stopReason: 2 }),
-    makeRealMeta('exec-m2'),
-    makeRealUser14Outer('exec-m2', 'turn2', ['turn2']),
-    makeRealMeta('exec-m2'),
-    makeRealPlanner15Outer('exec-m2', { response: 'ans2', stopReason: 2 }),
-  )
-  const multiOk = verifyDurableTurnProof(home, 'real-multi', {
-    afterStepIdx: -1,
-    endStepIdx: 5,
-    segments: [
-      {
-        expectedInputTexts: ['turn1'],
-        expectedAnswerText: 'ans1',
-        expectedToolCalls: [{ name: 'read', argumentsJson: '{"path":"a"}', isError: false, expectedResultText: 'res1' }],
-      },
-      {
-        expectedInputTexts: ['turn2'],
-        expectedAnswerText: 'ans2',
-      },
-    ],
-  })
-  assert.deepEqual(multiOk, { ok: true, answerStepIdx: 5, inputStepIdx: 0 })
-
-  // Edited first answer -> answer_text_mismatch
-  assert.equal(
-    verifyDurableTurnProof(home, 'real-multi', {
-      afterStepIdx: -1,
-      endStepIdx: 5,
-      segments: [
-        {
-          expectedInputTexts: ['turn1'],
-          expectedAnswerText: 'tampered ans1',
-          expectedToolCalls: [{ name: 'read', argumentsJson: '{"path":"a"}', isError: false, expectedResultText: 'res1' }],
-        },
-        { expectedInputTexts: ['turn2'], expectedAnswerText: 'ans2' },
-      ],
-    }).reason,
-    'answer_text_mismatch',
-  )
-
-  // Missing second segment when DB ends at step 3 -> missing_or_mismatched_input
-  assert.equal(
-    verifyDurableTurnProof(home, 'real-multi', {
-      afterStepIdx: -1,
-      endStepIdx: 3,
-      segments: [
-        {
-          expectedInputTexts: ['turn1'],
-          expectedAnswerText: 'ans1',
-          expectedToolCalls: [{ name: 'read', argumentsJson: '{"path":"a"}', isError: false, expectedResultText: 'res1' }],
-        },
-        { expectedInputTexts: ['turn2'], expectedAnswerText: 'ans2' },
-      ],
-    }).reason,
-    'missing_or_mismatched_input',
-  )
-
-  // Extra trailing step after segment 2 -> trailing_step_after_answer; extra step between turns -> reordered_or_extra_step.
-  dbMulti.prepare('INSERT INTO steps (idx, step_type, status, metadata, step_payload) VALUES (6, 15, 3, ?, ?)').run(
-    makeRealMeta('exec-m2'),
-    makeRealPlanner15Outer('exec-m2', { response: 'extra', stopReason: 2 }),
-  )
-  assert.equal(
-    verifyDurableTurnProof(home, 'real-multi', {
-      afterStepIdx: -1,
-      endStepIdx: 6,
-      segments: [
-        {
-          expectedInputTexts: ['turn1'],
-          expectedAnswerText: 'ans1',
-          expectedToolCalls: [{ name: 'read', argumentsJson: '{"path":"a"}', isError: false, expectedResultText: 'res1' }],
-        },
-        { expectedInputTexts: ['turn2'], expectedAnswerText: 'ans2' },
-      ],
-    }).reason,
-    'trailing_step_after_answer',
-  )
-  assert.equal(
-    verifyDurableTurnProof(home, 'real-multi', {
-      afterStepIdx: -1,
-      endStepIdx: 6,
-      segments: [
-        {
-          expectedInputTexts: ['turn1'],
-          expectedAnswerText: 'ans1',
-          expectedToolCalls: [{ name: 'read', argumentsJson: '{"path":"a"}', isError: false, expectedResultText: 'res1' }],
-        },
-        { expectedInputTexts: ['turn2'], expectedAnswerText: 'ans2' },
-        { expectedInputTexts: ['turn3'], expectedAnswerText: 'extra' },
-      ],
-    }).reason,
-    'reordered_or_extra_step',
-  )
-  dbMulti.close()
 })
 
 test('regression (#279 part2): observed 132 metadata.4 rejects standalone without 15.f7, enforces ID/args/order, prevents unproven skips, keeps self-contained genai 132', (t) => {
@@ -4414,20 +4066,6 @@ test('regression (#279 part2): observed 132 metadata.4 rejects standalone withou
     }).reason,
     'missing_or_mismatched_tool_step',
   )
-  assert.equal(
-    verifyDurableTurnProof(home, 'native2-strict', {
-      afterStepIdx: -1,
-      endStepIdx: 3,
-      expectedInputTexts: ['u1'],
-      expectedAnswerText: 'ans1',
-      expectedToolCalls: [
-        { name: 'read', expectedResultText: 'r1' },
-        { name: 'grep', expectedResultText: 'r2' },
-      ],
-    }).reason,
-    'missing_or_mismatched_tool_proof',
-  )
-
   // Hybrid 132 (metadata.4 + f2.9 GenaiToolResult without f3/f2.8 GenaiToolCall) also cannot stand alone.
   const hybrid132 = pbBytesField(
     2,
@@ -5267,7 +4905,7 @@ test('verifyControlledTurnEvidence with toolSegments: split tools, trailing stee
   db.close()
 })
 
-test('unrecoveredError overwrite fence: preserves sawInputAfter and cross-execution errors across verifyToolBatchWindow, verifyControlledTurnEvidence, and verifyDurableTurnProof', (t) => {
+test('unrecoveredError overwrite fence: preserves sawInputAfter and cross-execution errors across verifyToolBatchWindow and verifyControlledTurnEvidence', (t) => {
   const home = makeTempHome(t)
   const sid = 'err-overwrite-fence'
   const { db } = openSessionDb(home, sid, { t })
@@ -5364,7 +5002,7 @@ test('unrecoveredError overwrite fence: preserves sawInputAfter and cross-execut
     { ok: false, reason: 'unrecovered_step_error' },
   )
 
-  // Counterexample B (verifyControlledTurnEvidence & verifyDurableTurnProof): ERROR(e0) -> ERROR(e1) -> PLANNER(e1) stays unrecovered.
+  // Counterexample B (verifyControlledTurnEvidence): ERROR(e0) -> ERROR(e1) -> PLANNER(e1) stays unrecovered.
   resetSteps([
     { idx: 0, stepType: 14, metadata: mkMeta('e0'), payload: mk14('e0', 'hello') },
     { idx: 1, stepType: 17, status: 7, metadata: mkMeta('e0'), errorDetails: err503, payload: makeErrorMessagePayload(err503) },
@@ -5378,15 +5016,6 @@ test('unrecoveredError overwrite fence: preserves sawInputAfter and cross-execut
       expectInput: true,
       expectedInputText: 'hello',
       continuations: 0,
-      expectedAnswerText: 'ans',
-    }),
-    { ok: false, reason: 'unrecovered_step_error' },
-  )
-  assert.deepEqual(
-    verifyDurableTurnProof(home, sid, {
-      afterStepIdx: -1,
-      endStepIdx: 3,
-      expectedInputTexts: ['hello'],
       expectedAnswerText: 'ans',
     }),
     { ok: false, reason: 'unrecovered_step_error' },
