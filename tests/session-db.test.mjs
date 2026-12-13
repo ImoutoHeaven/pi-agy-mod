@@ -18,6 +18,7 @@ import { isContextOverflow, isRetryableAssistantError } from '@earendil-works/pi
 import { AcpProcess } from '../src/acp-process.ts'
 import { McpBridge } from '../src/mcp-bridge.ts'
 import { prepareHome } from '../src/preflight.ts'
+import { hasAnyLiveSessionOwner } from './helpers/runtime.mjs'
 import {
   claimLiveSession,
   classifyFailure,
@@ -25,7 +26,6 @@ import {
   computeSessionTrajectoryDigests,
   extractContextWindowMetadata,
   formatSafeFailureDiagnostic,
-  hasAnyLiveSessionOwner,
   isSessionLiveInOtherOwner,
   MAX_TOOLS_SIDECAR_BYTES,
   parseDurationSeconds,

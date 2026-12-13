@@ -52,7 +52,7 @@ with a TypeScript ACP extension (`src/`, `index.ts`).
 19. `no-tool-output-truncation.json`: Forces `ToolOutputTruncation` config to `nil` in `tooldecorators.newOutputTruncationDecorator`, `tooldecorators.newOutputTruncationDecoratorV2026_10`, and `knowledgework.NewOutputTruncationDecorator` (returning unwrapped tools while keeping constructors non-nil for `ConstructFromRegistry`), and zeros `maxOutputBytes` in `tools.newMcpToolRunner` and `handlers.(*McpHandler).Handle`.
 20. `no-tool-summary.json`: Short-circuits `tooldecorators.augmentParameterSchema` to return `(rawSchema, false)` and `tooldecorators.AddIntentFieldsToSchema` to return `(schema, nil)` without injecting `toolSummary`.
 21. `no-tool-timestamp.json`: Forces `tooldecorators.newToolTimestampDecorator` onto its identity pass-through branch (`func1`) while keeping the constructor non-nil for `ConstructFromRegistry`, preventing `"Duration: <N>s\n"` prefixes on `>= 10s` tool results.
-22. `pre-stream-api-retry.json`: Bounds internal API retries in `core.(*Machine).completeModelError` to pre-stream failures (`[r9] == 0`), zero server `retryDelay` (`[rsp+0x70] <= 0`), and at most 2 native attempts (`r13 < 2`), failing fast on mid-stream drops and server-directed 429 cooldowns.
+22. `pre-stream-api-retry.json`: Bounds internal API retries in `core.(*Machine).completeModelError` to pre-stream failures (`[r9] == 0`), zero server `retryDelay` (`[rsp+0x70] <= 0`), and at most 2 native retries (`r13 < 2`), failing fast on mid-stream drops and server-directed 429 cooldowns.
 
 ## ACP transport, replay, and tool execution
 
@@ -117,7 +117,7 @@ cancelled previews), legal `max_tokens` continuation (`longDecodeContinuations`,
 transient or permanent failures.
 
 `pre-stream-api-retry.json` absorbs pre-stream transient transport and API
-errors inside `agy.exe` (bounded to 2 native attempts with zero SQLite or
+errors inside `agy.exe` (bounded to 2 native retries with zero SQLite or
 stream pollution). Mid-stream drops, server-directed 429 cooldowns
 (`retryDelay > 0`), and malformed or empty output stops
 (`no-retry-notices.json`) fail fast to the TypeScript bridge and Pi.

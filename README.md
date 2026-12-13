@@ -56,7 +56,7 @@ When `PI_AGY_COMMAND` is unset on Windows, the extension resolves
 | `no-tool-output-truncation.json` | Disables `outputTruncationTool` decorator wrapping and MCP `maxOutputBytes` file-offload truncation so tool results pass through intact without `.system_generated/.../output.txt` notices. |
 | `no-tool-summary.json` | Short-circuits `tooldecorators.augmentParameterSchema` and `tooldecorators.AddIntentFieldsToSchema` so `toolSummary` is not injected into tool schemas. |
 | `no-tool-timestamp.json` | Disables `toolTimestampTool` decorator wrapping so tools running `>= 10s` return results without `"Duration: <N>s\n"` prefixes. |
-| `pre-stream-api-retry.json` | Bounds internal API retries in `core.(*Machine).completeModelError` to pre-stream failures with zero server `retryDelay` and at most 2 native attempts, failing fast on mid-stream drops and server-directed 429 cooldowns. |
+| `pre-stream-api-retry.json` | Bounds internal API retries in `core.(*Machine).completeModelError` to pre-stream failures with zero server `retryDelay` and at most 2 native retries, failing fast on mid-stream drops and server-directed 429 cooldowns. |
 
 Preflight verifies that `dbghelp.dll` and all 22 mods are enabled alongside the
 resolved `agy` binary. Set `AGY_DOORSTOP_DISABLE=1` to bypass patching when

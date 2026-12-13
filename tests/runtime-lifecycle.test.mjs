@@ -3,8 +3,8 @@ import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { AcpProcess } from '../src/acp-process.ts'
-import { claimLiveSession, hasAnyLiveSessionOwner, releaseLiveSession } from '../src/session-db.ts'
-import { makeRuntime } from './helpers/runtime.mjs'
+import { claimLiveSession, releaseLiveSession } from '../src/session-db.ts'
+import { hasAnyLiveSessionOwner, makeRuntime } from './helpers/runtime.mjs'
 
 function delayCreationReply(t) {
   const created = Promise.withResolvers()

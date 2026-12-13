@@ -2154,7 +2154,6 @@ function makeCheckpointFixture(t, { captureCheckpoint = () => undefined } = {}) 
       syncCalls.push([sid, branchState])
       for (const cp of branchState.candidates) stagedCalls.push([sid, cp])
     },
-    stageCheckpoint: (sid, cp) => stagedCalls.push([sid, cp]),
     resetConversation: async (sid, opts) => resetCalls.push([sid, opts]),
     resetConversations: async (opts) => resetAllCalls.push(opts),
     hasOtherConversations: () => false,
@@ -3116,7 +3115,7 @@ test('agent_settled skipping captureCheckpoint due to trailing boundary compacti
   assert.equal(runtime.checkpointedAcpIds.has('s-unpersisted'), false)
 })
 
-test('real SessionManager lifecycle binds anchor/projectionDigest without re-reading SQLite MAX, guards stale/cross-branch capture, handles committed vs dropped boundary drafts, and imports trusted fork parent candidates', async (t) => {
+test('real SessionManager lifecycle binds v2 checkpoint anchor/wirePrefixKeys without re-reading SQLite MAX, guards stale/cross-branch capture, handles committed vs dropped boundary drafts, and imports trusted fork parent candidates', async (t) => {
   const home = isolateHome(t)
   const sessionDir = makeTempDir(t, 'pi-real-sm-')
 
@@ -3261,7 +3260,7 @@ test('real SessionManager lifecycle binds anchor/projectionDigest without re-rea
     maxTokens: 65536,
   }
 
-  // 1. Turn 1: uncommitted/dropped boundary drafts never touch SessionManager; clean agent_settled binds anchor + projectionDigest
+  // 1. Turn 1: uncommitted/dropped boundary drafts never touch SessionManager; clean agent_settled binds v2 checkpoint anchor + wirePrefixKeys
   // without re-reading a later SQLite MAX step inserted before settle.
   await handlers.get('session_start')({ reason: 'startup' }, makeCtx())
   const u1Id = sm.appendMessage(makeUserMsg('turn 1', 1))

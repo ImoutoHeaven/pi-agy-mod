@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { DEFAULT_CONFIG } from '../../src/config.ts'
 import { AntigravityRuntime } from '../../src/runtime.ts'
+import { isSessionLiveInOtherOwner } from '../../src/session-db.ts'
 import { addCleanup, makeTempDir } from './temp.mjs'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -123,4 +124,38 @@ export function captureAnchoredCheckpoint(
     runtime.confirmCheckpointPublished(sessionId, cp)
   }
   return cp
+}
+
+export function stageCheckpoints(runtime, sessionId, checkpoints) {
+  if (!sessionId) return
+  const existing = runtime.branchStates.get(sessionId)
+  runtime.syncBranchState(sessionId, {
+    sessionId,
+    leafId: existing?.leafId ?? null,
+    branchEntryIds: existing?.branchEntryIds ?? [],
+    ...(existing?.compactionId !== undefined
+      ? { compactionId: existing.compactionId }
+      : {}),
+    committedToolCallIds: existing?.committedToolCallIds ?? new Set(),
+    completedToolCallIds: existing?.completedToolCallIds ?? new Set(),
+    pendingToolCallIds: existing?.pendingToolCallIds ?? new Set(),
+    projectedToolCallIds: existing?.projectedToolCallIds ?? new Set(),
+    projectedToolResultIds: existing?.projectedToolResultIds ?? new Set(),
+    candidates: checkpoints,
+    ...(existing?.recoveryRefs !== undefined
+      ? { recoveryRefs: existing.recoveryRefs }
+      : {}),
+  })
+}
+
+export function stageCheckpoint(runtime, sessionId, checkpoint) {
+  stageCheckpoints(
+    runtime,
+    sessionId,
+    checkpoint === undefined ? [] : [checkpoint],
+  )
+}
+
+export function hasAnyLiveSessionOwner(home, sessionId) {
+  return isSessionLiveInOtherOwner(home, sessionId, 'ffffffffffffffff')
 }

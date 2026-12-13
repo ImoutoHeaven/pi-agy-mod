@@ -104,63 +104,6 @@ export function removeArtifacts(
   }
 }
 
-function scanLiveMarkers(
-  home: string,
-  sessionId: string,
-  selfInstanceId?: string,
-): boolean {
-  if (!isValidSessionId(sessionId)) return true
-  const dir = resolveContainedDir(home, ['live'])
-  if (dir.kind === 'missing') return false
-  if (dir.kind === 'invalid') return true
-  try {
-    const entries = readdirSync(dir.realDir)
-    const normSid = sessionNameKey(sessionId)
-    for (const name of entries) {
-      const match = LIVE_MARKER_RE.exec(name)
-      const parsedPid =
-        match && match[2] !== undefined ? Number(match[2]) : Number.NaN
-      if (
-        match &&
-        match[1] !== undefined &&
-        match[3] !== undefined &&
-        isValidSessionId(match[1]) &&
-        Number.isSafeInteger(parsedPid) &&
-        parsedPid > 0
-      ) {
-        if (!sameSessionName(match[1], sessionId)) continue
-        const entryPath = join(dir.realDir, name)
-        const st = lstatOrMissing(entryPath)
-        if (st === undefined) continue
-        if (st.isSymbolicLink() || !st.isFile()) return true
-        const inst = match[3]
-        if (
-          selfInstanceId !== undefined &&
-          parsedPid === process.pid &&
-          inst === selfInstanceId
-        ) {
-          continue
-        }
-        if (parsedPid === process.pid) return true
-        if (isProcessAlive(parsedPid)) return true
-        try {
-          unlinkSync(entryPath)
-        } catch {
-          // Best-effort dead-marker cleanup.
-        }
-      } else {
-        const normName = sessionNameKey(name)
-        if (normName === normSid || normName.startsWith(`${normSid}.`)) {
-          return true
-        }
-      }
-    }
-    return false
-  } catch {
-    return true
-  }
-}
-
 /**
  * Atomically write a per-owner live-session marker under
  * `<home>/live/<sessionId>.<pid>.<instanceId>`.
@@ -231,19 +174,54 @@ export function isSessionLiveInOtherOwner(
   sessionId: string,
   selfInstanceId: string,
 ): boolean {
-  if (!INSTANCE_ID_RE.test(selfInstanceId)) return true
-  return scanLiveMarkers(home, sessionId, selfInstanceId)
-}
-
-/**
- * Whether any live owner (including the calling instance) currently claims
- * `sessionId`. Fails closed on symlinks or corrupt marker entries.
- */
-export function hasAnyLiveSessionOwner(
-  home: string,
-  sessionId: string,
-): boolean {
-  return scanLiveMarkers(home, sessionId, undefined)
+  if (!INSTANCE_ID_RE.test(selfInstanceId) || !isValidSessionId(sessionId)) {
+    return true
+  }
+  const dir = resolveContainedDir(home, ['live'])
+  if (dir.kind === 'missing') return false
+  if (dir.kind === 'invalid') return true
+  try {
+    const entries = readdirSync(dir.realDir)
+    const normSid = sessionNameKey(sessionId)
+    for (const name of entries) {
+      const match = LIVE_MARKER_RE.exec(name)
+      const parsedPid =
+        match && match[2] !== undefined ? Number(match[2]) : Number.NaN
+      if (
+        match &&
+        match[1] !== undefined &&
+        match[3] !== undefined &&
+        isValidSessionId(match[1]) &&
+        Number.isSafeInteger(parsedPid) &&
+        parsedPid > 0
+      ) {
+        if (!sameSessionName(match[1], sessionId)) continue
+        const entryPath = join(dir.realDir, name)
+        const st = lstatOrMissing(entryPath)
+        if (st === undefined) continue
+        if (st.isSymbolicLink() || !st.isFile()) return true
+        const inst = match[3]
+        if (parsedPid === process.pid && inst === selfInstanceId) {
+          continue
+        }
+        if (parsedPid === process.pid) return true
+        if (isProcessAlive(parsedPid)) return true
+        try {
+          unlinkSync(entryPath)
+        } catch {
+          // Best-effort dead-marker cleanup.
+        }
+      } else {
+        const normName = sessionNameKey(name)
+        if (normName === normSid || normName.startsWith(`${normSid}.`)) {
+          return true
+        }
+      }
+    }
+    return false
+  } catch {
+    return true
+  }
 }
 
 /**

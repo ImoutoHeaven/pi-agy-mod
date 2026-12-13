@@ -96,8 +96,6 @@ export class AcpTurn {
   segmentHasToolCall = false
   /** Whether any segment in the current Pi step received substantive text. */
   stepHasSubstantiveText = false
-  /** Whether any segment in the current Pi step saw a recognized `agy` system warning banner. */
-  stepHasBannerText = false
   /** Whether any segment in the current Pi step received thinking chunks. */
   stepHasThinking = false
   /** Whether any segment in the current Pi step invoked an MCP tool. */
@@ -428,13 +426,11 @@ export class AcpTurn {
     }
     if (this.textObserver.hasBannerText) {
       this.segmentHasBannerText = true
-      this.stepHasBannerText = true
     }
   }
 
   private resetStepState(): void {
     this.stepHasSubstantiveText = false
-    this.stepHasBannerText = false
     this.stepHasThinking = false
     this.stepHasToolCall = false
     this.latestSettlement = undefined

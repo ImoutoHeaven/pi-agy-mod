@@ -11,7 +11,6 @@ import { resolveSessionDbPath } from './session-artifacts.ts'
 export {
   MAX_TOOLS_SIDECAR_BYTES,
   claimLiveSession,
-  hasAnyLiveSessionOwner,
   isSessionLiveInOtherOwner,
   pruneDeadLiveMarkers,
   pruneStaleSessionArtifacts,

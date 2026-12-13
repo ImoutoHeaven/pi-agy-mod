@@ -273,7 +273,6 @@ interface LiveSession {
   effort: Effort | undefined
   metaFloorIdx: number | null
   readonly hasHistory: boolean
-  toolsSidecarWritten: boolean
   trajectoryState?: TrajectoryIncrementalState
 }
 
@@ -390,7 +389,6 @@ interface StreamAttemptState {
   emittedToolCall: boolean
   emittedReasoning: boolean
   resumedParkedTurn: boolean
-  deliveredParkedTools: boolean
   parkedDelivery:
     | {
         readonly handoff: ParkedHandoffState
@@ -720,7 +718,6 @@ export class AntigravityRuntime {
           cp.acpSessionId,
           snapshot.advertisedTools,
           expectedToolsDigest,
-          conv.session,
         )
       ) {
         return false
@@ -786,17 +783,10 @@ export class AntigravityRuntime {
     acpSessionId: string,
     advertisedTools: readonly BridgeTool[],
     expectedToolsDigest: string,
-    liveSession?: LiveSession,
   ): boolean {
     const existingSidecar = readSessionToolsSidecar(this.home, acpSessionId)
     if (existingSidecar !== undefined) {
-      if (digest(existingSidecar) !== expectedToolsDigest) {
-        return false
-      }
-      if (liveSession?.sessionId === acpSessionId) {
-        liveSession.toolsSidecarWritten = true
-      }
-      return true
+      return digest(existingSidecar) === expectedToolsDigest
     }
     const sidecarPath = join(
       this.home,
@@ -814,13 +804,7 @@ export class AntigravityRuntime {
     if (digest(advertisedTools) !== expectedToolsDigest) {
       return false
     }
-    if (!writeSessionToolsSidecar(this.home, acpSessionId, advertisedTools)) {
-      return false
-    }
-    if (liveSession?.sessionId === acpSessionId) {
-      liveSession.toolsSidecarWritten = true
-    }
-    return true
+    return writeSessionToolsSidecar(this.home, acpSessionId, advertisedTools)
   }
 
   private isPersistedCandidateUsable(
@@ -1020,7 +1004,6 @@ export class AntigravityRuntime {
           sid,
           snap.advertisedTools,
           snap.toolsDigest,
-          session,
         )
       },
     )
@@ -1075,38 +1058,6 @@ export class AntigravityRuntime {
         }
       }
     }
-  }
-
-  stageCheckpoints(
-    sessionId: string,
-    checkpoints: readonly SessionCheckpoint[],
-  ): void {
-    if (!sessionId) return
-    const existing = this.branchStates.get(sessionId)
-    this.syncBranchState(sessionId, {
-      sessionId,
-      leafId: existing?.leafId ?? null,
-      branchEntryIds: existing?.branchEntryIds ?? [],
-      ...(existing?.compactionId !== undefined
-        ? { compactionId: existing.compactionId }
-        : {}),
-      committedToolCallIds: existing?.committedToolCallIds ?? new Set(),
-      completedToolCallIds: existing?.completedToolCallIds ?? new Set(),
-      pendingToolCallIds: existing?.pendingToolCallIds ?? new Set(),
-      projectedToolCallIds: existing?.projectedToolCallIds ?? new Set(),
-      projectedToolResultIds: existing?.projectedToolResultIds ?? new Set(),
-      candidates: checkpoints,
-    })
-  }
-
-  stageCheckpoint(
-    sessionId: string,
-    checkpoint: SessionCheckpoint | undefined,
-  ): void {
-    this.stageCheckpoints(
-      sessionId,
-      checkpoint === undefined ? [] : [checkpoint],
-    )
   }
 
   private recomputeCheckpointedAcpIds(): void {
@@ -1770,10 +1721,7 @@ export class AntigravityRuntime {
           }
         }
       }
-      if (allDelivered) {
-        attempt.deliveredParkedTools = true
-      } else {
-        attempt.deliveredParkedTools = false
+      if (!allDelivered) {
         attempt.parkedDelivery = undefined
         conv.needsRebuild = true
         if (parkedSession.process.alive) {
@@ -3134,7 +3082,6 @@ export class AntigravityRuntime {
       emittedToolCall: false,
       emittedReasoning: false,
       resumedParkedTurn: false,
-      deliveredParkedTools: false,
       parkedDelivery: undefined,
       usedDeltaSession: false,
     }
@@ -6391,7 +6338,6 @@ export class AntigravityRuntime {
         effort: undefined,
         metaFloorIdx: options.metaFloorIdx,
         hasHistory: options.hasHistory,
-        toolsSidecarWritten: false,
       }
       this.applySessionConfigOptions(
         openedSession,
@@ -7005,7 +6951,12 @@ export class AntigravityRuntime {
     const ttl = this.host.config.idleSessionTtlMs
     for (const conv of [...this.conversations.values()]) {
       if (this.lifecycle !== 'active') return
-      if (conv.inUse || conv.turn?.isActive || conv.parkedHandoff !== undefined) {
+      if (
+        conv.session === undefined ||
+        conv.inUse ||
+        conv.turn?.isActive ||
+        conv.parkedHandoff !== undefined
+      ) {
         conv.idleMs = 0
         continue
       }
@@ -7015,6 +6966,7 @@ export class AntigravityRuntime {
       try {
         if (
           this.lifecycle !== 'active' ||
+          conv.session === undefined ||
           conv.inUse ||
           conv.turn?.isActive ||
           conv.parkedHandoff !== undefined ||
@@ -7246,6 +7198,7 @@ export class AntigravityRuntime {
   }
 
   private async parkOrCloseIdleSession(conv: Conversation): Promise<boolean> {
+    if (conv.session === undefined) return true
     this.parkingCount++
     const session = conv.session
     const sid = session?.sessionId

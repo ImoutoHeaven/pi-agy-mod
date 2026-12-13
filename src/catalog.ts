@@ -166,11 +166,6 @@ export class ModelCatalog {
     this.models = this.load() ?? []
   }
 
-  /** Whether a live ACP session has reported the catalog in this process. */
-  isObserved(): boolean {
-    return this.observed
-  }
-
   /** Whether disk-cached models match the current `agy` binary fingerprint. */
   hasFreshCache(): boolean {
     return (

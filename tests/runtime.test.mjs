@@ -43,7 +43,6 @@ import {
 import {
   claimLiveSession,
   computeSessionTrajectoryDigests,
-  hasAnyLiveSessionOwner,
   MAX_TOOLS_SIDECAR_BYTES,
   pruneStaleSessionArtifacts,
   readSessionCursors,
@@ -70,10 +69,13 @@ import {
   captureAnchoredCheckpoint,
   collect,
   fakeAgy,
+  hasAnyLiveSessionOwner,
   makeDirectRuntime,
   makeOwnAssistant,
   makeRuntime,
   readJsonlLog,
+  stageCheckpoint,
+  stageCheckpoints,
   textFromChunks,
 } from './helpers/runtime.mjs'
 
@@ -656,7 +658,7 @@ test('ensureProcess & warmup lifecycle: stops child on post-start errors/failure
       onModelsChanged: () => {},
     })
     addCleanup(t, () => runtime.dispose({ preserveArtifacts: true }))
-    runtime.stageCheckpoint('S-AGED-PRESERVED', {
+    stageCheckpoint(runtime, 'S-AGED-PRESERVED', {
       version: 2,
       acpSessionId: 's-aged-preserved',
       lastStepIdx: 0,
@@ -1846,7 +1848,7 @@ test('reformatting own assistant reasoning keeps live session prefix without reb
   const a1 = makeOwnAssistant('a1-entry', chunks1)
   const cp1 = captureAnchoredCheckpoint(runtime, 'S-OWN-PREFIX', 'a1-entry', a1)
   assert.ok(cp1)
-  runtime.stageCheckpoint('S-OWN-PREFIX', cp1)
+  stageCheckpoint(runtime, 'S-OWN-PREFIX', cp1)
 
   // Turn 2 runs on the same live session and produces a2.
   const u2 = { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2' }] }
@@ -2350,7 +2352,7 @@ test('cached fork and revert restore from SessionCheckpoint via session/fork + S
     existsSync(join(home, 'agy', 'conversations', `${cp1.acpSessionId}.db`)),
     true,
   )
-  runtime.stageCheckpoint('S-FORK', cp1)
+  stageCheckpoint(runtime, 'S-FORK', cp1)
 
   const u2Branch = {
     id: 'u2-branch',
@@ -2535,7 +2537,7 @@ test('checkpoint restore fails closed to session/new on fork error without delet
   assert.ok(cp1)
 
   await runtime.resetConversation('S-FAIL', { preserveArtifacts: true })
-  runtime.stageCheckpoint('S-FAIL', cp1)
+  stageCheckpoint(runtime, 'S-FAIL', cp1)
 
   await collect(
     runtime.stream({
@@ -2585,7 +2587,7 @@ test('restoreFromCheckpoint fails closed when forkSession returns same sessionId
 
   // Case 1: forkSession returns the same sessionId as the checkpoint.
   await runtime.resetConversation('S-GUARD', { preserveArtifacts: true })
-  runtime.stageCheckpoint('S-GUARD', cp1)
+  stageCheckpoint(runtime, 'S-GUARD', cp1)
   const worker = runtime.process
   const stop = t.mock.method(worker, 'stop', function () {
     assert.equal(hasAnyLiveSessionOwner(home, cp1.acpSessionId), true)
@@ -2622,7 +2624,7 @@ test('restoreFromCheckpoint fails closed when forkSession returns same sessionId
 
   // Case 2: forkSession returns a new sessionId whose DB is under-populated (0 steps).
   await runtime.resetConversation('S-GUARD', { preserveArtifacts: true })
-  runtime.stageCheckpoint('S-GUARD', cp1)
+  stageCheckpoint(runtime, 'S-GUARD', cp1)
   const underPopSid = 'fork-underpopulated'
   const underPopDb = join(home, 'agy', 'conversations', `${underPopSid}.db`)
   const underPopMock = t.mock.method(
@@ -2725,7 +2727,7 @@ test('restoreFromCheckpoint touches reused source DB mtime and uses neutral repl
   await runtime.resetConversation('S-TOUCH', { preserveArtifacts: true })
   utimesSync(sourceDb, tenDaysAgo, tenDaysAgo)
   const agedMtime = statSync(sourceDb).mtimeMs
-  runtime.stageCheckpoint('S-TOUCH', cp1)
+  stageCheckpoint(runtime, 'S-TOUCH', cp1)
   assert.ok(statSync(sourceDb).mtimeMs > agedMtime, 'stageCheckpoint should refresh source DB mtime')
   utimesSync(sourceDb, tenDaysAgo, tenDaysAgo)
   const reAgedMtime = statSync(sourceDb).mtimeMs
@@ -2803,7 +2805,7 @@ test('cold runtime stageCheckpoint + warmup preserves aged checkpoint DB via pre
   try {
     // Stage cp1 (which refreshes mtime), then re-age sourceDb to prove runPreflight's
     // preserveIds forwarding protects tracked checkpoint DBs even if aged again before warmup().
-    runtime2.stageCheckpoint('S-COLD', cp1)
+    stageCheckpoint(runtime2, 'S-COLD', cp1)
     assert.ok(statSync(sourceDb).mtimeMs > agedMtime, 'stageCheckpoint must refresh aged DB mtime')
     utimesSync(sourceDb, tenDaysAgo, tenDaysAgo)
 
@@ -3513,7 +3515,7 @@ test('externalized tools sidecar writes once lazily, slims checkpoint, validates
 
   // 1. Restore from sidecar succeeds via session/fork without replaying history.
   await runtime.resetConversation('S-SIDECAR', { preserveArtifacts: true })
-  runtime.stageCheckpoint('S-SIDECAR', cp1)
+  stageCheckpoint(runtime, 'S-SIDECAR', cp1)
   await collect(
     runtime.stream({
       model: 'gemini-4-argon',
@@ -3545,7 +3547,7 @@ test('externalized tools sidecar writes once lazily, slims checkpoint, validates
   ]) {
     setup()
     await runtime.resetConversation('S-SIDECAR', { preserveArtifacts: true })
-    runtime.stageCheckpoint('S-SIDECAR', cp1)
+    stageCheckpoint(runtime, 'S-SIDECAR', cp1)
     await collect(
       runtime.stream({
         model: 'gemini-4-argon',
@@ -3581,7 +3583,7 @@ test('externalized tools sidecar writes once lazily, slims checkpoint, validates
   }
   if (symlinkCreated) {
     await runtime.resetConversation('S-SIDECAR', { preserveArtifacts: true })
-    runtime.stageCheckpoint('S-SIDECAR', cp1)
+    stageCheckpoint(runtime, 'S-SIDECAR', cp1)
     await collect(
       runtime.stream({
         model: 'gemini-4-argon',
@@ -3606,7 +3608,6 @@ test('externalized tools sidecar writes once lazily, slims checkpoint, validates
     }),
   )
   const convFail = rtFail.conversations.get('S-FAIL-WRITE')
-  convFail.session.toolsSidecarWritten = false
   const sidecarFailPath = join(
     homeFail,
     'agy',
@@ -3662,7 +3663,7 @@ test('live ownership markers protect dotted IDs, block cross-owner/same-proc for
     claimedDuringResume.push(hasAnyLiveSessionOwner(home, params.sessionId))
     return origResume.call(this, params, listener, timeoutMs)
   })
-  runtime.stageCheckpoint('S-LIVE', cp1)
+  stageCheckpoint(runtime, 'S-LIVE', cp1)
   const forkChunks = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
@@ -3699,7 +3700,7 @@ test('live ownership markers protect dotted IDs, block cross-owner/same-proc for
   })
   const forkedCp = captureAnchoredCheckpoint(runtime, 'S-LIVE', 'a2b', a2b)
   assert.ok(forkedCp)
-  runtime2.stageCheckpoint('S-LIVE-2', forkedCp)
+  stageCheckpoint(runtime2, 'S-LIVE-2', forkedCp)
   await collect(
     runtime2.stream({
       model: 'gemini-4-argon',
@@ -3737,7 +3738,7 @@ test('live ownership markers protect dotted IDs, block cross-owner/same-proc for
   await runtime.resetConversation('S-RES-BLOCKED')
 
   // Guard: failed close of oldSid === options.excludeSid throws in openSessionWithTenant and falls back to fresh new.
-  runtime.stageCheckpoints('S-LIVE', [])
+  stageCheckpoints(runtime, 'S-LIVE', [])
   liveConv.liveDirty = true
   const closeFalseOnce = t.mock.method(AcpProcess.prototype, 'closeSession', async () => false)
   const forkSpy = t.mock.method(AcpProcess.prototype, 'forkSession')
@@ -3898,7 +3899,7 @@ test('restoreFromCheckpoint mid-restore crash cleans forkedSid.db, dead-proc buf
     await runtime.resetConversation('S-CRASH-FORK', { preserveArtifacts: true })
 
     phase = 'fork'
-    runtime.stageCheckpoint('S-CRASH-FORK', cp)
+    stageCheckpoint(runtime, 'S-CRASH-FORK', cp)
     await assert.rejects(
       () =>
         collect(
@@ -4607,7 +4608,7 @@ test('lossless multimodal replay preserves user and tool result images, partial 
   await runtime.dispose({ preserveArtifacts: true })
   const { runtime: runtime2 } = makeRuntime(t, { home })
   try {
-    runtime2.stageCheckpoint('S-MM-REPLAY', cp1)
+    stageCheckpoint(runtime2, 'S-MM-REPLAY', cp1)
 
     await collect(
       runtime2.stream({
@@ -4912,7 +4913,7 @@ test('image capability rejection checks covered prefix first and rejects uncover
 
     // Staged checkpoint covers u1Img: an uncovered image in u2 rejects before fork/new
     // while preserving staged checkpoint, then text-only u2 succeeds via checkpoint fork!
-    r2.stageCheckpoint('S-IMG-CAP', cp1)
+    stageCheckpoint(r2, 'S-IMG-CAP', cp1)
     await assert.rejects(
       () =>
         collect(
@@ -6607,7 +6608,7 @@ test('v0.4 §6: SID-only update between turns isolates session instead of discar
   await new Promise((r) => setTimeout(r, 30))
 
   // Turn 2 forks from clean cp1 (avoiding full history) onto a new SID rather than reusing polluted sid1.
-  runtime.stageCheckpoint('S-BETWEEN-UPD', cp1)
+  stageCheckpoint(runtime, 'S-BETWEEN-UPD', cp1)
   const c2 = await collect(
     runtime.stream({
       model: 'gemini-4-argon',
@@ -7167,7 +7168,7 @@ test('CP3b #175: dedup preserves trajectory variants, keeps empty knownTools {},
   assert.deepEqual(cpEmptyTools.knownTools, {})
 
   await runtime.resetConversation('S-EMPTY-KT', { preserveArtifacts: true })
-  runtime.stageCheckpoint('S-EMPTY-KT', cpEmptyTools)
+  stageCheckpoint(runtime, 'S-EMPTY-KT', cpEmptyTools)
   await collect(
     runtime.stream({
       model: 'gemini-4-argon',
@@ -7187,7 +7188,7 @@ test('CP3b #175: dedup preserves trajectory variants, keeps empty knownTools {},
     trajectoryDigest: `sha256:v1:${'0'.repeat(64)}`,
   }
   await runtime.resetConversation('S-EMPTY-KT', { preserveArtifacts: true })
-  runtime.stageCheckpoints('S-EMPTY-KT', [badDigestVariant, cpEmptyTools])
+  stageCheckpoints(runtime, 'S-EMPTY-KT', [badDigestVariant, cpEmptyTools])
   const forkSpy = t.mock.method(AcpProcess.prototype, 'forkSession')
   try {
     await collect(
@@ -7243,10 +7244,10 @@ test('CP3b #175: dedup preserves trajectory variants, keeps empty knownTools {},
   }
 
   // 5. Invalid -1 checkpoint / nonempty -1 candidate is denied.
-  const badNegCp = { ...cpEmptyTools, lastStepIdx: -1, trajectoryDigest: undefined, projectionDigest: undefined, anchorEntryId: undefined }
+  const badNegCp = { ...cpEmptyTools, lastStepIdx: -1, trajectoryDigest: undefined, anchorEntryId: undefined }
   assert.equal(parseSessionCheckpoint(badNegCp), undefined)
   await runtime.resetConversation('S-EMPTY-KT', { preserveArtifacts: true })
-  runtime.stageCheckpoint('S-EMPTY-KT', badNegCp)
+  stageCheckpoint(runtime, 'S-EMPTY-KT', badNegCp)
   const forkNegSpy = t.mock.method(AcpProcess.prototype, 'forkSession')
   try {
     await collect(
@@ -7271,7 +7272,7 @@ test('CP3b #175: dedup preserves trajectory variants, keeps empty knownTools {},
   const aFast1 = makeOwnAssistant('af1', cFast1)
   const cpFast1 = captureAnchoredCheckpoint(runtime, 'S-FAST-EARLY', 'af1', aFast1)
   assert.ok(cpFast1)
-  runtime.stageCheckpoint('S-FAST-EARLY', cpFast1)
+  stageCheckpoint(runtime, 'S-FAST-EARLY', cpFast1)
   const sidecarOpenSpy = t.mock.method(AcpProcess.prototype, 'forkSession')
   try {
     await collect(
@@ -7313,7 +7314,7 @@ test('CP3b #179 & #213: binds payload/pendingAnswer at capture, rejects bogus DB
   assert.ok(validCp1)
 
   // 2. Anchored pendingAnswer is NOT bypassed when payload hook edits adj while anchorEntryId stays in branchState.
-  runtime.stageCheckpoint('S-BIND', validCp1)
+  stageCheckpoint(runtime, 'S-BIND', validCp1)
   const sidBind = runtime.conversations.get('S-BIND').session.sessionId
   await collect(
     runtime.stream({
@@ -7450,7 +7451,7 @@ test('CP3b #179 & #213: binds payload/pendingAnswer at capture, rejects bogus DB
   )
   const liveSidGuard = runtime.conversations.get('S-LIVE-GUARD').session.sessionId
   const failingLongerCp = { ...cpLonger, acpSessionId: liveSidGuard }
-  runtime.stageCheckpoint('S-LIVE-GUARD', failingLongerCp)
+  stageCheckpoint(runtime, 'S-LIVE-GUARD', failingLongerCp)
   const forkFail = t.mock.method(AcpProcess.prototype, 'forkSession', async () => {
     throw new JsonRpcRemoteError('session/fork', { code: -32603, message: 'fork failed SECRET_TOKEN_XYZ' })
   })
@@ -7487,7 +7488,7 @@ test('CP3b #185, #183, #239: retained same-provider partial allows capture & rem
   const a1 = makeOwnAssistant('a1', c1)
   const cp1 = captureAnchoredCheckpoint(runtime, 'S-SAME-PARTIAL', 'a1', a1)
   assert.ok(cp1)
-  runtime.stageCheckpoint('S-SAME-PARTIAL', cp1)
+  stageCheckpoint(runtime, 'S-SAME-PARTIAL', cp1)
 
   await assert.rejects(
     () =>
@@ -7573,7 +7574,7 @@ test('CP3b #185, #183, #239: retained same-provider partial allows capture & rem
 
   // Restoring cp3 via fork also rematches retained same-provider partial without <conversation_history>.
   await runtime.resetConversation('S-SAME-PARTIAL', { preserveArtifacts: true })
-  runtime.stageCheckpoint('S-SAME-PARTIAL', cp3)
+  stageCheckpoint(runtime, 'S-SAME-PARTIAL', cp3)
   await collect(
     runtime.stream({
       model: 'gemini-4-argon',
@@ -7588,7 +7589,7 @@ test('CP3b #185, #183, #239: retained same-provider partial allows capture & rem
 
   // 2. Sanitized eliminations: raw error message containing secrets must never appear in debug logs.
   await runtime.resetConversation('S-SAME-PARTIAL', { preserveArtifacts: true })
-  runtime.stageCheckpoint('S-SAME-PARTIAL', cp3)
+  stageCheckpoint(runtime, 'S-SAME-PARTIAL', cp3)
   warnLogs.length = 0
   const forkSecretSpy = t.mock.method(AcpProcess.prototype, 'forkSession', async () => {
     throw new Error('upstream leaked SECRET_CREDENTIAL_999 and prompt args')
@@ -9028,7 +9029,7 @@ test('v0.4 §5/§6: global recovery blockers (timeout, -32603 nested 401/429) do
 
   // 1. -32603 with nested 401 UNAUTHENTICATED surfaces AUTH without session/new replay.
   await runtime.resetConversation('S-GLOBAL-REC', { preserveArtifacts: true })
-  runtime.stageCheckpoint('S-GLOBAL-REC', cp1)
+  stageCheckpoint(runtime, 'S-GLOBAL-REC', cp1)
   let forkHook = t.mock.method(AcpProcess.prototype, 'forkSession', async () => {
     throw new JsonRpcRemoteError('session/fork', {
       code: -32603,
@@ -9047,7 +9048,7 @@ test('v0.4 §5/§6: global recovery blockers (timeout, -32603 nested 401/429) do
   }
 
   // 2. -32603 with nested 429 RESOURCE_EXHAUSTED surfaces RATE_LIMIT without session/new replay.
-  runtime.stageCheckpoint('S-GLOBAL-REC', cp1)
+  stageCheckpoint(runtime, 'S-GLOBAL-REC', cp1)
   forkHook = t.mock.method(AcpProcess.prototype, 'forkSession', async () => {
     throw new JsonRpcRemoteError('session/fork', {
       code: -32603,
@@ -9065,7 +9066,7 @@ test('v0.4 §5/§6: global recovery blockers (timeout, -32603 nested 401/429) do
   }
 
   // 3. Raw JSON-RPC timeout Error on forkSession must surface TIMEOUT without session/new replay.
-  runtime.stageCheckpoint('S-GLOBAL-REC', cp1)
+  stageCheckpoint(runtime, 'S-GLOBAL-REC', cp1)
   forkHook = t.mock.method(AcpProcess.prototype, 'forkSession', async () => {
     throw new Error('session/fork: no response within 120000ms')
   })
@@ -9373,7 +9374,7 @@ test('CP3b #273 part2: post-open verification or assertValid failure cleans up u
     await runtime.resetConversation('S-POST-FORK', { preserveArtifacts: true })
 
     // 1a. Post-open mismatch where closeSession succeeds -> fork DB removed, source DB preserved, claim released.
-    runtime.stageCheckpoint('S-POST-FORK', cp1)
+    stageCheckpoint(runtime, 'S-POST-FORK', cp1)
     const origFork = AcpProcess.prototype.forkSession
     let forkedSid1
     const forkHook1 = t.mock.method(AcpProcess.prototype, 'forkSession', async function (params, listener, timeout) {
@@ -9421,7 +9422,7 @@ test('CP3b #273 part2: post-open verification or assertValid failure cleans up u
 
     // 1b. Post-open mismatch on fork where closeSession(forkedSid) returns false -> isolated with claim held until exit, then cleaned.
     await runtime.resetConversation('S-POST-FORK', { preserveArtifacts: true })
-    runtime.stageCheckpoint('S-POST-FORK', cp1)
+    stageCheckpoint(runtime, 'S-POST-FORK', cp1)
     let forkedSid2
     const forkHook2 = t.mock.method(AcpProcess.prototype, 'forkSession', async function (params, listener, timeout) {
       const res = await origFork.call(this, params, listener, timeout)
@@ -9670,7 +9671,7 @@ test('CP3b #273 part2: post-open verification or assertValid failure cleans up u
     )
     const liveA = runtime.conversations.get('S-B-VS-A').session.sessionId
     assert.notEqual(liveA, sidB)
-    runtime.stageCheckpoint('S-B-VS-A', cpLongerB)
+    stageCheckpoint(runtime, 'S-B-VS-A', cpLongerB)
 
     const origResume = AcpProcess.prototype.resumeSession
     let mutatedForkSid
@@ -9728,7 +9729,7 @@ test('CP3b #279 part4: pre-dispatch rechecks catch late update during model conf
     const a1 = makeOwnAssistant('a1', c1)
     const cp1 = captureAnchoredCheckpoint(runtime, 'S-LATE-CFG', 'a1', a1)
     assert.ok(cp1)
-    runtime.stageCheckpoint('S-LATE-CFG', cp1)
+    stageCheckpoint(runtime, 'S-LATE-CFG', cp1)
     const conv = runtime.conversations.get('S-LATE-CFG')
     const sid1 = conv.session.sessionId
     const proc1 = conv.session.process
@@ -9903,7 +9904,7 @@ test('CP3b r3 Neon #320: late update during/before config awaits in-flight close
     const a1 = makeOwnAssistant('a1', c1)
     const cp1 = captureAnchoredCheckpoint(runtime, 'S-LATE-CFG-1', 'a1', a1)
     assert.ok(cp1)
-    runtime.stageCheckpoint('S-LATE-CFG-1', cp1)
+    stageCheckpoint(runtime, 'S-LATE-CFG-1', cp1)
     const conv = runtime.conversations.get('S-LATE-CFG-1')
     const sid1 = conv.session.sessionId
     const proc1 = conv.session.process
@@ -9984,7 +9985,7 @@ test('CP3b r3 Neon #320: late update during/before config awaits in-flight close
     const a1 = makeOwnAssistant('a1', c1)
     const cp1 = captureAnchoredCheckpoint(runtime, 'S-LATE-IDLE-1', 'a1', a1)
     assert.ok(cp1)
-    runtime.stageCheckpoint('S-LATE-IDLE-1', cp1)
+    stageCheckpoint(runtime, 'S-LATE-IDLE-1', cp1)
     const conv = runtime.conversations.get('S-LATE-IDLE-1')
     const sid1 = conv.session.sessionId
     const proc1 = conv.session.process
@@ -10069,7 +10070,7 @@ test('CP3b r3 Neon #320: non-dormant branch B winning over dormant D deletes sup
     await runtime.resetConversation('S-AUX-B', { preserveArtifacts: true })
 
     // Stage branch B on S-WIN-DORMANT while uncheckpointed dormant D is parked in resumableSessions.
-    runtime.stageCheckpoint('S-WIN-DORMANT', cpB)
+    stageCheckpoint(runtime, 'S-WIN-DORMANT', cpB)
     const u3 = { id: 'u3', role: 'user', content: [{ type: 'text', text: 'turn 3 on liveB' }] }
     const rWin = await collect(
       runtime.stream({
@@ -10197,7 +10198,7 @@ test('CP3b r3 Neon #320: non-dormant branch B winning over dormant D deletes sup
     assert.ok(cpB)
     await runtime.resetConversation('S-AUX-PROT', { preserveArtifacts: true })
 
-    runtime.stageCheckpoint('S-WIN-PROT', cpB)
+    stageCheckpoint(runtime, 'S-WIN-PROT', cpB)
     const res = await collect(
       runtime.stream({
         model: 'gemini-4-argon',
@@ -11066,7 +11067,7 @@ test('CP3b r2: activated 3-batch proof with real 1.5.29 14(outer19)->15(outer20 
   }
 })
 
-test('CP3b r2 #279 part5: onPayload edits to adjacent or prior owned assistant disable confirmed_own normalization and survive in ACP, while branch reformat reuses', async (t) => {
+test('CP3b r2 #279 part5: onPayload edits to adjacent or prior owned assistant miss wireMessageKey prefix match and survive in ACP, while untouched branch reuses', async (t) => {
   const logDir = makeTempDir(t, 'pi-agy-onpayload-part5-')
   const logFile = join(logDir, 'prompts.jsonl')
   const { runtime } = makeRuntime(t, { env: { FAKE_AGY_LOG: logFile } })
@@ -11126,7 +11127,7 @@ test('CP3b r2 #279 part5: onPayload edits to adjacent or prior owned assistant d
   assert.equal(afterUntouched.session, sidLive)
   assert.equal(afterUntouched.text.includes('<conversation_history>'), false)
 
-  // 2. onPayload editing adjacent own assistant disables normalization across live_fast, clean_checkpoint, and branch_checkpoint -> survives in ACP!
+  // 2. onPayload editing adjacent own assistant misses wireMessageKey prefix matching across live_fast, clean_checkpoint, and branch_checkpoint -> survives in ACP!
   await runPiTurn('turn 3 adj edit', (payload) => {
     const msgs = [...payload.messages]
     const adjIdx = msgs.length - 2
@@ -11137,7 +11138,7 @@ test('CP3b r2 #279 part5: onPayload edits to adjacent or prior owned assistant d
   assert.notEqual(afterAdj.session, sidLive)
   assert.ok(afterAdj.text.includes('ONPAYLOAD EDITED ADJ'), 'onPayload edit to adjacent own answer must survive in ACP')
 
-  // 3. onPayload editing prior owned assistant (index 1) also disables confirmed_own normalization -> survives in ACP!
+  // 3. onPayload editing prior owned assistant (index 1) also misses wireMessageKey prefix matching -> survives in ACP!
   await runPiTurn('turn 4 prior edit', (payload) => {
     const msgs = [...payload.messages]
     msgs[1] = { ...msgs[1], content: [{ type: 'text', text: 'ONPAYLOAD EDITED PRIOR' }] }
@@ -11174,7 +11175,7 @@ test('CP3b r2 Neon #273 part3 + #1 shorter live_fast + full-replay deferral: pre
     )
     const sidA = runtime.conversations.get('S-NEON-273').session.sessionId
     assert.notEqual(sidA, cpHigher.acpSessionId)
-    runtime.stageCheckpoint('S-NEON-273', cpHigher)
+    stageCheckpoint(runtime, 'S-NEON-273', cpHigher)
 
     const newSpy = t.mock.method(AcpProcess.prototype, 'newSession')
     const resumeSpy = t.mock.method(AcpProcess.prototype, 'resumeSession')
@@ -11357,7 +11358,7 @@ test('CP3b r4: no pending input or whitespace/empty input rejects with INVALID_R
   const a1 = makeOwnAssistant('a1', c1)
   const cp1 = captureAnchoredCheckpoint(runtime, 'S-NO-DOWNGRADE', 'a1', a1)
   assert.ok(cp1)
-  runtime.stageCheckpoint('S-NO-DOWNGRADE', cp1)
+  stageCheckpoint(runtime, 'S-NO-DOWNGRADE', cp1)
 
   const u2 = { id: 'u2', role: 'user', content: [{ type: 'text', text: 'turn 2' }] }
   const c2 = await collect(
@@ -13072,7 +13073,7 @@ test('CP5 #418.1: same-chunk config_option_update on session/new/resume/fork+tru
   }
   conv.lastCleanCheckpoint = cpForkAnchored
   conv.snapshot = undefined
-  runtime.stageCheckpoint('S-OPEN-ING', cpForkAnchored)
+  stageCheckpoint(runtime, 'S-OPEN-ING', cpForkAnchored)
   await runtime.isolateSession(conv, activeProc, 's-ing-1')
   // Force forkTruncateAndResume to receive [fork(A/high), update(B/low)] on fork, then close+truncate+resume(A/high).
   injectOnOpen = true
@@ -14104,7 +14105,7 @@ test('DP1: interleaved text -> reasoning -> text assistant v2 checkpoint round-t
     autoDispose: true,
     env: { FAKE_AGY_LOG: coldLog },
   })
-  coldRt.stageCheckpoint('S-INTERLEAVED', cp1)
+  stageCheckpoint(coldRt, 'S-INTERLEAVED', cp1)
 
   const a1ReformattedReasoning = {
     ...a1,
@@ -14218,7 +14219,7 @@ test('DP2: session metadata updates stay non-fatal outside turns, mid-config iso
     const a1 = makeOwnAssistant('a1', c1)
     const cp1 = captureAnchoredCheckpoint(runtime, sid, 'a1', a1)
     assert.ok(cp1)
-    runtime.stageCheckpoint(sid, cp1)
+    stageCheckpoint(runtime, sid, cp1)
     const conv = runtime.conversations.get(sid)
     const sid1 = conv.session.sessionId
     const proc1 = conv.session.process
@@ -14278,7 +14279,7 @@ test('DP2: session metadata updates stay non-fatal outside turns, mid-config iso
     const a1 = makeOwnAssistant('a1', c1)
     const cp1 = captureAnchoredCheckpoint(runtime, sid, 'a1', a1)
     assert.ok(cp1)
-    runtime.stageCheckpoint(sid, cp1)
+    stageCheckpoint(runtime, sid, cp1)
     const conv = runtime.conversations.get(sid)
     const sid1 = conv.session.sessionId
     const proc1 = conv.session.process
@@ -14424,7 +14425,7 @@ test('DP1: idle-swept clean capture writes .tools.json without live session and 
     autoDispose: true,
     env: { FAKE_AGY_LOG: coldLog },
   })
-  coldRt.stageCheckpoint('S-IDLE-TOOLS', cp1)
+  stageCheckpoint(coldRt, 'S-IDLE-TOOLS', cp1)
   const chunks2 = await collect(
     coldRt.stream({
       model: 'gemini-4-argon',
@@ -14438,4 +14439,159 @@ test('DP1: idle-swept clean capture writes .tools.json without live session and 
   const entries = readJsonlLog(coldLog)
   assert.equal(entries.at(-1).text, 'after cold fork')
   assert.equal(entries.at(-1).text.includes('<conversation_history>'), false)
+})
+
+test('idle sweep preserves poisonedSignature and needsRebuild on session-less isolated conversations, blocking captureCheckpoint and preventing re-forking poisoned lineage', async (t) => {
+  const logFile = join(makeTempDir(t, 'pi-agy-poison-sweep-'), 'prompts.jsonl')
+  let now = 1_000
+  const { runtime } = makeRuntime(t, {
+    config: { idleSessionTtlMs: 1_000 },
+    env: { FAKE_AGY_LOG: logFile },
+    monotonicNow: () => now,
+  })
+  const readLog = () => readJsonlLog(logFile)
+
+  // 1. Keep another live session active so the ACP process stays alive across sweeps.
+  const keepU1 = { id: 'ku1', role: 'user', content: [{ type: 'text', text: 'keepalive 1' }] }
+  const keepChunks1 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-KEEPALIVE',
+      system: 'Sys.',
+      messages: [keepU1],
+    }),
+  )
+  const keepA1 = makeOwnAssistant('ka1', keepChunks1)
+
+  // 2. Establish a clean parent checkpoint (cp1) + later clean snapshot on non-poisoned parent SID.
+  const u1 = { id: 'u1', role: 'user', content: [{ type: 'text', text: 'turn 1' }] }
+  const chunks1 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-POISON-SWEEP',
+      system: 'Sys.',
+      messages: [u1],
+    }),
+  )
+  const a1 = makeOwnAssistant('a1', chunks1)
+  const conv = runtime.conversations.get('S-POISON-SWEEP')
+  const parentSid = conv.session.sessionId
+  const cp1 = captureAnchoredCheckpoint(runtime, 'S-POISON-SWEEP', 'a1', a1)
+  assert.ok(cp1)
+  assert.equal(cp1.acpSessionId, parentSid)
+
+  const uExtra = { id: 'u-extra', role: 'user', content: [{ type: 'text', text: 'extra turn' }] }
+  const extraChunks = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-POISON-SWEEP',
+      system: 'Sys.',
+      messages: [u1, a1, uExtra],
+    }),
+  )
+  assert.equal(conv.session.sessionId, parentSid)
+  assert.equal(conv.lastCleanSnapshot?.acpSessionId, parentSid)
+
+  // 3. Rewind onto cp1 (forking protected parentSid -> forkedSid) and fail with INVALID_THINKING_SIGNATURE.
+  const forkSpy = t.mock.method(AcpProcess.prototype, 'forkSession')
+  try {
+    await assert.rejects(
+      () =>
+        collect(
+          runtime.stream({
+            model: 'gemini-4-argon',
+            sessionId: 'S-POISON-SWEEP',
+            system: 'Sys.',
+            messages: [
+              u1,
+              a1,
+              {
+                id: 'u-poison',
+                role: 'user',
+                content: [
+                  {
+                    type: 'text',
+                    text: 'SAY partial\nSTEP 17 HTTP 400: messages.1.content.0.thinking.signature: Field required\nSTOP end_turn',
+                  },
+                ],
+              },
+            ],
+          }),
+        ),
+      /thinking signature/i,
+    )
+    assert.equal(forkSpy.mock.callCount(), 1, 'turn 3 must fork protected parentSid before hitting INVALID_THINKING_SIGNATURE')
+  } finally {
+    forkSpy.mock.restore()
+  }
+
+  assert.equal(conv.session, undefined, 'INVALID_THINKING_SIGNATURE must isolate and clear live session')
+  assert.equal(conv.poisonedSignature, true)
+  assert.equal(conv.needsRebuild, true)
+  assert.equal(conv.lastCleanCheckpoint?.acpSessionId, parentSid)
+  assert.equal(conv.lastCleanSnapshot?.acpSessionId, parentSid)
+  assert.equal(runtime.poisonedSids.has(parentSid), false, 'only the forked child SID was poisoned; parent SID stays unpoisoned')
+
+  // 4. Run idle sweeps past idleSessionTtlMs while S-KEEPALIVE keeps the ACP process alive.
+  now += 600
+  await runtime.sweep()
+  const keepU2 = { id: 'ku2', role: 'user', content: [{ type: 'text', text: 'keepalive 2' }] }
+  const keepChunks2 = await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-KEEPALIVE',
+      system: 'Sys.',
+      messages: [keepU1, keepA1, keepU2],
+    }),
+  )
+  const keepA2 = makeOwnAssistant('ka2', keepChunks2)
+  now += 600
+  await runtime.sweep()
+  await collect(
+    runtime.stream({
+      model: 'gemini-4-argon',
+      sessionId: 'S-KEEPALIVE',
+      system: 'Sys.',
+      messages: [keepU1, keepA1, keepU2, keepA2, { id: 'ku3', role: 'user', content: [{ type: 'text', text: 'keepalive 3' }] }],
+    }),
+  )
+  now += 600
+  await runtime.sweep()
+
+  assert.ok(runtime.conversations.get('S-KEEPALIVE')?.session, 'keepalive session must keep process alive across sweeps')
+  assert.equal(conv.session, undefined)
+  assert.equal(conv.poisonedSignature, true, 'idle sweep must preserve poisonedSignature on session-less conversation')
+  assert.equal(conv.needsRebuild, true, 'idle sweep must preserve needsRebuild on session-less conversation')
+  assert.equal(
+    runtime.captureCheckpoint('S-POISON-SWEEP', cleanAnchor(extraChunks, 'a-extra')),
+    undefined,
+    'captureCheckpoint must remain blocked while poisonedSignature is set',
+  )
+
+  // 5. Next turn must open a fresh session/new with full replay rather than re-forking parentSid.
+  const nextForkSpy = t.mock.method(AcpProcess.prototype, 'forkSession')
+  const nextNewSpy = t.mock.method(AcpProcess.prototype, 'newSession')
+  try {
+    const afterChunks = await collect(
+      runtime.stream({
+        model: 'gemini-4-argon',
+        sessionId: 'S-POISON-SWEEP',
+        system: 'Sys.',
+        messages: [
+          u1,
+          a1,
+          { id: 'u-after', role: 'user', content: [{ type: 'text', text: 'after poison sweep' }] },
+        ],
+      }),
+    )
+    assert.equal(afterChunks.at(-1)?.reason.kind, 'stop')
+    assert.equal(nextForkSpy.mock.callCount(), 0, 'next turn must not re-fork poisoned lineage')
+    assert.equal(nextNewSpy.mock.callCount(), 1, 'next turn must open a fresh session/new')
+    const lastPrompt = readLog().at(-1)
+    assert.notEqual(lastPrompt.session, parentSid)
+    assert.equal(lastPrompt.text.includes('<conversation_history>'), true, 'fresh session/new must replay conversation history')
+  } finally {
+    nextForkSpy.mock.restore()
+    nextNewSpy.mock.restore()
+  }
 })

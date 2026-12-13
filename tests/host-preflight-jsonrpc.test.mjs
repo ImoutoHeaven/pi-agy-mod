@@ -33,7 +33,7 @@ import {
   JsonRpcRemoteError,
   MAX_LINE_CHARS,
 } from '../src/jsonrpc.ts'
-import { hasAnyLiveSessionOwner } from '../src/session-db.ts'
+import { hasAnyLiveSessionOwner } from './helpers/runtime.mjs'
 import {
   isDefaultPiAgyHome,
   prepareHome,

@@ -1907,10 +1907,17 @@ test('binaryFingerprint and ModelCatalog invalidate cache freshness and observed
 
   const cachePath = join(root, 'catalog.json')
   const catalog = new ModelCatalog(cachePath, fp1)
+  assert.equal(catalog.hasFreshCache(), false)
+  assert.equal(catalog.isCurrent(), false)
   catalog.observe([
     { id: 'model', options: [{ value: 'gemini-4-argon', name: 'Gemini 4 Argon' }] },
   ])
-  assert.equal(catalog.isObserved(), true)
+  assert.equal(catalog.hasFreshCache(), true)
+  assert.equal(catalog.isCurrent(), true)
+  assert.deepEqual(
+    catalog.list().map((m) => m.id),
+    ['gemini-4-argon'],
+  )
 
   // Atomic save leaves no temporary files behind and persists binaryFingerprint.
   assert.deepEqual(
@@ -1923,25 +1930,30 @@ test('binaryFingerprint and ModelCatalog invalidate cache freshness and observed
   const same = new ModelCatalog(cachePath, fp1)
   assert.equal(same.hasFreshCache(), true)
   assert.equal(same.isCurrent(), true)
-  assert.equal(same.isObserved(), false)
+  assert.deepEqual(
+    same.list().map((m) => m.id),
+    ['gemini-4-argon'],
+  )
 
   // Rewrite binary -> fingerprint changes -> reload invalidates cache freshness.
   writeFileSync(binPath, 'v2-longer-binary')
   const fp2 = binaryFingerprint(binPath)
   assert.notEqual(fp2, fp1)
   const updated = new ModelCatalog(cachePath, fp2)
-  assert.equal(updated.isObserved(), false)
   assert.equal(updated.hasFreshCache(), false)
   assert.equal(updated.isCurrent(), false)
+  assert.deepEqual(
+    updated.list().map((m) => m.id),
+    ['gemini-4-argon'],
+  )
 
   // Image capability write before live model observation must not stamp fp2 onto stale models.
   assert.equal(updated.observeImageSupport(false), true)
   assert.equal(JSON.parse(readFileSync(cachePath, 'utf8')).binaryFingerprint, fp1)
   assert.equal(updated.hasFreshCache(), false)
 
-  // Live catalog syncBinaryFingerprint clears observed without forging fp2.
+  // Live catalog syncBinaryFingerprint clears observed and cache freshness without forging fp2.
   catalog.syncBinaryFingerprint(fp2)
-  assert.equal(catalog.isObserved(), false)
   assert.equal(catalog.hasFreshCache(), false)
   assert.equal(catalog.isCurrent(), false)
   assert.equal(JSON.parse(readFileSync(cachePath, 'utf8')).binaryFingerprint, fp1)
