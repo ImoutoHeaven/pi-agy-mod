@@ -11,7 +11,7 @@ and 1M context windows while running an unmodified, read-only pinned `agy.exe`.
 - Windows x86_64 (for `agy-doorstop` native patches; TypeScript runtime is cross-platform).
 - Node.js >= 22.19.0 and Pi (`@earendil-works/pi-coding-agent`) >= 1.9.1.
 - MinGW-w64 (`x86_64-w64-mingw32-gcc`) and Python 3 (only required to rebuild `dbghelp.dll`).
-- Official `agy` CLI (`>= 1.5.29`, mods verified on `1.5.29`), signed in once with `agy` (or `agy acp --login`).
+- Official `agy` CLI (`>= 1.5.29`, mods verified on `1.5.30`), signed in once with `agy` (or `agy acp --login`).
 
 ## Quickstart (OOBE)
 
@@ -22,7 +22,7 @@ pi -e ./index.ts
 ```
 
 `npm run pin-agy` checks that your installed `agy.exe` meets `>= 1.5.29`,
-stages `agy.exe` (read-only), `dbghelp.dll`, and all 21 `agy-mods/*.json`
+stages `agy.exe` (read-only), `dbghelp.dll`, and all 22 `agy-mods/*.json`
 files in a private sibling directory to verify every patch with
 `AGY_DOORSTOP_LOG=1 <staged>/agy.exe --version` before replacing `vendor/agy/`,
 and rolls back managed files on install failure (preserving remaining backups
@@ -53,11 +53,12 @@ When `PI_AGY_COMMAND` is unset on Windows, the extension resolves
 | `no-restart-notice.json` | Suppresses the synthetic `[Notice] All your subagents and background tasks have been stopped due to server restart...` (`step_type = 101`) step injected on `session/resume`. |
 | `no-retry-notices.json` | Silences internal retry/output-cap notices from assistant text output. |
 | `no-settings-change.json` | Short-circuits `buildOutputStringForConfigChange` in `serializers` and `chatconverters` so `<USER_SETTINGS_CHANGE>` notices are not injected into user prompts. |
-| `no-step-truncation.json` | Disables per-step (`USER_INPUT` 192 KB) string truncation. |
+| `no-step-truncation.json` | Disables per-step string truncation in both legacy `TrajectoryChatConverter` and `oneharness` `DefaultSerializer.stepToMessage`. |
 | `no-tool-output-truncation.json` | Disables `outputTruncationTool` decorator wrapping and MCP `maxOutputBytes` file-offload truncation so tool results pass through intact without `.system_generated/.../output.txt` notices. |
 | `no-tool-summary.json` | Short-circuits `tooldecorators.augmentParameterSchema` and `tooldecorators.AddIntentFieldsToSchema` so `toolSummary` is not injected into tool schemas. |
+| `no-tool-timestamp.json` | Disables `toolTimestampTool` decorator wrapping so tools running `>= 10s` return results without `"Duration: <N>s\n"` prefixes. |
 
-Preflight verifies that `dbghelp.dll` and all 21 mods are enabled alongside the
+Preflight verifies that `dbghelp.dll` and all 22 mods are enabled alongside the
 resolved `agy` binary. Set `AGY_DOORSTOP_DISABLE=1` to bypass patching when
 running `agy.exe` standalone or with `requireDoorstop: false`.
 

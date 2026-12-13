@@ -50,9 +50,10 @@ with a streamlined TypeScript ACP extension (`src/`, `index.ts`).
 16. `no-restart-notice.json`: Short-circuits `cortex.(*CascadeManager).sendRecoveryMessage` with `ret` so `session/resume` never injects a synthetic `step_type = 101` (`CORTEX_STEP_TYPE_SYSTEM_MESSAGE`) server-restart notice into the trajectory.
 17. `no-retry-notices.json`: NOPs `appendErrorStep` in `core.(*Machine).completeModelError` and clears retry notice text in `core.resolveModelOutput`.
 18. `no-settings-change.json`: Short-circuits `serializers.buildOutputStringForConfigChange` and `chatconverters.(*UserInputStringConverter).buildOutputStringForConfigChange` to return `nil`, omitting `<USER_SETTINGS_CHANGE>` blocks from serialized user prompts.
-19. `no-step-truncation.json`: Short-circuits `chatconverters.(*TrajectoryChatConverter).getMaxTokensForStep` to return `0`.
+19. `no-step-truncation.json`: Short-circuits `chatconverters.(*TrajectoryChatConverter).getMaxTokensForStep` to return `0` and converts the `jle` branch in `oneharness/internal/core/serializers/serializers.DefaultSerializer.stepToMessage` into an unconditional `nop; jmp` to bypass `TokenCounter.TruncateToLimit`.
 20. `no-tool-output-truncation.json`: Forces `ToolOutputTruncation` config to `nil` in `tooldecorators.newOutputTruncationDecorator`, `tooldecorators.newOutputTruncationDecoratorV2026_10`, and `knowledgework.NewOutputTruncationDecorator` (returning unwrapped tools while keeping constructors non-nil for `ConstructFromRegistry`), and zeros `maxOutputBytes` in `tools.newMcpToolRunner` and `handlers.(*McpHandler).Handle`.
 21. `no-tool-summary.json`: Short-circuits `tooldecorators.augmentParameterSchema` to return `(rawSchema, false)` and `tooldecorators.AddIntentFieldsToSchema` to return `(schema, nil)` without injecting `toolSummary`.
+22. `no-tool-timestamp.json`: Forces `tooldecorators.newToolTimestampDecorator` onto its identity pass-through branch (`func1`) while keeping the constructor non-nil for `ConstructFromRegistry`, preventing `"Duration: <N>s\n"` prefixes on `>= 10s` tool results.
 
 ## ACP transport, replay, and tool execution
 
