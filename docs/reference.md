@@ -28,7 +28,7 @@ In TUI mode, `/agy-acp quota` and `/agy-acp refresh` show cancellable loaders
 
 ## Doorstop alignment
 
-Preflight enforces that `dbghelp.dll` and all 22 required `agy-mods/*.json` files
+Preflight enforces that `dbghelp.dll` and all 23 required `agy-mods/*.json` files
 exist and are enabled alongside the resolved `agy` binary:
 
 `auto-approve-tools.json`, `context-1m.json`, `enable-local-plugins.json`,
@@ -37,9 +37,9 @@ exist and are enabled alongside the resolved `agy` binary:
 `no-dynamic-reminders.json`, `no-error-chunks.json`, `no-lazy-mcp.json`,
 `no-mcp-desc-prefix.json`, `no-mcp-prefix.json`, `no-mcp-timeout.json`,
 `no-restart-notice.json`, `no-retry-notices.json`, `no-settings-change.json`,
-`no-step-truncation.json`, `no-tool-output-truncation.json`,
-`no-tool-summary.json`, `no-tool-timestamp.json`,
-`pre-stream-api-retry.json`.
+`no-sonar-monitoring.json`, `no-step-truncation.json`,
+`no-tool-output-truncation.json`, `no-tool-summary.json`,
+`no-tool-timestamp.json`, `pre-stream-api-retry.json`.
 
 If any file is missing or disabled, startup fails with instructions to run
 `npm run pin-agy`.

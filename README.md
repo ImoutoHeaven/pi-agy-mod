@@ -22,7 +22,7 @@ pi -e ./index.ts
 ```
 
 `npm run pin-agy` checks that your installed `agy.exe` meets `>= 1.5.29`,
-stages `agy.exe` (read-only), `dbghelp.dll`, and all 22 `agy-mods/*.json`
+stages `agy.exe` (read-only), `dbghelp.dll`, and all 23 `agy-mods/*.json`
 files in a private sibling directory to verify every patch with
 `AGY_DOORSTOP_LOG=1 <staged>/agy.exe --version` before replacing `vendor/agy/`,
 and rolls back managed files on install failure (preserving remaining backups
@@ -52,13 +52,14 @@ When `PI_AGY_COMMAND` is unset on Windows, the extension resolves
 | `no-restart-notice.json` | Suppresses the synthetic `[Notice] All your subagents and background tasks have been stopped due to server restart...` (`step_type = 101`) step injected on `session/resume`. |
 | `no-retry-notices.json` | NOPs `appendErrorStep` in `core.(*Machine).completeModelError` and sets `maxOutputRetries = 0` in `core.(*Machine).finishModelOutput` so malformed or empty output stops immediately without silent retry loops or model-visible error steps. |
 | `no-settings-change.json` | Short-circuits `buildOutputStringForConfigChange` in `serializers` and `chatconverters` so `<USER_SETTINGS_CHANGE>` notices are not injected into user prompts. |
+| `no-sonar-monitoring.json` | Short-circuits the three `agent_monitoring` evaluator entry points (`jetski.(*PreToolEvaluator).EvaluateToolCall`, `(*PostToolEvaluator).EvaluateToolResult`, `(*PostInvocationEvaluator).EvaluateFinalResponse`) so Sonar monitor config never blocks tool calls or runs cloud LLM monitors. |
 | `no-step-truncation.json` | Disables per-step string truncation in both legacy `TrajectoryChatConverter` and `oneharness` `DefaultSerializer.stepToMessage`. |
 | `no-tool-output-truncation.json` | Disables `outputTruncationTool` decorator wrapping and MCP `maxOutputBytes` file-offload truncation so tool results pass through intact without `.system_generated/.../output.txt` notices. |
 | `no-tool-summary.json` | Short-circuits `tooldecorators.augmentParameterSchema` and `tooldecorators.AddIntentFieldsToSchema` so `toolSummary` is not injected into tool schemas. |
 | `no-tool-timestamp.json` | Disables `toolTimestampTool` decorator wrapping so tools running `>= 10s` return results without `"Duration: <N>s\n"` prefixes. |
 | `pre-stream-api-retry.json` | Bounds internal API retries in `core.(*Machine).completeModelError` to pre-stream failures with zero server `retryDelay` and at most 2 native retries, failing fast on mid-stream drops and server-directed 429 cooldowns. |
 
-Preflight verifies that `dbghelp.dll` and all 22 mods are enabled alongside the
+Preflight verifies that `dbghelp.dll` and all 23 mods are enabled alongside the
 resolved `agy` binary. Set `AGY_DOORSTOP_DISABLE=1` to bypass patching only when
 running `agy.exe` standalone.
 

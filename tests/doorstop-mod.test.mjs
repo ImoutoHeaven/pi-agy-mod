@@ -149,7 +149,7 @@ test('shipped agy-mods/*.json matches REQUIRED_DOORSTOP_MODS and mod_loader.c sc
   const files = readdirSync(modsDir)
     .filter((entry) => entry.endsWith('.json'))
     .sort()
-  assert.equal(REQUIRED_DOORSTOP_MODS.length, 22)
+  assert.equal(REQUIRED_DOORSTOP_MODS.length, 23)
   assert.deepEqual(files, [...REQUIRED_DOORSTOP_MODS])
   assert.ok(REQUIRED_DOORSTOP_MODS.includes('pre-stream-api-retry.json'))
   assert.ok(!REQUIRED_DOORSTOP_MODS.includes('no-internal-retry.json'))

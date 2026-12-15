@@ -583,6 +583,7 @@ export const REQUIRED_DOORSTOP_MODS = [
   'no-restart-notice.json',
   'no-retry-notices.json',
   'no-settings-change.json',
+  'no-sonar-monitoring.json',
   'no-step-truncation.json',
   'no-tool-output-truncation.json',
   'no-tool-summary.json',

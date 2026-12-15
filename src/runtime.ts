@@ -6,8 +6,8 @@
  * `no-dynamic-reminders`, `no-error-chunks`, `no-lazy-mcp`,
  * `no-mcp-desc-prefix`, `no-mcp-prefix`, `no-mcp-timeout`,
  * `no-restart-notice`, `no-retry-notices`, `no-settings-change`,
- * `no-step-truncation`, `no-tool-output-truncation`, `no-tool-summary`,
- * `no-tool-timestamp`, `pre-stream-api-retry`).
+ * `no-sonar-monitoring`, `no-step-truncation`, `no-tool-output-truncation`,
+ * `no-tool-summary`, `no-tool-timestamp`, `pre-stream-api-retry`).
  * @module pi-agy-acp/runtime
  */
 
