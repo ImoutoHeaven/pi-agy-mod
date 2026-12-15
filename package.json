@@ -46,9 +46,9 @@
   },
   "devDependencies": {
     "typescript": "7.0.2",
-    "@types/node": "22.20.7",
-    "@earendil-works/pi-ai": "1.9.1",
-    "@earendil-works/pi-coding-agent": "1.9.1"
+    "@types/node": "22.20.8",
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-coding-agent": "1.10.0"
   },
   "keywords": [
     "pi-package",
